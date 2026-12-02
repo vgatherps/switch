@@ -229,6 +229,21 @@ impl<L: FrameTx> TlsTx<L> {
         !self.pending.is_empty()
     }
 
+    /// Bytes of records rustls queued itself, waiting for [`TlsTx::take_pending`].
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(feature = "switch-net")]
+    pub(crate) fn lower_room_cap(&self) -> usize {
+        self.lower.plain().1
+    }
+
+    #[cfg(feature = "switch-net")]
+    pub(crate) async fn lower_room(&mut self, len: usize) -> Result<(), TxError<L::Error>> {
+        self.lower.room(len).await.map_err(TxError::Lower)
+    }
+
     /// Writes the records rustls queued itself into `f`; `Ok(None)`, dropping `f`, if there
     /// are none.
     pub fn take_pending(

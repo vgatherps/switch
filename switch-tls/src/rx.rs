@@ -164,12 +164,12 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
                     Gathered::NeedFrame => return Ok(false),
                     Gathered::Header => {
                         let state = check_bounds(&self.scratch, self.seen)
-                            .or_else(|| check_header(tx, &mut self.scratch[..target], self.seen));
+                            .or_else(|| check_header(tx, &mut self.scratch[..target]));
                         if let Some(state) = state {
                             self.end(tx, state);
                         }
                     }
-                    Gathered::Record => match process(tx, &mut self.scratch[..target], self.seen) {
+                    Gathered::Record => match process(tx, &mut self.scratch[..target]) {
                         Step::Record {
                             consumed,
                             start,
@@ -210,7 +210,7 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
                 let header_end = self.seen + HEADER_LEN;
                 if available >= header_end {
                     let header = &mut frame.payload_mut()[pos..pos + header_end];
-                    if let Some(state) = check_header(tx, header, self.seen) {
+                    if let Some(state) = check_header(tx, header) {
                         self.end(tx, state);
                         continue;
                     }
@@ -221,7 +221,7 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
                 self.frame = None;
                 return Ok(false);
             };
-            match process(tx, &mut frame.payload_mut()[pos..pos + end], self.seen) {
+            match process(tx, &mut frame.payload_mut()[pos..pos + end]) {
                 Step::Record {
                     consumed,
                     start,
@@ -422,10 +422,10 @@ enum Step {
     End(State),
 }
 
-/// Runs rustls over `buf`, which starts with the `held` bytes rustls holds, until it returns a
+/// Runs rustls over `buf`, which starts with the bytes rustls holds, until it returns a
 /// record, needs more bytes, or ends the stream. Records rustls wants sent on the way go to the
 /// send half.
-fn process<L: FrameTx>(tx: &mut TlsTx<L>, buf: &mut [u8], held: usize) -> Step {
+fn process<L: FrameTx>(tx: &mut TlsTx<L>, buf: &mut [u8]) -> Step {
     let base = buf.as_ptr() as usize;
     let mut done = 0;
     loop {
@@ -451,9 +451,19 @@ fn process<L: FrameTx>(tx: &mut TlsTx<L>, buf: &mut [u8], held: usize) -> Step {
             Ok(ConnectionState::TransmitTlsData(data)) => data.done(),
             Ok(state) => panic!("rustls produced {state:?} while receiving after the handshake"),
             Err(e) => {
-                // collect the alert rustls queued, giving it only the bytes it holds, so it does not
-                // process the rest of `buf` again
-                tx.collect_from(&mut buf[..held]);
+                // Collect the alert rustls queued for the error, if any. rustls hands queued
+                // records out before deframing; once they are gone it would deframe again, so
+                // stop there.
+                while tx.conn.wants_write() {
+                    match tx.conn.process_tls_records(&mut []).state {
+                        Ok(ConnectionState::EncodeTlsData(mut data)) => {
+                            encode_into(&mut tx.pending, &mut data)
+                        }
+                        other => {
+                            unreachable!("rustls holds records to send but produced {other:?}")
+                        }
+                    }
+                }
                 return Step::End(State::Failed(Error::Tls(e)));
             }
         }
@@ -472,8 +482,8 @@ fn check_bounds(buf: &[u8], start: usize) -> Option<State> {
 
 /// Gives rustls `buf`, which ends with the header of a record whose body has not arrived, so
 /// it rejects a bad header before the body is gathered. Returns the end state on rejection.
-fn check_header<L: FrameTx>(tx: &mut TlsTx<L>, buf: &mut [u8], held: usize) -> Option<State> {
-    match process(tx, buf, held) {
+fn check_header<L: FrameTx>(tx: &mut TlsTx<L>, buf: &mut [u8]) -> Option<State> {
+    match process(tx, buf) {
         Step::NeedMore { consumed } => {
             assert_eq!(consumed, 0, "rustls consumed part of an incomplete record");
             None
