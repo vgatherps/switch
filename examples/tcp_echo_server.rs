@@ -17,23 +17,17 @@
 //! `switch::nic::open` requires the calling thread to be allowed on exactly one CPU.
 //! The server runs until stopped or a network, runtime or task-spawn error occurs.
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::Duration;
 
-use switch::nic::DEFAULT_NEIGHBOR_CAPACITY;
+use switch::net::{Clock, Error, IpListenEndpoint, Net, NetConfig, NetHandle, TcpStream, tcp};
+use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
 use switch::{Runtime, Spawner};
-use switch::net::{tcp, Error, Instant, IpListenEndpoint, Net, NetConfig, NetHandle, TcpStream};
-use switch::nic::Config;
-use switch::nic::{open, Sizing};
 
 const BUFFER: usize = 64 * 1024;
 // The listener's 4 waiting connections and up to 12 accepted ones.
 const MAX_SOCKETS: usize = 16;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
-
-type Failure = Rc<RefCell<Option<String>>>;
 
 #[switch::task]
 async fn accept_loop(
@@ -41,41 +35,33 @@ async fn accept_loop(
     handle: NetHandle,
     socket: tcp::Config,
     port: u16,
-    failure: Failure,
-) {
+) -> Result<(), String> {
     let local = IpListenEndpoint { addr: None, port };
-    let mut listener = match handle.tcp_listen(socket, local, 4) {
-        Ok(listener) => listener,
-        Err(error) => {
-            *failure.borrow_mut() = Some(format!("listen: {error}"));
-            return;
-        }
-    };
+    let mut listener = handle
+        .tcp_listen(socket, local, 4)
+        .map_err(|error| format!("listen: {error}"))?;
     loop {
-        let stream = match listener.accept().await {
-            Ok(stream) => stream,
-            Err(error) => {
-                *failure.borrow_mut() = Some(format!("accept: {error}"));
-                return;
-            }
-        };
-        if let Err(error) = spawner.spawn(serve(handle.clone(), stream, Rc::clone(&failure))) {
-            *failure.borrow_mut() = Some(format!("spawn echo: {:?}", error.reason));
-            return;
-        }
+        let stream = listener
+            .accept()
+            .await
+            .map_err(|error| format!("accept: {error}"))?;
+        spawner
+            .spawn(serve(handle.clone(), stream))
+            .map_err(|error| format!("spawn echo: {error}"))?;
     }
 }
 
 #[switch::task]
-async fn serve(handle: NetHandle, stream: TcpStream, failure: Failure) {
+async fn serve(handle: NetHandle, stream: TcpStream) {
     if let Err(error) = echo(&handle, stream).await {
-        *failure.borrow_mut() = Some(format!("echo: {error}"));
+        eprintln!("echo: {error}");
     }
 }
 
 async fn echo(handle: &NetHandle, stream: TcpStream) -> Result<(), Error> {
     let (mut rx, mut tx) = stream.split();
     let max_payload = tx.max_segment_payload().ok_or(Error::Closed)?;
+    let max_len = max_payload.min(handle.frame_capacity());
     loop {
         let received = match rx.recv().await {
             Ok(received) => received,
@@ -84,34 +70,28 @@ async fn echo(handle: &NetHandle, stream: TcpStream) -> Result<(), Error> {
         };
         let mut rest = received.payload();
         while !rest.is_empty() {
+            let len = rest.len().min(max_len);
+            tx.room(len).await?;
             let mut frame = handle.tx_frame().await;
-            let len = rest.len().min(max_payload).min(frame.as_mut().len());
             frame.as_mut()[..len].copy_from_slice(&rest[..len]);
             frame.truncate(len);
-            tx.room(len).await?;
-            tx.try_send(frame.freeze()).map_err(|(_frame, error)| error)?;
+            let mut frame = frame.freeze();
+            loop {
+                match tx.try_send(frame) {
+                    Ok(()) => break,
+                    Err((returned, Error::Full)) => {
+                        frame = returned;
+                        tx.room(frame.len()).await?;
+                    }
+                    Err((_returned, error)) => return Err(error),
+                }
+            }
             rest = &rest[len..];
         }
     }
     tx.shutdown();
     tx.delivered().await;
     Ok(())
-}
-
-struct Clock {
-    start: WallInstant,
-}
-
-impl Clock {
-    fn ns(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time fits u64 nanoseconds")
-    }
-
-    fn sample(&self) -> (Instant, u64) {
-        let nanos = self.ns();
-        let micros = i64::try_from(nanos / 1_000).expect("elapsed time fits i64 microseconds");
-        (Instant::from_micros(micros), nanos)
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -134,32 +114,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_pending: 32,
         neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
     };
-    let clock = Clock { start: WallInstant::now() };
+    let clock = Clock::new();
     // SAFETY: EAL creates this thread's device and packets, and remains alive until
     // the Port has been closed.
-    let opened = unsafe { open(&config, &sizing, None, &mut || clock.sample().0) }?;
+    let opened = unsafe { open(&config, &sizing, None, &mut || clock.now()) }?;
     println!("{}", opened.report);
     let _eal = opened.eal;
     let mut net = Net::new(opened.stack, NetConfig { ingress_budget: 32 });
     let mut rt = Runtime::new(clock.ns());
-    let failure = Rc::new(RefCell::new(None));
     let spawner = rt.spawner();
-    spawner
-        .spawn(accept_loop(spawner.clone(), net.handle(), socket, port, Rc::clone(&failure)))
-        .map_err(|error| format!("spawn accept: {:?}", error.reason))?;
-    let result = loop {
-        if let Some(error) = failure.borrow_mut().take() {
-            break Err(error);
+    let mut listener = spawner.spawn_join(accept_loop(spawner.clone(), net.handle(), socket, port))?;
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
+        if let Some(done) = listener.try_take() {
+            break done
+                .map_err(|error| Box::<dyn std::error::Error>::from(error))
+                .and_then(|res| res.map_err(Into::into));
         }
         let (now, tick) = clock.sample();
         match switch::net::round(&mut net, &mut rt, now, tick) {
             Ok(false) => std::thread::sleep(IDLE_SLEEP),
             Ok(true) => {}
-            Err(error) => break Err(format!("round: {error:?}")),
+            Err(error) => break Err(error.into()),
         }
     };
     rt.shutdown();
     let stack = net.into_stack().map_err(|_net| "a socket or handle outlived the tasks")?;
     stack.into_port().try_close().map_err(|(_port, error)| format!("port close: {error}"))?;
-    result.map_err(Into::into)
+    result
 }

@@ -11,19 +11,21 @@
 //! Start the client in the background, then assign `192.0.2.1/24` to `cdnic0`
 //! and bring it up. The kernel-side peer is `openssl s_server -rev`.
 
-use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::Duration;
 
-use switch::tls::rustls::pki_types::{CertificateDer, pem::PemObject};
-use switch::tls::rustls::{self, ClientConfig, RootCertStore};
 use switch::Runtime;
-use switch::net::{Instant, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, tcp};
+use switch::net::{Clock, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, tcp};
 use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
 use switch::tls::net::{send_bytes, tls_connect};
+use switch::tls::rustls::pki_types::{CertificateDer, pem::PemObject};
+use switch::tls::rustls::{ClientConfig, RootCertStore};
+use switch::tls::tls13_config;
+
+const IDLE_SLEEP: Duration = Duration::from_millis(1);
+const LIMIT: Duration = Duration::from_secs(30);
 
 #[switch::task]
 async fn request(
@@ -32,42 +34,37 @@ async fn request(
     socket: tcp::Config,
     tls: Arc<ClientConfig>,
     host: String,
-    done: Rc<RefCell<Option<Result<(), String>>>>,
-) {
-    let result = async {
-        let stream = handle
-            .tcp_connect(
-                socket,
-                server,
-                IpListenEndpoint {
-                    addr: None,
-                    port: 40000,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut tls = tls_connect(&handle, stream, tls, &host, 6)
-            .await
-            .map_err(|error| error.to_string())?;
-        send_bytes(&mut tls.tx, b"hello\n")
-            .await
-            .map_err(|error| error.to_string())?;
-        while tls.ready().await.map_err(|error| error.to_string())? {
-            let bytes = tls.rx.current();
-            print!("{}", String::from_utf8_lossy(bytes));
-            let end = bytes.contains(&b'\n');
-            let len = bytes.len();
-            tls.rx.consume(len);
-            if end {
-                break;
-            }
+) -> Result<(), String> {
+    let stream = handle
+        .tcp_connect(
+            socket,
+            server,
+            IpListenEndpoint {
+                addr: None,
+                port: 40000,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut tls = tls_connect(&handle, stream, tls, &host, 6)
+        .await
+        .map_err(|error| error.to_string())?;
+    send_bytes(&mut tls.tx, b"hello\n")
+        .await
+        .map_err(|error| error.to_string())?;
+    while tls.ready().await.map_err(|error| error.to_string())? {
+        let bytes = tls.rx.current();
+        print!("{}", String::from_utf8_lossy(bytes));
+        let end = bytes.contains(&b'\n');
+        let len = bytes.len();
+        tls.rx.consume(len);
+        if end {
+            break;
         }
-        tls.close().await.map_err(|error| error.to_string())?;
-        println!("TLS closed");
-        Ok(())
     }
-    .await;
-    *done.borrow_mut() = Some(result);
+    tls.close().await.map_err(|error| error.to_string())?;
+    println!("TLS closed");
+    Ok(())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -92,11 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for cert in CertificateDer::pem_file_iter(roots)? {
         root_store.add(cert?)?;
     }
-    let tls = Arc::new(
-        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(root_store)
-            .with_no_client_auth(),
-    );
+    let tls = tls13_config(root_store);
     let config = Config::load(Path::new(&config))?;
     let socket = tcp::Config {
         rx_capacity: 64 * 1024,
@@ -111,42 +104,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_pending: 32,
         neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
     };
-    let start = WallInstant::now();
+    let clock = Clock::new();
     // SAFETY: this thread owns the device and its packets; EAL outlives the port.
-    let opened = unsafe {
-        open(&config, &sizing, None, &mut || {
-            Instant::from_micros(i64::try_from(start.elapsed().as_micros()).unwrap())
-        })
-    }?;
+    let opened = unsafe { open(&config, &sizing, None, &mut || clock.now()) }?;
     println!("{}", opened.report);
     let _eal = opened.eal;
     let mut net = Net::new(opened.stack, NetConfig { ingress_budget: 32 });
-    let mut runtime = Runtime::new(0);
-    let done = Rc::new(RefCell::new(None));
-    runtime
-        .spawner()
-        .spawn(request(
-            net.handle(),
-            IpEndpoint::new(address.into(), port),
-            socket,
-            tls,
-            host,
-            done.clone(),
-        ))
-        .unwrap();
-    let result = loop {
-        if let Some(result) = done.borrow_mut().take() {
-            break result;
+    let mut runtime = Runtime::new(clock.ns());
+    let mut job = runtime.spawner().spawn_join(request(
+        net.handle(),
+        IpEndpoint::new(address.into(), port),
+        socket,
+        tls,
+        host,
+    ))?;
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
+        if let Some(done) = job.try_take() {
+            break done
+                .map_err(|error| Box::<dyn std::error::Error>::from(error))
+                .and_then(|res| res.map_err(Into::into));
         }
-        if start.elapsed() > Duration::from_secs(30) {
+        if clock.elapsed() > LIMIT {
             break Err("request timed out".into());
         }
-        let tick = u64::try_from(start.elapsed().as_nanos())?;
-        let now = Instant::from_micros(i64::try_from(tick / 1_000)?);
-        if !switch::net::round(&mut net, &mut runtime, now, tick)
-            .map_err(|error| format!("round: {error:?}"))?
-        {
-            std::thread::sleep(Duration::from_millis(1));
+        let (now, tick) = clock.sample();
+        match switch::net::round(&mut net, &mut runtime, now, tick) {
+            Ok(false) => std::thread::sleep(IDLE_SLEEP),
+            Ok(true) => {}
+            Err(error) => break Err(error.into()),
         }
     };
     runtime.shutdown();
@@ -157,5 +142,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_port()
         .try_close()
         .map_err(|(_, error)| format!("port close: {error}"))?;
-    result.map_err(Into::into)
+    result
 }
