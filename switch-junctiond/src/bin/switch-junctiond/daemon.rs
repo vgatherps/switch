@@ -34,6 +34,7 @@ fn catch_stop() -> io::Result<()> {
     // SAFETY: the initialized handler only stores to a lock-free atomic.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = stop_signal as extern "C" fn(libc::c_int) as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
     unsafe { libc::sigemptyset(&mut action.sa_mask) };
     for signal in [libc::SIGINT, libc::SIGTERM] {
         if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
@@ -108,6 +109,12 @@ impl Directory {
             fs::remove_file(entry.path())?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
     }
 }
 
@@ -230,5 +237,23 @@ mod tests {
             "jnctrx0123456789abcdeg", "config.json", "lock", "control.sock"] {
             assert!(!backing_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn directory_drop_unlinks_control_socket_on_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "switch-junctiond-drop-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sock_path = dir.join("control.sock");
+        {
+            let directory = Directory::acquire(&dir).unwrap();
+            let _listener = std::os::unix::net::UnixListener::bind(directory.path.join("control.sock")).unwrap();
+            assert!(sock_path.exists());
+            // Drop simulates early return (e.g., switch_open::open failure) before explicit cleanup().
+        }
+        assert!(!sock_path.exists(), "Directory::drop must unlink stale control.sock");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

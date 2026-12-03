@@ -29,7 +29,15 @@ use switch_junction::host::{EndHow, FromNetwork, SessionId, ToNetwork};
 use switch_junction::send::{self, SendRecord};
 use slice_ringbuffer::RingWriter;
 
-use crate::sockets::{self, HostSocket, Socket};
+use crate::sockets::{self, BacklogStatus, HostSocket, Socket};
+
+const RX_SIDE: u32 = 0;
+const TX_SIDE: u32 = 1;
+
+#[inline]
+fn ready_token(index: u32, side: u32) -> u32 {
+    (index << 1) | side
+}
 
 /// Per-iteration work limits; exhausting the FIFO batch does not release held operations.
 pub struct NetworkConfig {
@@ -67,9 +75,10 @@ pub struct Network {
 struct NetworkState {
     stack: Stack,
     sessions: Vec<Option<Session>>,
+    last_closed_uid: Vec<Option<u32>>,
     sockets: Vec<Option<HostSocket>>,
     free: Vec<u32>,
-    backlogged: Vec<u32>,
+    frame_backlogged: Vec<u32>,
     rx_pending: Vec<u32>,
     rx_cursor: usize,
     held_count: usize,
@@ -90,15 +99,20 @@ impl Network {
         to_control: Sender<FromNetwork>,
     ) -> Network {
         let capacity = stack.max_sockets() + stack.max_udp_sockets();
-        let capacity = u32::try_from(capacity).expect("host socket slots exceed readiness tokens");
+        assert!(
+            u32::try_from(capacity.saturating_mul(2)).is_ok(),
+            "host socket slots exceed readiness tokens"
+        );
+        let capacity = capacity as u32;
         Network {
             fifo,
             state: NetworkState {
                 stack,
                 sessions: (0..max_sessions).map(|_| None).collect(),
+                last_closed_uid: vec![None; max_sessions as usize],
                 sockets: (0..capacity).map(|_| None).collect(),
                 free: (0..capacity).rev().collect(),
-                backlogged: Vec::new(),
+                frame_backlogged: Vec::new(),
                 rx_pending: Vec::new(),
                 rx_cursor: 0,
                 held_count: 0,
@@ -112,10 +126,11 @@ impl Network {
         }
     }
 
-    /// Drains bounded control and FIFO work, releases held operations on FIFO idle, then
-    /// turns the Stack and reports every fired TCP transition, even if the turn failed.
+    /// Drains bounded control and FIFO work, flushes outbound TX before incoming RX bursts,
+    /// receives packets, drains fired RX and backlogged TX sockets, and finishes egress.
     pub fn iteration(&mut self, now: Instant) -> Result<Turn, StackError> {
         let state = &mut self.state;
+        let mut tx_work = false;
         for _ in 0..self.config.control_batch {
             let Ok(message) = self.from_control.try_recv() else {
                 break;
@@ -130,11 +145,11 @@ impl Network {
                 break;
             };
             let session = message.stream();
-            if state.live(session).is_none() {
+            if state.live(session).is_none() && !state.is_stale_session(session) {
                 // FIFO registration can overtake the bounded control drain.
                 while let Ok(control) = self.from_control.try_recv() {
                     state.receive_control(control);
-                    if state.live(session).is_some() {
+                    if state.live(session).is_some() || state.is_stale_session(session) {
                         // Handle this record before later ops or terminal control messages.
                         break;
                     }
@@ -151,6 +166,7 @@ impl Network {
                 }
             } else if state.live(session).is_some_and(|entry| !entry.errored) {
                 state.receive_send(session, message.payload());
+                tx_work = true;
             }
         }
         if idle && state.lost_count != 0 {
@@ -173,11 +189,35 @@ impl Network {
                 }
             }
         }
-        state.drain_backlogs();
+        if !state.frame_backlogged.is_empty() && state.stack.free_frames() > 0 {
+            state.drain_frame_backlogs();
+            tx_work = true;
+        }
+        let mut early_accepted = 0;
+        if tx_work {
+            match state.stack.send() {
+                Ok(sent) => early_accepted = sent.tx_accepted,
+                Err(error) => {
+                    state.drain_fired();
+                    return Err(error);
+                }
+            }
+        }
         state.retry_rx();
-        let turn = state.stack.turn(now, self.config.ingress_budget);
-        while let Some(token) = state.stack.pop_fired() {
-            state.service_rx(token);
+        let mut turn = state.stack.receive(now, self.config.ingress_budget);
+        state.drain_fired();
+        if let Ok(ref mut turn) = turn {
+            match state.stack.send() {
+                Ok(sent) => {
+                    turn.tx_accepted += early_accepted + sent.tx_accepted;
+                    turn.tx_pending = sent.tx_pending;
+                }
+                Err(error) => {
+                    state.drain_fired();
+                    return Err(error);
+                }
+            }
+            state.drain_fired();
         }
         turn
     }
@@ -243,6 +283,20 @@ impl NetworkState {
             .filter(|entry| entry.uid == uid(session))
     }
 
+    fn is_stale_session(&self, session: SessionId) -> bool {
+        let index = slot(session) as usize;
+        let Some(last_closed) = self.last_closed_uid.get(index) else {
+            return true;
+        };
+        let session_uid = uid(session);
+        if last_closed.is_some_and(|closed| session_uid <= closed) {
+            return true;
+        }
+        self.sessions[index]
+            .as_ref()
+            .is_some_and(|live| session_uid < live.uid)
+    }
+
     fn registered(&self, session: SessionId) -> &Session {
         self.live(session)
             .unwrap_or_else(|| panic!("operation for unregistered session: {session}"))
@@ -294,10 +348,20 @@ impl NetworkState {
         let socket = self.sockets[index as usize].as_mut().unwrap();
         match (record, &socket.socket) {
             (SendRecord::Tcp { payload, .. }, Socket::Tcp { .. }) => {
-                let empty = socket.backlog.is_empty();
-                socket.send_tcp(&mut self.stack, index, payload);
-                if empty && !socket.backlog.is_empty() {
-                    self.backlogged.push(index);
+                match socket.send_tcp(
+                    &mut self.stack,
+                    ready_token(index, RX_SIDE),
+                    ready_token(index, TX_SIDE),
+                    payload,
+                ) {
+                    BacklogStatus::Empty | BacklogStatus::WaitingTx => {}
+                    BacklogStatus::WaitingFrames => {
+                        if !socket.frame_backlog_queued {
+                            socket.frame_backlog_queued = true;
+                            self.frame_backlogged.push(index);
+                        }
+                    }
+                    BacklogStatus::Exceeded => self.protocol_error(session),
                 }
             }
             (SendRecord::Udp { to, payload, .. }, Socket::Udp { handle, .. }) => {
@@ -310,6 +374,17 @@ impl NetworkState {
                 }
             }
             _ => self.protocol_error(session),
+        }
+    }
+
+    fn drain_fired(&mut self) {
+        while let Some(token) = self.stack.pop_fired() {
+            let index = token >> 1;
+            if (token & 1) == RX_SIDE {
+                self.service_rx(index);
+            } else {
+                self.drain_backlog_socket(index);
+            }
         }
     }
 
@@ -329,10 +404,12 @@ impl NetworkState {
         }
         let was_pending = socket.held_rx.is_some();
         // A pending retry may run while armed; tcp_mut would fire another token.
-        socket.socket.disarm(&mut self.stack);
+        socket.socket.disarm_rx(&mut self.stack);
         socket.receive(&mut self.stack, &mut entry.rx, &mut self.udp_rx_dropped);
         socket.fired(&mut self.stack, &self.to_control);
-        socket.socket.arm(&mut self.stack, index);
+        socket
+            .socket
+            .arm_rx(&mut self.stack, ready_token(index, RX_SIDE));
         if socket.held_rx.is_some() {
             if !was_pending {
                 self.rx_pending.push(index);
@@ -364,35 +441,59 @@ impl NetworkState {
         }
     }
 
-    fn drain_backlogs(&mut self) {
-        let mut position = 0;
-        while position < self.backlogged.len() {
-            let index = self.backlogged[position];
-            let socket = self.sockets[index as usize].as_mut().unwrap();
-            if let Some(session) = socket.session
-                && self.sessions[slot(session) as usize]
-                    .as_ref()
-                    .unwrap()
-                    .errored
-            {
-                position += 1;
-                continue;
+    fn drain_frame_backlogs(&mut self) {
+        let pending = std::mem::take(&mut self.frame_backlogged);
+        for index in pending {
+            if let Some(socket) = self.sockets[index as usize].as_mut() {
+                socket.frame_backlog_queued = false;
             }
-            socket.drain_backlog(&mut self.stack, index);
-            if !socket.backlog.is_empty() {
-                position += 1;
-                continue;
-            }
-            self.backlogged.swap_remove(position);
-            let deferred = socket.deferred.take();
-            let session = socket.session;
-            if let Some(session) = session {
-                if let Some(op) = deferred {
-                    self.apply(session, op, true);
+            self.drain_backlog_socket(index);
+        }
+    }
+
+    fn drain_backlog_socket(&mut self, index: u32) {
+        let Some(socket) = self.sockets[index as usize].as_mut() else {
+            return;
+        };
+        if socket.backlog.is_empty() {
+            return;
+        }
+        if let Some(session) = socket.session
+            && self.sessions[slot(session) as usize]
+                .as_ref()
+                .unwrap()
+                .errored
+        {
+            return;
+        }
+        match socket.drain_backlog(
+            &mut self.stack,
+            ready_token(index, RX_SIDE),
+            ready_token(index, TX_SIDE),
+        ) {
+            BacklogStatus::WaitingTx => return,
+            BacklogStatus::WaitingFrames => {
+                if !socket.frame_backlog_queued {
+                    socket.frame_backlog_queued = true;
+                    self.frame_backlogged.push(index);
                 }
-            } else {
-                self.remove_socket(index, false);
+                return;
             }
+            BacklogStatus::Empty => {}
+            BacklogStatus::Exceeded => unreachable!("drain_backlog never grows backlog"),
+        }
+        if socket.frame_backlog_queued {
+            socket.frame_backlog_queued = false;
+            self.frame_backlogged.retain(|pending| *pending != index);
+        }
+        let deferred = socket.deferred.take();
+        let session = socket.session;
+        if let Some(session) = session {
+            if let Some(op) = deferred {
+                self.apply(session, op, true);
+            }
+        } else {
+            self.remove_socket(index, false);
         }
     }
 
@@ -427,12 +528,13 @@ impl NetworkState {
                         .free
                         .pop()
                         .expect("Stack admitted more sockets than the host table holds");
-                    socket.arm(&mut self.stack, index);
+                    socket.arm_rx(&mut self.stack, ready_token(index, RX_SIDE));
                     self.sockets[index as usize] = Some(HostSocket {
                         session: Some(session),
                         id,
                         socket,
                         backlog: VecDeque::new(),
+                        frame_backlog_queued: false,
                         deferred: None,
                         held_rx: None,
                     });
@@ -531,8 +633,8 @@ impl NetworkState {
     fn remove_socket(&mut self, index: u32, abort: bool) {
         let socket = self.sockets[index as usize].take().unwrap();
         self.rx_pending.retain(|pending| *pending != index);
-        if !socket.backlog.is_empty() {
-            self.backlogged.retain(|pending| *pending != index);
+        if socket.frame_backlog_queued {
+            self.frame_backlogged.retain(|pending| *pending != index);
         }
         if abort || socket.has_unread_rx() {
             socket.socket.abort(&mut self.stack);
@@ -581,12 +683,14 @@ impl NetworkState {
             self.release(session, false);
         }
         let entry = self.sessions[slot(session) as usize].take().unwrap();
+        self.last_closed_uid[slot(session) as usize] = Some(entry.uid);
         self.lost_count -= usize::from(entry.lost);
         self.held_count -= entry.held.len();
         for slot in entry.slots {
             if let Some(index) = slot.host {
                 let socket = self.sockets[index as usize].as_mut().unwrap();
                 if graceful && !socket.backlog.is_empty() && !socket.has_unread_rx() {
+                    socket.socket.disarm_rx(&mut self.stack);
                     if let Socket::Tcp { handle, .. } = &socket.socket {
                         self.stack.tcp_mut(handle).limit_retries();
                     }
