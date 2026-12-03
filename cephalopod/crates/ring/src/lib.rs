@@ -249,13 +249,14 @@ impl Reader {
         #[cfg(target_os = "macos")]
         let backing = Backing::create_shm(&name)?;
         let len = backing_len(nr_rings, ring_size, page)?;
-        backing.resize(len)?;
+        backing.allocate(len)?;
         let map = Map::new(backing.fd(), nr_rings, ring_size, page)?;
         let mut cursors = Vec::with_capacity(nr_rings);
         for k in 0..nr_rings {
             let position = k as u64 * STAGGER;
             let ring = &map.rings[k];
             ring.private().head.store(position, Relaxed);
+            ring.private().tail.store(position, Relaxed);
             ring.shared_tail().store(position, Relaxed);
             cursors.push(Cursor {
                 tail: position,

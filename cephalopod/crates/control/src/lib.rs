@@ -72,6 +72,8 @@ impl Listener {
     /// Returns `Ok` when either channel disconnects, and `Err` when polling or accepting fails
     /// or the unique ids run out.
     pub fn run(mut self) -> io::Result<()> {
+        let mut slots = Vec::with_capacity(self.live.len());
+        let mut pollfds = Vec::with_capacity(self.live.len() + 1);
         loop {
             loop {
                 match self.retire.try_recv() {
@@ -99,8 +101,8 @@ impl Listener {
                 }
             }
 
-            let mut slots = Vec::with_capacity(self.live.len());
-            let mut pollfds = Vec::with_capacity(self.live.len() + 1);
+            slots.clear();
+            pollfds.clear();
             pollfds.push(libc::pollfd {
                 fd: self.socket.as_raw_fd(),
                 events: libc::POLLIN,
@@ -132,7 +134,7 @@ impl Listener {
                 return Ok(());
             }
 
-            for (index, slot) in slots.into_iter().enumerate() {
+            for (index, &slot) in slots.iter().enumerate() {
                 let revents = pollfds[index + 1].revents;
                 if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                     // Players send no data after connecting. A readable event means the player is gone.
@@ -178,7 +180,8 @@ impl Listener {
                 return Ok(false);
             }
             let reply = socket
-                .set_write_timeout(Some(std::time::Duration::from_millis(100)))
+                .set_nonblocking(false)
+                .and_then(|()| socket.set_write_timeout(Some(std::time::Duration::from_millis(100))))
                 .and_then(|()| socket.write_all(&pack(slot, uid).to_le_bytes()))
                 .and_then(|()| socket.write_all(&(self.path.len() as u16).to_le_bytes()))
                 .and_then(|()| socket.write_all(&self.path));
