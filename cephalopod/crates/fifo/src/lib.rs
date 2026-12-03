@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 //! The consumer side of cephalopod: [`Fifo`] sweeps every per-CPU ring of a
 //! `ceph_ring::Reader` and delivers each stream's records in sequence order, whichever rings
 //! they landed in. The daemon runs one `Fifo` for the send rings of all sessions.
@@ -5,7 +7,7 @@
 use std::sync::mpsc::{Receiver, Sender};
 
 use ceph_proto::{Control, Retire, slot, uid};
-use ceph_ring::{END_OF_STREAM, Reader};
+use ceph_ring::{END_OF_STREAM, Header, Reader};
 
 const BATCH: usize = 64;
 
@@ -15,7 +17,7 @@ const BATCH: usize = 64;
 pub struct Message<'a> {
     stream: u64,
     seq: u64,
-    payload: *const [u8],
+    len: usize,
     ring: usize,
     finish: Option<Retire>,
     reader: &'a mut Reader,
@@ -40,15 +42,13 @@ impl Message<'_> {
 
     /// The record's payload; empty for an end record.
     pub fn payload(&self) -> &[u8] {
-        // SAFETY: the slice points into the ring mapping, which stays valid while this message
-        // holds the mutable reader borrow and prevents publishing its tail.
-        unsafe { &*self.payload }
+        self.reader.payload_at(self.ring, self.len)
     }
 }
 
 impl Drop for Message<'_> {
     fn drop(&mut self) {
-        self.reader.advance(self.ring);
+        self.reader.advance_len(self.ring, self.len);
         if let Some(retire) = self.finish {
             let _ = self.retire.send(retire);
         }
@@ -84,10 +84,10 @@ struct Sweep {
 
 /// What a ring's front record is for the stream it belongs to.
 enum Front {
-    Empty,   // nothing committed at the front
-    Discard, // slot out of range, uid mismatch after a control drain, dead slot, seq < expected
-    Stalled, // live stream, seq > expected
-    Deliver { end: bool },
+    Empty,                  // nothing committed at the front
+    Discard { len: usize }, // slot out of range, uid mismatch after a control drain, dead slot, seq < expected
+    Stalled,                // live stream, seq > expected
+    Deliver { header: Header, end: bool },
 }
 
 /// Delivers each stream's records in sequence order across all rings of a `ceph_ring::Reader`.
@@ -196,18 +196,18 @@ impl Fifo {
                             self.unstall(ring);
                             self.next_ring();
                         }
-                        Front::Discard => {
-                            self.reader.advance(ring);
+                        Front::Discard { len } => {
+                            self.reader.advance_len(ring, len);
                             self.mark_progress();
                         }
                         Front::Stalled => {
                             self.stall(ring);
                             self.next_ring();
                         }
-                        Front::Deliver { end } => {
+                        Front::Deliver { header, end } => {
                             self.unstall(ring);
                             self.count_delivery();
-                            return Some(self.deliver(ring, end));
+                            return Some(self.deliver(ring, header, end));
                         }
                     }
                 }
@@ -216,31 +216,32 @@ impl Fifo {
     }
 
     fn classify(&mut self, ring: usize) -> Front {
-        let Some(header) = self.reader.front(ring) else {
+        let Some(header) = self.reader.peek(ring) else {
             return Front::Empty;
         };
         let index = slot(header.stream) as usize;
         if index >= self.slots.len() {
-            return Front::Discard;
+            return Front::Discard { len: header.len };
         }
 
         if uid(header.stream) != self.slots[index].uid {
             self.drain_control();
             if uid(header.stream) != self.slots[index].uid {
-                return Front::Discard;
+                return Front::Discard { len: header.len };
             }
         }
 
         let seq = header.seq & !END_OF_STREAM;
         let state = self.slots[index];
         if !state.live || seq < state.expected {
-            return Front::Discard;
+            return Front::Discard { len: header.len };
         }
         if seq > state.expected {
             return Front::Stalled;
         }
 
         Front::Deliver {
+            header,
             end: header.seq & END_OF_STREAM != 0,
         }
     }
@@ -286,15 +287,9 @@ impl Fifo {
         }
     }
 
-    fn deliver(&mut self, ring: usize, end: bool) -> Message<'_> {
-        let (stream, seq, payload) = {
-            let record = self.reader.view(ring);
-            (
-                record.stream,
-                record.seq & !END_OF_STREAM,
-                std::ptr::slice_from_raw_parts(record.payload.as_ptr(), record.payload.len()),
-            )
-        };
+    fn deliver(&mut self, ring: usize, header: Header, end: bool) -> Message<'_> {
+        let stream = header.stream;
+        let seq = header.seq & !END_OF_STREAM;
         let index = slot(stream) as usize;
         let state = self.slots[index];
         self.slots[index].expected += 1;
@@ -308,7 +303,7 @@ impl Fifo {
         Message {
             stream,
             seq,
-            payload,
+            len: header.len,
             ring,
             finish,
             reader: &mut self.reader,

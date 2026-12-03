@@ -27,7 +27,7 @@ fn publish(writer: &mut RingWriter, len: usize, value: u8) {
 #[test]
 fn record_crosses_physical_end_as_one_slice() {
     let (_producer, _consumer, mut writer, mut reader) = ring();
-    publish(&mut writer, reader.shared.size - 64 - HEADER_SIZE, 0);
+    publish(&mut writer, (reader.mask + 1) - 64 - HEADER_SIZE, 0);
     drop(reader.next().unwrap());
     reader.reclaim();
     let expected: Vec<_> = (0..160).map(|i| i as u8).collect();
@@ -41,7 +41,7 @@ fn record_crosses_physical_end_as_one_slice() {
 #[test]
 fn reclaim_only_releases_contiguous_prefix() {
     let (_producer, _consumer, mut writer, mut reader) = ring();
-    let quarter = reader.shared.size / 4;
+    let quarter = (reader.mask + 1) / 4;
     publish(&mut writer, quarter - HEADER_SIZE, 1);
     publish(&mut writer, quarter - HEADER_SIZE, 2);
     publish(&mut writer, 2 * quarter - HEADER_SIZE, 3);
@@ -96,7 +96,7 @@ fn outstanding_frames_detects_a_retained_clone_without_reclaiming() {
 #[test]
 fn dropping_frame_after_wrap_frees_exact_stride() {
     let (_producer, _consumer, mut writer, mut reader) = ring();
-    let size = reader.shared.size;
+    let size = reader.mask + 1;
     publish(&mut writer, size - 64 - HEADER_SIZE, 0);
     drop(reader.next().unwrap());
     reader.reclaim();
