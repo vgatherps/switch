@@ -1127,7 +1127,7 @@ impl Future for Connecting {
             let socket = stack.tcp(handle);
             match socket.state() {
                 state if connecting(state) => None,
-                tcp::State::Closed if !socket.can_recv() => {
+                tcp::State::Closed => {
                     Some(Err(if socket.reset_by_peer() { Error::Refused } else { Error::Closed }))
                 }
                 _ => Some(Ok(socket.max_segment_payload())),

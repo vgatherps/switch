@@ -146,7 +146,7 @@ impl Remote {
         let entry = self.entry(index);
         if let Some(Err(error)) = entry.opened { return Some(Err(error)); }
         if entry.closed {
-            Some(if accepting || !entry.packets.is_empty() {
+            Some(if accepting {
                 Ok(None)
             } else {
                 Err(if entry.reset { Error::Refused } else { Error::Closed })

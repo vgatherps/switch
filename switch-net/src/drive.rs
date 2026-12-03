@@ -222,8 +222,9 @@ mod tests {
         let b_polled = Rc::new(Cell::new(false));
         let b_dropped = Rc::new(Cell::new(false));
         let (bp, bd) = (b_polled.clone(), b_dropped.clone());
+        let b_flag = DropFlag(bd);
         let b = async move {
-            let _flag = DropFlag(bd);
+            let _flag = b_flag;
             bp.set(true);
         };
         let mut fut = pin!(first(ready(42u32), b));
@@ -233,9 +234,9 @@ mod tests {
 
         // `b` ready while `a` pending: returns `None` and drops `a`.
         let a_dropped = Rc::new(Cell::new(false));
-        let ad = a_dropped.clone();
+        let a_flag = DropFlag(a_dropped.clone());
         let a = async move {
-            let _flag = DropFlag(ad);
+            let _flag = a_flag;
             pending::<u32>().await
         };
         let mut fut = pin!(first(a, ready(())));
