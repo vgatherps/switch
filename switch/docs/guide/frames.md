@@ -47,7 +47,7 @@ Received frames can be narrowed or split in place without copying.
 
 - [`TcpFrame`](crate::net::TcpFrame) and [`Datagram`](crate::net::Datagram) support `advance(cnt)`, `truncate(len)`, and `slice(range)` directly, as well as `into_frame()` to unwrap the underlying [`OwnedFrame`](crate::net::OwnedFrame).
 - [`OwnedFrame`](crate::net::OwnedFrame) supports `advance(cnt)`, `truncate(len)`, `slice(range)`, and `freeze()` (turning it into an [`ImmutableFrame`](crate::net::ImmutableFrame)).
-- [`ImmutableFrame`](crate::net::ImmutableFrame) supports `advance(cnt)`, `truncate(len)`, `slice(range)`, `split_to(at)`, `split_off(at)`, `slice_ref(subset)`, `is_unique()`, and `try_own()`.
+- [`ImmutableFrame`](crate::net::ImmutableFrame) supports `advance(cnt)`, `truncate(len)`, `slice(range)`, `split_to(at)`, `split_off(at)`, `is_unique()`, and `try_own()`.
 
 ```rust
 use switch::net::{ImmutableFrame, TcpFrame};
@@ -58,12 +58,12 @@ fn split_record(mut tcp_frame: TcpFrame, header_len: usize) -> (ImmutableFrame, 
     let mut shared = tcp_frame.into_frame().freeze();
     assert!(shared.is_unique());
     let head = shared.split_to(header_len);
-    let tail = shared.slice_ref(&shared[..]);
+    let tail = shared.clone().slice(..);
     (head, tail)
 }
 ```
 
-`split_to`, `split_off`, and `slice_ref` increment the frame's reference count without copying bytes. `is_unique()` returns `true` once only one handle to the underlying buffer remains, at which point `try_own()` can reclaim an `OwnedFrame`.
+`split_to`, `split_off`, and `clone().slice(...)` increment the frame's reference count without copying bytes. `is_unique()` returns `true` once only one handle to the underlying buffer remains, at which point `try_own()` can reclaim an `OwnedFrame`.
 
 ## What holding a frame costs
 
