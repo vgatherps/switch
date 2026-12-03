@@ -352,3 +352,34 @@ fn timers_expiring_in_one_poll_wake_in_deadline_order() {
     assert_eq!(runtime.poll(5).unwrap().tasks_polled, 3);
     assert_eq!(*log.borrow(), [1, 2, 3]);
 }
+
+#[test]
+fn runtime_error_and_spawn_error_implement_display_and_error() {
+    use std::error::Error;
+
+    assert_eq!(RuntimeError::Closed.to_string(), "runtime is closed");
+    assert_eq!(RuntimeError::Panicked.to_string(), "runtime panicked");
+    assert_eq!(
+        RuntimeError::TimeRegressed {
+            current: 10,
+            supplied: 7,
+        }
+        .to_string(),
+        "runtime tick regressed: supplied 7 < current 10"
+    );
+
+    fn coerce_runtime(err: RuntimeError) -> Box<dyn Error> {
+        Box::new(err)
+    }
+    assert!(coerce_runtime(RuntimeError::Closed).source().is_none());
+
+    let mut runtime = Runtime::new(0);
+    let spawner = runtime.spawner();
+    runtime.shutdown();
+    let err = spawner.spawn(empty()).unwrap_err();
+    assert_eq!(err.to_string(), "spawn refused: runtime is closed");
+    let source = err.source().expect("SpawnError::source returns reason");
+    assert_eq!(source.to_string(), "runtime is closed");
+    let boxed: Box<dyn Error> = Box::new(err);
+    assert_eq!(boxed.to_string(), "spawn refused: runtime is closed");
+}

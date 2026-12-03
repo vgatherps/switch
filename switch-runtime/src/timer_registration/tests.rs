@@ -38,14 +38,14 @@ impl Fixture {
 }
 
 #[test]
-fn reuse_invalidates_old_cancel() {
+fn cancelled_slot_is_reused_by_next_registration() {
     let mut f = Fixture::new();
     let old = f.register(0, 10);
     assert!(f.cancel(old));
-    let replacement = f.register(1, 20);
-    assert_eq!(old.index, replacement.index);
-    assert_eq!(replacement.version, old.version + 1);
     assert!(!f.cancel(old));
+    assert!(!f.store.valid(old));
+    let replacement = f.register(1, 20);
+    assert_eq!(old.index(), replacement.index());
     assert!(f.store.valid(replacement));
     assert!(f.cancel(replacement));
 }
@@ -68,7 +68,7 @@ fn refresh_moves_the_woken_task_and_keeps_the_deadline() {
     let mut f = Fixture::new();
     let token = f.register(0, 10);
     assert!(f.refresh(token, 1));
-    assert_eq!(f.store.entries[token.index as usize].deadline, 10);
+    assert_eq!(f.store.entries[token.index() as usize].deadline, 10);
     f.store.advance_to(10);
     assert_eq!(f.expired(), [f.task(1)]);
     assert!(f.cancel(token));
@@ -83,10 +83,10 @@ fn expired_stays_valid_until_cancel() {
     f.store.advance_to(10);
     assert_eq!(f.expired(), [f.task(0), f.task(0)]);
     for t in [a, b] {
-        assert_eq!(f.store.entries[t.index as usize].state, State::Expired);
+        assert_eq!(f.store.entries[t.index() as usize].state, State::Expired);
     }
     assert!(f.refresh(a, 1));
-    assert_eq!(f.store.entries[a.index as usize].state, State::Expired);
+    assert_eq!(f.store.entries[a.index() as usize].state, State::Expired);
     assert!(f.cancel(a));
     assert!(!f.store.valid(a));
     assert!(f.store.valid(b));

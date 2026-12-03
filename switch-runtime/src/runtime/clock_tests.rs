@@ -141,3 +141,33 @@ fn closed_runtime_reports_closed_for_regressed_and_equal_ticks() {
         assert_eq!(runtime.poll(now), Err(RuntimeError::Closed));
     }
 }
+
+#[test]
+fn advancing_ns_polls_with_zero_and_distant_sleep_return_idle_until_deadline() {
+    let start = 1_000_000_000u64;
+    let mut runtime = Runtime::new(start);
+    for step in 1..=256u64 {
+        assert_eq!(runtime.poll(start + step).unwrap(), report(0, 0));
+    }
+
+    let deadline = start + 10_000_000_000;
+    let spawner = runtime.spawner();
+    let done = Rc::new(Cell::new(false));
+    #[switch_runtime::task]
+    async fn wait_until(spawner: Spawner, deadline: u64, done: Rc<Cell<bool>>) {
+        spawner.sleep_until(deadline).unwrap().await.unwrap();
+        done.set(true);
+    }
+    spawner
+        .spawn(wait_until(spawner.clone(), deadline, done.clone()))
+        .unwrap();
+    assert_eq!(runtime.poll(start + 256).unwrap(), report(1, 1));
+    for step in 257..=512u64 {
+        assert_eq!(runtime.poll(start + step).unwrap(), report(0, 1));
+    }
+    assert!(!done.get());
+    assert_eq!(runtime.poll(deadline - 1).unwrap(), report(0, 1));
+    assert!(!done.get());
+    assert_eq!(runtime.poll(deadline).unwrap(), report(1, 0));
+    assert!(done.get());
+}
