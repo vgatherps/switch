@@ -167,8 +167,8 @@ mod owner {
             let raw = mbuf.as_ptr();
             let rc = NonNull::new_unchecked(core::ptr::addr_of_mut!((*raw).__bindgen_anon_1.__bindgen_anon_1.refcnt));
             let payload = (*raw).buf_addr.cast::<u8>().add(FRAME_DATA_OFF as usize);
-            let data = NonNull::new_unchecked(raw.cast::<u8>().add(payload as usize - raw as usize));
-            Some(OwnedFrame::from_raw_parts(data, u32::from(pool.room()), rc, release, pool_origin(pool)))
+            let data_off = (payload as usize - rc.as_ptr() as usize) as u32;
+            Some(OwnedFrame::from_raw_parts(rc, data_off, u32::from(pool.room()), release, pool_origin(pool)))
         }
     }
 
@@ -264,8 +264,9 @@ mod owner {
                 if raw.is_null() { handle_alloc_error(layout); }
                 raw.write(Storage { counts: self.counts.clone(), room: self.room, references: 1 });
                 let rc = NonNull::new_unchecked(core::ptr::addr_of_mut!((*raw).references));
+                let data_off = (size_of::<Storage>() + TX_HEADROOM - offset_of!(Storage, references)) as u32;
                 self.counts.live.set(self.counts.live.get() + 1);
-                Some(OwnedFrame::from_raw_parts(start(rc), self.room, rc, release, pool_origin(self)))
+                Some(OwnedFrame::from_raw_parts(rc, data_off, self.room, release, pool_origin(self)))
             }
         }
 
