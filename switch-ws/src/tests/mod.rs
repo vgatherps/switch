@@ -61,18 +61,29 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 
 pub struct VecFrame {
     pub data: Vec<u8>,
+    pub pos: usize,
     pub stamp: u64,
+}
+
+impl VecFrame {
+    pub fn new(data: Vec<u8>, stamp: u64) -> Self {
+        Self { data, pos: 0, stamp }
+    }
 }
 
 impl RxFrame for VecFrame {
     fn payload(&self) -> &[u8] {
-        &self.data
+        &self.data[self.pos..]
     }
     fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        &mut self.data[self.pos..]
     }
     fn rx_timestamp(&self) -> u64 {
         self.stamp
+    }
+    fn advance(&mut self, cnt: usize) {
+        assert!(self.pos + cnt <= self.data.len());
+        self.pos += cnt;
     }
 }
 
@@ -229,7 +240,7 @@ pub fn stamp(i: usize) -> u64 {
 pub fn drive(rx: &mut Rx, chunks: &[&[u8]]) -> Run {
     let mut msgs = Vec::new();
     for (i, c) in chunks.iter().enumerate() {
-        let f = VecFrame { data: c.to_vec(), stamp: stamp(i) };
+        let f = VecFrame::new(c.to_vec(), stamp(i));
         let p = f.data.as_ptr() as usize;
         // Raw holds only the frame pushed last, so a direct message is in it (an earlier
         // frame's freed memory may hold the scratch since)

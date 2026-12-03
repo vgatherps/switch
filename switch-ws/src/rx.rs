@@ -1,6 +1,9 @@
 //! Receive core: parses WebSocket frames (RFC 6455) out of the lower layer's
 //! runs and hands out messages that borrow the received bytes in place.
 
+use switch_frame::ImmutableFrame;
+use switch_tls::ChunkSlice;
+
 use crate::lower::PlainRx;
 use crate::mask::apply as unmask;
 use crate::utf8::Utf8;
@@ -394,16 +397,17 @@ impl Core {
     /// Parse `buf` (one run, first byte stamped `stamp`) until a message is
     /// complete or the run ends. Returns the bytes used: on a direct message
     /// this stops before its payload, which stays in the run.
-    fn step(&mut self, buf: &mut [u8], stamp: u64) -> Result<(usize, Option<Located>), Stop> {
+    fn step(&mut self, mut buf: ChunkSlice<'_>, stamp: u64) -> Result<(usize, Option<Located>), Stop> {
         let mut pos = 0;
+        let total = buf.as_slice().len();
         loop {
             let mut f = match self.frame {
                 Some(f) => f,
                 None => {
-                    if pos == buf.len() {
+                    if pos == total {
                         return Ok((pos, None));
                     }
-                    let (used, h) = self.gather(&buf[pos..], stamp);
+                    let (used, h) = self.gather(&buf.as_slice()[pos..], stamp);
                     pos += used;
                     match h {
                         Some(h) => self.validate(h)?,
@@ -411,12 +415,12 @@ impl Core {
                     }
                 }
             };
-            let avail = buf.len() - pos;
+            let avail = total - pos;
             match f.body {
                 Body::Control => {
                     let n = f.left.min(avail);
                     let dst = &mut self.ctrl.buf[self.ctrl.len..self.ctrl.len + n];
-                    dst.copy_from_slice(&buf[pos..pos + n]);
+                    dst.copy_from_slice(&buf.as_slice()[pos..pos + n]);
                     unmask(dst, f.mask, &mut f.phase);
                     self.ctrl.len += n;
                     pos += n;
@@ -431,8 +435,13 @@ impl Core {
                 Body::Undecided => {
                     let kind = if f.op == Op::Text { Kind::Text } else { Kind::Binary };
                     if f.fin && f.left <= avail {
-                        let payload = &mut buf[pos..pos + f.left];
-                        unmask(payload, f.mask, &mut f.phase);
+                        if f.mask.is_some() {
+                            let ChunkSlice::Mut(ref mut slice) = buf else {
+                                unreachable!("masked frame in frozen read-only buffer");
+                            };
+                            unmask(&mut slice[pos..pos + f.left], f.mask, &mut f.phase);
+                        }
+                        let payload = &buf.as_slice()[pos..pos + f.left];
                         if kind == Kind::Text && core::str::from_utf8(payload).is_err() {
                             return Err(ProtocolError::InvalidUtf8.into());
                         }
@@ -451,16 +460,17 @@ impl Core {
                 }
                 Body::Scratch => {
                     let n = f.left.min(avail);
-                    let piece = &mut buf[pos..pos + n];
+                    // grown by the bytes received, not the length a header claims (the header
+                    // checks kept the message within `max_message`)
+                    grow(&mut self.scratch, n, self.max_message);
+                    let start = self.scratch.len();
+                    self.scratch.extend_from_slice(&buf.as_slice()[pos..pos + n]);
+                    let piece = &mut self.scratch[start..start + n];
                     unmask(piece, f.mask, &mut f.phase);
                     let msg = self.msg.expect("scratch frame without message");
                     if msg.kind == Kind::Text && self.utf8.feed(piece).is_err() {
                         return Err(ProtocolError::InvalidUtf8.into());
                     }
-                    // grown by the bytes received, not the length a header claims (the header
-                    // checks kept the message within `max_message`)
-                    grow(&mut self.scratch, n, self.max_message);
-                    self.scratch.extend_from_slice(piece);
                     pos += n;
                     f.left -= n;
                     if f.left > 0 {
@@ -540,6 +550,12 @@ impl<R: PlainRx> WsRx<R> {
         Ok(self.take_message())
     }
 
+    #[cfg(test)]
+    pub fn recv_owned(&mut self, tx: &mut R::Tx) -> Result<Option<OwnedMessage>, WsError<R::Error>> {
+        self.has_message(tx)?;
+        Ok(self.take_owned_message())
+    }
+
     /// The message the last `has_message` found, once; `None` if it found none. Parses
     /// nothing.
     pub(crate) fn take_message(&mut self) -> Option<Message<'_>> {
@@ -547,6 +563,32 @@ impl<R: PlainRx> WsRx<R> {
         Some(Message {
             kind: at.kind,
             bytes: if at.direct { &self.lower.current()[..at.len] } else { &self.core.scratch[..at.len] },
+            rx_timestamp: at.stamp,
+        })
+    }
+
+    /// The message the last `has_message` found as an owned (`'static`) [`OwnedMessage`], once.
+    /// Returns [`Payload::Frame`] zero-copy when the payload sits directly in an
+    /// `OwnedFrame`-backed RX buffer and slicing does not alias trailing undecrypted/masked
+    /// bytes; falls back to [`Payload::Bytes`] otherwise.
+    pub(crate) fn take_owned_message(&mut self) -> Option<OwnedMessage> {
+        let at = self.ready.take()?;
+        let payload = if at.direct {
+            let allow_freeze_tail = self.core.role == Role::Client;
+            self.pending = 0;
+            if let Some(frame) = self.lower.take_frame(at.len, allow_freeze_tail) {
+                Payload::Frame(frame)
+            } else {
+                let bytes = self.lower.current()[..at.len].to_vec();
+                self.lower.consume(at.len);
+                Payload::Bytes(bytes)
+            }
+        } else {
+            Payload::Bytes(self.core.scratch[..at.len].to_vec())
+        };
+        Some(OwnedMessage {
+            kind: at.kind,
+            payload,
             rx_timestamp: at.stamp,
         })
     }
@@ -672,9 +714,120 @@ impl Message<'_> {
     }
 }
 
+/// Owned payload of a received WebSocket message.
+///
+/// Single-frame messages backed by an RX buffer arrive as [`Payload::Frame`] with zero copies;
+/// messages spanning TCP segments, TLS records, or WebSocket fragments arrive as [`Payload::Bytes`].
+/// Holding a [`Payload::Frame`] keeps its underlying RX buffer (DPDK RX mbuf or Junction ring slot)
+/// until dropped.
+#[derive(Debug)]
+pub enum Payload {
+    Frame(ImmutableFrame),
+    Bytes(Vec<u8>),
+}
+
+impl core::ops::Deref for Payload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Frame(f) => f,
+            Self::Bytes(v) => v,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Payload {
+    /// Returns the underlying [`ImmutableFrame`] if this payload is zero-copy frame-backed.
+    pub fn into_frame(self) -> Option<ImmutableFrame> {
+        match self {
+            Self::Frame(f) => Some(f),
+            Self::Bytes(_) => None,
+        }
+    }
+
+    /// Converts the payload into a `Vec<u8>`, copying only if it is [`Payload::Frame`].
+    pub fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Frame(f) => f.to_vec(),
+            Self::Bytes(v) => v,
+        }
+    }
+}
+
+/// An owned (`'static`) received Text or Binary message.
+///
+/// Unlike [`Message`], holding an `OwnedMessage` does not borrow the connection, so it can be
+/// kept across subsequent receives, cloned via [`ImmutableFrame`] for fan-out, or passed directly
+/// to `send`. Single-frame messages backed by an RX frame are delivered zero-copy as
+/// [`Payload::Frame`].
+#[derive(Debug)]
+pub struct OwnedMessage {
+    kind: Kind,
+    payload: Payload,
+    rx_timestamp: u64,
+}
+
+impl OwnedMessage {
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The payload bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// The payload as text for a Text message, `None` for Binary. The UTF-8 was checked on
+    /// receipt, so this does not check it again.
+    pub fn text(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Text => {
+                let bytes = self.bytes();
+                debug_assert!(core::str::from_utf8(bytes).is_ok(), "validated text changed");
+                // SAFETY: a Text message's bytes were validated as UTF-8 on receipt and `Payload`
+                // owns immutable bytes (`ImmutableFrame` or owned `Vec<u8>`) that cannot be mutated.
+                Some(unsafe { core::str::from_utf8_unchecked(bytes) })
+            }
+            Kind::Binary => None,
+        }
+    }
+
+    /// The NIC receive stamp of the frame where the message began (over TLS, where the record
+    /// holding its first byte began); 0 if the NIC gave none.
+    pub fn rx_timestamp(&self) -> u64 {
+        self.rx_timestamp
+    }
+
+    /// Borrows the underlying [`Payload`].
+    pub fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// Consumes the message and returns its [`Payload`].
+    pub fn into_payload(self) -> Payload {
+        self.payload
+    }
+
+    /// Returns the underlying [`ImmutableFrame`] if this message is zero-copy frame-backed.
+    pub fn into_frame(self) -> Option<ImmutableFrame> {
+        self.payload.into_frame()
+    }
+}
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+    use core::ptr::{NonNull, addr_of_mut};
+    use std::rc::Rc;
+
+    use switch_frame::OwnedFrame;
     use switch_tls::RxFrame;
 
     use super::*;
@@ -692,11 +845,81 @@ mod tests {
         fn rx_timestamp(&self) -> u64 {
             0
         }
+        fn advance(&mut self, cnt: usize) {
+            self.0.drain(..cnt);
+        }
+    }
+
+    struct StampedFrame {
+        frame: OwnedFrame,
+        stamp: u64,
+    }
+
+    impl RxFrame for StampedFrame {
+        fn payload(&self) -> &[u8] {
+            &self.frame
+        }
+        fn payload_mut(&mut self) -> &mut [u8] {
+            &mut self.frame
+        }
+        fn rx_timestamp(&self) -> u64 {
+            self.stamp
+        }
+        fn advance(&mut self, cnt: usize) {
+            self.frame.advance(cnt);
+        }
+        fn into_frame(self) -> Result<OwnedFrame, Self> {
+            Ok(self.frame)
+        }
+    }
+
+    fn heap_frame(bytes: &[u8], stamp: u64, releases: &Rc<Cell<usize>>) -> StampedFrame {
+        #[repr(C)]
+        struct Buf {
+            refs: u16,
+            data: [u8; 512],
+            releases: Rc<Cell<usize>>,
+        }
+        unsafe extern "C" fn release(rc: NonNull<u16>, _: *mut ()) {
+            let b = unsafe { Box::from_raw(rc.as_ptr().cast::<Buf>()) };
+            b.releases.set(b.releases.get() + 1);
+        }
+
+        assert!(bytes.len() <= 512);
+        let mut buf = Box::new(Buf {
+            refs: 1,
+            data: [0; 512],
+            releases: releases.clone(),
+        });
+        buf.data[..bytes.len()].copy_from_slice(bytes);
+        let ptr = Box::into_raw(buf);
+        let frame = unsafe {
+            let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
+            let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
+            OwnedFrame::from_raw_parts(
+                data,
+                u32::try_from(bytes.len()).unwrap(),
+                rc,
+                release,
+                core::ptr::null_mut(),
+            )
+        };
+        StampedFrame { frame, stamp }
     }
 
     fn frame(b0: u8, payload: &[u8]) -> Vec<u8> {
         assert!(payload.len() < 126);
         [&[b0, payload.len() as u8][..], payload].concat()
+    }
+
+    fn masked_frame(b0: u8, key: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 126);
+        let mut out = vec![b0, 0x80 | payload.len() as u8];
+        out.extend_from_slice(&key);
+        let start = out.len();
+        out.resize(start + payload.len(), 0);
+        crate::mask::copy_masked(&mut out[start..], payload, key);
+        out
     }
 
     /// `text()` gives back the validated payload without checking it again: a direct message
@@ -720,5 +943,106 @@ mod tests {
         assert!(rx.recv(&mut ()).unwrap().is_none());
         rx.push(F(frame(0x82, &[0xff])));
         assert_eq!(rx.recv(&mut ()).unwrap().unwrap().text(), None);
+    }
+
+    /// 5 WS messages coalesced in a single client `OwnedFrame` all arrive as zero-copy
+    /// `Payload::Frame` slices; the backing RX frame is released only after all 5 drop.
+    #[test]
+    fn ws_client_coalesced_segment_returns_zero_copy_frames() {
+        let releases = Rc::new(Cell::new(0));
+        let mut wire = Vec::new();
+        let expected = ["one", "two€", "three", "four", "five𝄞"];
+        for msg in expected {
+            wire.extend_from_slice(&frame(0x81, msg.as_bytes()));
+        }
+        let mut rx = WsRx::new(Raw::new(), Config::new(Role::Client, Limits::default()));
+        rx.push(heap_frame(&wire, 42, &releases));
+
+        let mut owned = Vec::new();
+        for want in expected {
+            let m = rx.recv_owned(&mut ()).unwrap().expect("coalesced message");
+            assert_eq!(m.kind(), Kind::Text);
+            assert_eq!(m.text(), Some(want));
+            assert_eq!(m.rx_timestamp(), 42);
+            assert!(matches!(m.payload(), Payload::Frame(_)), "expected zero-copy frame for {want}");
+            owned.push(m);
+        }
+        assert!(rx.recv_owned(&mut ()).unwrap().is_none());
+        assert_eq!(releases.get(), 0, "backing frame must stay live while slices exist");
+
+        for m in owned.drain(..4) {
+            drop(m);
+            assert_eq!(releases.get(), 0);
+        }
+        drop(owned);
+        assert_eq!(releases.get(), 1, "backing frame releases once after final slice drops");
+    }
+
+    /// Server role receiving masked frames: a single masked message in one frame returns zero-copy
+    /// `Payload::Frame`; two masked messages in one frame return `Payload::Bytes` for the first
+    /// (keeping mutable ownership to unmask the second) and `Payload::Frame` for the final one.
+    #[test]
+    fn ws_server_masked_single_vs_coalesced() {
+        let releases = Rc::new(Cell::new(0));
+        let mut rx = WsRx::new(Raw::new(), Config::new(Role::Server, Limits::default()));
+
+        // Single masked message -> zero-copy Frame.
+        let one = masked_frame(0x82, [1, 2, 3, 4], b"solo");
+        rx.push(heap_frame(&one, 7, &releases));
+        let m = rx.recv_owned(&mut ()).unwrap().unwrap();
+        assert_eq!(m.bytes(), b"solo");
+        assert_eq!(m.rx_timestamp(), 7);
+        assert!(matches!(m.payload(), Payload::Frame(_)));
+        assert!(rx.recv_owned(&mut ()).unwrap().is_none());
+        assert_eq!(releases.get(), 0);
+        drop(m);
+        assert_eq!(releases.get(), 1);
+
+        // Two masked messages coalesced -> first Bytes, second Frame.
+        let mut two = masked_frame(0x81, [5, 6, 7, 8], b"first");
+        two.extend_from_slice(&masked_frame(0x81, [9, 10, 11, 12], b"second"));
+        rx.push(heap_frame(&two, 8, &releases));
+        let m1 = rx.recv_owned(&mut ()).unwrap().unwrap();
+        assert_eq!(m1.text(), Some("first"));
+        assert!(matches!(m1.payload(), Payload::Bytes(_)));
+        let m2 = rx.recv_owned(&mut ()).unwrap().unwrap();
+        assert_eq!(m2.text(), Some("second"));
+        assert!(matches!(m2.payload(), Payload::Frame(_)));
+        assert!(rx.recv_owned(&mut ()).unwrap().is_none());
+        assert_eq!(releases.get(), 1);
+        drop(m1);
+        assert_eq!(releases.get(), 1);
+        drop(m2);
+        assert_eq!(releases.get(), 2);
+    }
+
+    /// `OwnedMessage` preserves validated UTF-8 `text()`, `Payload::into_frame()`, and
+    /// `Payload::into_vec()` across both frame-backed and straddling scratch-backed messages.
+    #[test]
+    fn owned_message_text_and_payload_conversions() {
+        let releases = Rc::new(Cell::new(0));
+        let mut rx = WsRx::new(Raw::new(), Config::new(Role::Client, Limits::default()));
+
+        let direct = frame(0x81, "hello €".as_bytes());
+        rx.push(heap_frame(&direct, 10, &releases));
+        let m = rx.recv_owned(&mut ()).unwrap().unwrap();
+        assert_eq!(m.text(), Some("hello €"));
+        let f = m.into_frame().expect("direct message is frame-backed");
+        assert_eq!(&*f, "hello €".as_bytes());
+        assert_eq!(releases.get(), 0);
+        drop(f);
+        assert_eq!(releases.get(), 1);
+
+        let split = frame(0x81, "split 𝄞".as_bytes());
+        rx.push(heap_frame(&split[..4], 11, &releases));
+        assert!(rx.recv_owned(&mut ()).unwrap().is_none());
+        assert_eq!(releases.get(), 2);
+        rx.push(heap_frame(&split[4..], 12, &releases));
+        let m = rx.recv_owned(&mut ()).unwrap().unwrap();
+        assert_eq!(m.text(), Some("split 𝄞"));
+        assert_eq!(m.rx_timestamp(), 11);
+        assert!(matches!(m.payload(), Payload::Bytes(_)));
+        assert_eq!(m.into_payload().into_vec(), "split 𝄞".as_bytes());
+        assert_eq!(releases.get(), 3);
     }
 }

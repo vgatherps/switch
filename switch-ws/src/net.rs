@@ -18,7 +18,7 @@ use switch_net::{Error as NetError, NetHandle, TcpFrame, TcpRx, TcpStream};
 
 use crate::lower::{PlainRx, PlainTx};
 use crate::raw::Raw;
-use crate::rx::{Config, Kind, Limits, Message, Role, WsRx};
+use crate::rx::{Config, Kind, Limits, Message, OwnedMessage, Role, WsRx};
 use crate::session::{Input, InputEnd, Session};
 pub use crate::tx::Failure;
 use crate::tx::{TxCore, TxError, max_control_frame};
@@ -301,7 +301,7 @@ async fn read_head(rx: &mut Raw<TcpFrame, SwitchTx>, tx: &mut SwitchTx, tcp: &mu
     loop {
         match rx.chunk(tx)? {
             Some(run) => {
-                let (taken, done) = upgrade::read_head(&mut head, run.bytes).map_err(Error::Upgrade)?;
+                let (taken, done) = upgrade::read_head(&mut head, run.bytes.as_slice()).map_err(Error::Upgrade)?;
                 rx.consume(taken);
                 if done {
                     return Ok(head);
@@ -424,6 +424,14 @@ impl<T: sealed::Transport> Conn<T> {
     /// frame.
     pub async fn recv_with_sender(&mut self) -> Result<Option<(Message<'_>, Sender<'_, T>)>, Error> {
         Ok(self.0.recv_with_sender().await.map_err(Error::Failed)?.map(|(message, tx)| (message, Sender(tx))))
+    }
+
+    /// Receives the next message as an owned (`'static`) [`OwnedMessage`], without borrowing
+    /// the connection. Single-frame messages backed by an RX buffer arrive zero-copy as
+    /// [`Payload::Frame`](crate::Payload::Frame); straddling, fragmented, or masked-coalesced
+    /// messages fall back to [`Payload::Bytes`](crate::Payload::Bytes).
+    pub async fn recv_owned(&mut self) -> Result<Option<OwnedMessage>, Error> {
+        self.0.recv_owned().await.map_err(Error::Failed)
     }
 
     /// Sends `payload` as one message, after what earlier calls left, and returns once all of

@@ -3,7 +3,8 @@
 //! frame sender sending). Crate-private: switch-ws is tied to these two, and the traits exist so
 //! the core runs on test frames too.
 
-use switch_tls::{Chunk, FrameTx, RxFrame, Sealed, TlsRx, TlsTx};
+use switch_frame::ImmutableFrame;
+use switch_tls::{FrameTx, RxChunk, RxFrame, Sealed, TlsRx, TlsTx};
 
 /// A byte stream delivered as frames.
 ///
@@ -20,7 +21,14 @@ pub trait PlainRx {
     /// The unconsumed rest of the current run; `None` when a `push` is needed, by which point
     /// every fully consumed frame has been dropped. Without an intervening `consume`, a second
     /// call returns the same bytes, including changes the caller made to them.
-    fn chunk(&mut self, tx: &mut Self::Tx) -> Result<Option<Chunk<'_>>, Self::Error>;
+    fn chunk(&mut self, tx: &mut Self::Tx) -> Result<Option<RxChunk<'_>>, Self::Error>;
+    /// Takes the next `len` bytes of the current run as a zero-copy [`ImmutableFrame`],
+    /// consuming them. When `allow_freeze_tail` is `false` (server role receiving masked frames),
+    /// returns `None` if trailing bytes remain in the backing frame so mutable ownership is kept.
+    fn take_frame(&mut self, len: usize, allow_freeze_tail: bool) -> Option<ImmutableFrame> {
+        let _ = (len, allow_freeze_tail);
+        None
+    }
     /// The unconsumed bytes of the run the last `chunk` returned; empty if none. Exactly those
     /// bytes, unchanged, until the next `chunk` or `push`: text validated at receipt is read
     /// back through this without validating again.
@@ -62,8 +70,15 @@ impl<F: RxFrame, L: FrameTx> PlainRx for TlsRx<F, L> {
         TlsRx::push(self, f)
     }
 
-    fn chunk(&mut self, tx: &mut TlsTx<L>) -> Result<Option<Chunk<'_>>, switch_tls::Error> {
-        TlsRx::chunk(self, tx)
+    fn chunk(&mut self, tx: &mut TlsTx<L>) -> Result<Option<RxChunk<'_>>, switch_tls::Error> {
+        TlsRx::chunk_slice(self, tx)
+    }
+
+    fn take_frame(&mut self, len: usize, allow_freeze_tail: bool) -> Option<ImmutableFrame> {
+        if !allow_freeze_tail && len < TlsRx::current(self).len() {
+            return None;
+        }
+        TlsRx::take_frame(self, len)
     }
 
     fn current(&self) -> &[u8] {

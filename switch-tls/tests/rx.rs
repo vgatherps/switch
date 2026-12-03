@@ -210,10 +210,7 @@ fn bytes_after_close_notify_are_ignored() {
     assert_eq!(received.got.len(), 1);
     assert!(received.rx.eof());
 
-    let ignored = VecFrame {
-        data: b"ignored".to_vec(),
-        stamp: 9,
-    };
+    let ignored = VecFrame::new(b"ignored".to_vec(), 9);
     received.rx.push(ignored);
     assert!(received.rx.chunk(&mut peer.tx).unwrap().is_none());
     assert_eq!(received.rx.fin(&mut peer.tx), Ok(()));
@@ -251,16 +248,10 @@ fn push_before_chunk_drained_panics() {
     let mut stream = Stream::default();
     peer.send(&mut stream, b"hello");
     let mut rx = TlsRx::<VecFrame, TestTx>::new();
-    let first = VecFrame {
-        data: stream.bytes,
-        stamp: 0,
-    };
+    let first = VecFrame::new(stream.bytes, 0);
     rx.push(first);
     assert!(rx.chunk(&mut peer.tx).unwrap().is_some());
-    let second = VecFrame {
-        data: vec![],
-        stamp: 1,
-    };
+    let second = VecFrame::new(vec![], 1);
     rx.push(second);
 }
 
@@ -431,6 +422,9 @@ impl switch_tls::RxFrame for LiveFrame {
     fn rx_timestamp(&self) -> u64 {
         0
     }
+    fn advance(&mut self, cnt: usize) {
+        self.data.drain(..cnt);
+    }
 }
 
 /// `discard` with a record's run held in the frame and another record behind it: the frame
@@ -456,7 +450,7 @@ fn discard_releases_the_frame_and_the_run() {
 /// A fresh receive half with frame `stamp` holding `data`.
 fn pushed(data: Vec<u8>, stamp: u64) -> TlsRx<VecFrame, TestTx> {
     let mut rx = TlsRx::new();
-    rx.push(VecFrame { data, stamp });
+    rx.push(VecFrame::new(data, stamp));
     rx
 }
 
@@ -511,7 +505,7 @@ fn current_of_a_straddling_record_is_its_plaintext() {
     let cut = stream.records[0].wire.start + 3;
     let mut rx = pushed(stream.bytes[..cut].to_vec(), 0);
     assert!(rx.chunk(&mut peer.tx).unwrap().is_none());
-    rx.push(VecFrame { data: stream.bytes[cut..].to_vec(), stamp: 1 });
+    rx.push(VecFrame::new(stream.bytes[cut..].to_vec(), 1));
     assert_eq!(rx.chunk(&mut peer.tx).unwrap().unwrap().bytes, "split €".as_bytes());
     assert_eq!(rx.current(), "split €".as_bytes());
     assert_eq!(rx.chunk(&mut peer.tx).unwrap().unwrap().rx_timestamp, 0);
@@ -568,4 +562,146 @@ fn split_invalid_post_handshake_message_queues_single_alert() {
     // Exactly one TLS 1.3 encrypted alert record: 5 B header + 2 B alert + 1 B type + 16 B tag.
     assert_eq!(wire.sent.borrow().len(), 5 + 2 + 1 + 16);
 }
+
+fn owned_rx_frame(bytes: &[u8], releases: &std::rc::Rc<std::cell::Cell<usize>>) -> switch_frame::OwnedFrame {
+    use std::cell::Cell;
+    use std::ptr::{NonNull, addr_of_mut};
+    use std::rc::Rc;
+
+    #[repr(C)]
+    struct HeapBuf {
+        refs: u16,
+        data: [u8; 4096],
+        releases: Rc<Cell<usize>>,
+    }
+    unsafe extern "C" fn release(rc: NonNull<u16>, _: *mut ()) {
+        let b = unsafe { Box::from_raw(rc.as_ptr().cast::<HeapBuf>()) };
+        b.releases.set(b.releases.get() + 1);
+    }
+
+    assert!(bytes.len() <= 4096);
+    let mut buf = Box::new(HeapBuf {
+        refs: 1,
+        data: [0; 4096],
+        releases: releases.clone(),
+    });
+    buf.data[..bytes.len()].copy_from_slice(bytes);
+    let ptr = Box::into_raw(buf);
+    unsafe {
+        let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
+        let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
+        switch_frame::OwnedFrame::from_raw_parts(
+            data,
+            u32::try_from(bytes.len()).unwrap(),
+            rc,
+            release,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// A single TLS record inside one `OwnedFrame` hands out its plaintext as a zero-copy
+/// `ImmutableFrame`, releasing the backing buffer only after the returned handle drops.
+#[test]
+fn single_record_take_frame_is_zero_copy() {
+    let mut peer = connect(None);
+    let mut tickets = Stream::default();
+    peer.flush(&mut tickets);
+    let mut rx: TlsRx<switch_frame::OwnedFrame, TestTx> = TlsRx::new();
+    let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+    rx.push(owned_rx_frame(&tickets.bytes, &releases));
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+    assert_eq!(releases.get(), 1);
+
+    let mut stream = Stream::default();
+    peer.send(&mut stream, b"zero-copy tls payload");
+    let frame = owned_rx_frame(&stream.bytes, &releases);
+    let base_ptr = frame.as_ptr();
+    rx.push(frame);
+    let chunk = rx.chunk_slice(&mut peer.tx).unwrap().unwrap();
+    assert_eq!(chunk.bytes.as_slice(), b"zero-copy tls payload");
+    let len = chunk.bytes.as_slice().len();
+
+    let taken = rx.take_frame(len).expect("single-record OwnedFrame yields ImmutableFrame");
+    assert_eq!(&*taken, b"zero-copy tls payload");
+    // Points directly into the original RX buffer (5 B TLS record header ahead of plaintext).
+    assert_eq!(taken.as_ptr(), unsafe { base_ptr.add(5) });
+    assert_eq!(releases.get(), 1);
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+    assert_eq!(releases.get(), 1);
+    drop(taken);
+    assert_eq!(releases.get(), 2);
+}
+
+/// Multiple logical messages packed inside a single TLS record all return zero-copy
+/// `ImmutableFrame` slices sharing the same backing RX frame; `release` runs once after all drop.
+#[test]
+fn multiple_ws_messages_in_one_tls_record_share_single_rx_frame() {
+    let mut peer = connect(None);
+    let mut tickets = Stream::default();
+    peer.flush(&mut tickets);
+    let mut rx: TlsRx<switch_frame::OwnedFrame, TestTx> = TlsRx::new();
+    let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+    rx.push(owned_rx_frame(&tickets.bytes, &releases));
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+
+    let mut stream = Stream::default();
+    peer.send(&mut stream, b"AAfirstBBsecondCCthird");
+    rx.push(owned_rx_frame(&stream.bytes, &releases));
+
+    let mut slices = Vec::new();
+    for (hdr, body) in [(2, b"first".as_slice()), (2, b"second".as_slice()), (2, b"third".as_slice())] {
+        let c = rx.chunk_slice(&mut peer.tx).unwrap().unwrap();
+        assert!(c.bytes.as_slice().len() >= hdr + body.len());
+        rx.consume(hdr);
+        let s = rx.take_frame(body.len()).expect("zero-copy slice inside frozen record");
+        assert_eq!(&*s, body);
+        slices.push(s);
+    }
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+    // All 3 slices share the backing buffer: release has not fired yet.
+    assert_eq!(releases.get(), 1);
+    drop(slices.pop());
+    drop(slices.pop());
+    assert_eq!(releases.get(), 1);
+    drop(slices.pop());
+    assert_eq!(releases.get(), 2);
+}
+
+/// A frame holding two coalesced TLS records falls back to `None` on the first record (keeping
+/// unique mutable ownership for decrypting the second) and returns `Some(ImmutableFrame)` on
+/// the final record.
+#[test]
+fn multi_record_frame_falls_back_cleanly_without_aliasing() {
+    let mut peer = connect(None);
+    let mut tickets = Stream::default();
+    peer.flush(&mut tickets);
+    let mut rx: TlsRx<switch_frame::OwnedFrame, TestTx> = TlsRx::new();
+    let releases = std::rc::Rc::new(std::cell::Cell::new(0));
+    rx.push(owned_rx_frame(&tickets.bytes, &releases));
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+
+    let mut stream = Stream::default();
+    peer.send(&mut stream, b"record-one");
+    peer.send(&mut stream, b"record-two");
+    rx.push(owned_rx_frame(&stream.bytes, &releases));
+
+    // Record 1: trailing undecrypted record follows -> take_frame returns None without consuming.
+    let c1 = rx.chunk_slice(&mut peer.tx).unwrap().unwrap();
+    assert_eq!(c1.bytes.as_slice(), b"record-one");
+    assert!(rx.take_frame(10).is_none());
+    assert_eq!(rx.current(), b"record-one");
+    rx.consume(10);
+
+    // Record 2 (final record): no undecrypted bytes follow -> zero-copy ImmutableFrame!
+    let c2 = rx.chunk_slice(&mut peer.tx).unwrap().unwrap();
+    assert_eq!(c2.bytes.as_slice(), b"record-two");
+    let f2 = rx.take_frame(10).expect("final record in multi-record frame yields ImmutableFrame");
+    assert_eq!(&*f2, b"record-two");
+    assert!(rx.chunk_slice(&mut peer.tx).unwrap().is_none());
+    assert_eq!(releases.get(), 1);
+    drop(f2);
+    assert_eq!(releases.get(), 2);
+}
+
 

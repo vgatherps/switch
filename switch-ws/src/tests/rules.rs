@@ -282,11 +282,11 @@ fn pong_is_owed_once_per_ping() {
     let mut r = rx(Role::Client);
     assert_eq!(r.take_pong(), None);
     let ping = encode(fin(PING), None, b"hb");
-    r.push(VecFrame { data: ping.clone(), stamp: 0 });
+    r.push(VecFrame::new(ping.clone(), 0));
     assert!(r.recv(&mut ()).unwrap().is_none());
     assert_eq!(r.take_pong(), Some(&b"hb"[..]));
     assert_eq!(r.take_pong(), None);
-    r.push(VecFrame { data: ping, stamp: 1 });
+    r.push(VecFrame::new(ping, 1));
     assert!(r.recv(&mut ()).unwrap().is_none());
     assert_eq!(r.take_pong(), Some(&b"hb"[..]));
     assert_eq!(r.take_pong(), None);
@@ -312,6 +312,9 @@ impl RxFrame for CountedFrame {
     }
     fn rx_timestamp(&self) -> u64 {
         0
+    }
+    fn advance(&mut self, cnt: usize) {
+        self.data.drain(..cnt);
     }
 }
 

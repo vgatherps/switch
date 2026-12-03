@@ -415,10 +415,7 @@ fn sealing_while_a_handshake_message_is_half_received() {
     let cut = tickets[0].end;
 
     let mut rx = TlsRx::<VecFrame, TestTx>::new();
-    let first = VecFrame {
-        data: stream.bytes[..cut].to_vec(),
-        stamp: 0,
-    };
+    let first = VecFrame::new(stream.bytes[..cut].to_vec(), 0);
     rx.push(first);
     assert!(rx.chunk(&mut peer.tx).unwrap().is_none());
 
@@ -426,10 +423,7 @@ fn sealing_while_a_handshake_message_is_half_received() {
     assert_eq!(peer.deliver().unwrap(), b"mid");
     assert!(!peer.tx.has_pending());
 
-    let rest = VecFrame {
-        data: stream.bytes[cut..].to_vec(),
-        stamp: 1,
-    };
+    let rest = VecFrame::new(stream.bytes[cut..].to_vec(), 1);
     rx.push(rest);
     let chunk = rx.chunk(&mut peer.tx).unwrap().unwrap();
     assert_eq!(chunk.bytes, b"after the ticket");

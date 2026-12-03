@@ -32,6 +32,14 @@ impl RxFrame for TcpFrame {
     fn rx_timestamp(&self) -> u64 {
         TcpFrame::rx_timestamp(self)
     }
+
+    fn advance(&mut self, cnt: usize) {
+        TcpFrame::advance(self, cnt);
+    }
+
+    fn into_frame(self) -> Result<switch_frame::OwnedFrame, Self> {
+        Ok(TcpFrame::into_frame(self))
+    }
 }
 
 impl TxFrame for switch_net::OwnedFrame {
