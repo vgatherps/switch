@@ -407,7 +407,7 @@ impl FramePool {
         let rc = NonNull::new(Box::into_raw(buffer).cast::<u16>()).expect("nonempty buffer");
         // SAFETY: one uniquely owned allocation contains the count then capacity initialized
         // payload bytes. The frame retains the pool, and final release returns this allocation.
-        Some(unsafe { OwnedFrame::from_raw_parts(rc.cast::<u8>().add(2), self.capacity, rc,
+        Some(unsafe { OwnedFrame::from_raw_parts(rc, 2, self.capacity,
             release_buffer, Rc::into_raw(self.clone()).cast_mut().cast()) })
     }
 }
