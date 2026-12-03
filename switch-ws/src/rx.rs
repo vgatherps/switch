@@ -895,11 +895,11 @@ mod tests {
         let ptr = Box::into_raw(buf);
         let frame = unsafe {
             let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
-            let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
+            let data_off = (core::mem::offset_of!(Buf, data) - core::mem::offset_of!(Buf, refs)) as u32;
             OwnedFrame::from_raw_parts(
-                data,
-                u32::try_from(bytes.len()).unwrap(),
                 rc,
+                data_off,
+                u32::try_from(bytes.len()).unwrap(),
                 release,
                 core::ptr::null_mut(),
             )

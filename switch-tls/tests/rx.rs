@@ -589,11 +589,11 @@ fn owned_rx_frame(bytes: &[u8], releases: &std::rc::Rc<std::cell::Cell<usize>>) 
     let ptr = Box::into_raw(buf);
     unsafe {
         let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
-        let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
+        let data_off = (core::mem::offset_of!(HeapBuf, data) - core::mem::offset_of!(HeapBuf, refs)) as u32;
         switch_frame::OwnedFrame::from_raw_parts(
-            data,
-            u32::try_from(bytes.len()).unwrap(),
             rc,
+            data_off,
+            u32::try_from(bytes.len()).unwrap(),
             release,
             std::ptr::null_mut(),
         )

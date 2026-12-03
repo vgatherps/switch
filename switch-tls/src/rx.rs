@@ -678,8 +678,8 @@ mod tests {
         }));
         let mut frame = unsafe {
             let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
-            let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
-            switch_frame::OwnedFrame::from_raw_parts(data, 16, rc, release, core::ptr::null_mut())
+            let data_off = (core::mem::offset_of!(Buf, data) - core::mem::offset_of!(Buf, refs)) as u32;
+            switch_frame::OwnedFrame::from_raw_parts(rc, data_off, 16, release, core::ptr::null_mut())
         };
         RxFrame::advance(&mut frame, 4);
         assert_eq!(RxFrame::payload(&frame), b"456789abcdef");
