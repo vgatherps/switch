@@ -289,9 +289,29 @@ fn full_tmpfs_returns_allocation_error_before_mapping() {
         .output();
     match mount {
         Ok(output) if output.status.success() => {}
-        result => {
+        Ok(output) => {
             std::fs::remove_dir(&dir).unwrap();
-            panic!("private tmpfs mount unavailable: {:?}", result);
+            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if stderr.contains("must be superuser")
+                || stderr.contains("operation not permitted")
+                || stderr.contains("permission denied")
+            {
+                eprintln!(
+                    "skipping: private tmpfs mount requires privilege: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return;
+            }
+            panic!("private tmpfs mount unavailable: {:?}", output);
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            std::fs::remove_dir(&dir).unwrap();
+            eprintln!("skipping: private tmpfs mount requires privilege: {error}");
+            return;
+        }
+        Err(error) => {
+            std::fs::remove_dir(&dir).unwrap();
+            panic!("private tmpfs mount unavailable: {:?}", error);
         }
     }
     let mounted = Tmpfs(dir);
@@ -302,4 +322,107 @@ fn full_tmpfs_returns_allocation_error_before_mapping() {
         Err(error) => error,
     };
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+}
+
+#[test]
+fn miri_record_aliasing_and_reclaim() {
+    use std::cell::Cell;
+
+    struct TestShared {
+        releases: Cell<usize>,
+    }
+
+    unsafe extern "C" fn test_release(rc: NonNull<u16>, ctx: *mut ()) {
+        // SAFETY: last frame owns `rc` and the `Rc<TestShared>` passed via `ctx`.
+        unsafe {
+            rc.as_ptr().write(0);
+            let shared = Rc::from_raw(ctx.cast::<TestShared>());
+            shared.releases.set(shared.releases.get() + 1);
+        }
+    }
+
+    const RING_BYTES: usize = 512;
+    let mut storage = vec![0_u64; RING_BYTES / 8];
+    let base = storage.as_mut_ptr().cast::<u8>();
+    let shared = Rc::new(TestShared {
+        releases: Cell::new(0),
+    });
+
+    let write_at = |offset: usize, payload: &[u8], slot: u32| -> NonNull<RecordHeader> {
+        // SAFETY: offsets are 8-byte aligned and stay within `storage`.
+        unsafe {
+            let ptr = base.add(offset).cast::<RecordHeader>();
+            ptr.write(RecordHeader {
+                refs: 1,
+                _pad: 0,
+                len: payload.len() as u32,
+                meta: meta(slot),
+            });
+            std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                base.add(offset + HEADER_SIZE),
+                payload.len(),
+            );
+            NonNull::new_unchecked(ptr)
+        }
+    };
+
+    let rec0 = write_at(0, b"first-payload", 1);
+    let stride0 = stride(b"first-payload".len());
+    let rec1 = write_at(stride0, b"second", 2);
+    let stride1 = stride(b"second".len());
+
+    // SAFETY: both records were initialized in `storage` with `refs == 1`.
+    let (m0, f0, s0) = unsafe {
+        read_record(rec0, (stride0 + stride1) as u64, RING_BYTES, test_release, || {
+            Rc::into_raw(Rc::clone(&shared)).cast_mut().cast()
+        })
+    };
+    assert_eq!(m0.slot, 1);
+    assert_eq!(s0 as usize, stride0);
+    assert_eq!(&*f0, b"first-payload");
+
+    let (m1, f1, s1) = unsafe {
+        read_record(rec1, stride1 as u64, RING_BYTES, test_release, || {
+            Rc::into_raw(Rc::clone(&shared)).cast_mut().cast()
+        })
+    };
+    assert_eq!(m1.slot, 2);
+    assert_eq!(s1 as usize, stride1);
+    assert_eq!(&*f1, b"second");
+
+    // Reclaim inspection while frames are live and cloned must not alias `refs`.
+    let f0 = f0.freeze();
+    let f0_clone = f0.clone();
+    assert_eq!(unsafe { reclaimable_stride(rec0) }, None);
+    assert_eq!(unsafe { reclaimable_stride(rec1) }, None);
+    assert_eq!(&*f0_clone, b"first-payload");
+
+    // Drop out of order: rec1 drops first, rec0 still blocks contiguous reclaim.
+    drop(f1);
+    assert_eq!(shared.releases.get(), 1);
+    assert_eq!(unsafe { reclaimable_stride(rec0) }, None);
+    assert_eq!(unsafe { reclaimable_stride(rec1) }, Some(stride1 as u64));
+
+    // Drop remaining clones of rec0; both slots are now reclaimable.
+    drop(f0);
+    assert_eq!(unsafe { reclaimable_stride(rec0) }, None);
+    drop(f0_clone);
+    assert_eq!(shared.releases.get(), 2);
+    assert_eq!(unsafe { reclaimable_stride(rec0) }, Some(stride0 as u64));
+
+    // Reuse reclaimed slot 0 and read it back.
+    let rec0_reused = write_at(0, b"reused", 3);
+    let (m2, mut f2, _) = unsafe {
+        read_record(rec0_reused, stride(6) as u64, RING_BYTES, test_release, || {
+            Rc::into_raw(Rc::clone(&shared)).cast_mut().cast()
+        })
+    };
+    assert_eq!(m2.slot, 3);
+    f2[0] = b'R';
+    assert_eq!(&*f2, b"Reused");
+    drop(f2);
+    assert_eq!(shared.releases.get(), 3);
+    assert_eq!(unsafe { reclaimable_stride(rec0_reused) }, Some(stride(6) as u64));
+    assert_eq!(Rc::strong_count(&shared), 1);
 }
