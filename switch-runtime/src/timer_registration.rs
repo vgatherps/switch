@@ -1,13 +1,28 @@
-//! Versioned timer subscriptions: each records the task its expiry wakes.
+//! Timer subscriptions: each records the task its expiry wakes.
+
+use std::num::NonZeroU32;
 
 use crate::intrusive::{IntrusiveLinks, Linked, NIL, Timed};
 use crate::task::TaskHeader;
 use crate::timer_wheel::{TimerWheel, WheelEntry, WheelPosition};
 
+/// Handle to a registered timer slot. Callers own a token uniquely and cancel it at most once.
+/// Stored as `index + 1` in a `NonZeroU32` (since `index != NIL == u32::MAX`) so `Option<Token>`
+/// is 4 bytes and [`Sleep`](crate::Sleep) fits in 24 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Token {
-    index: u32,
-    version: u64,
+pub(crate) struct Token(NonZeroU32);
+
+impl Token {
+    #[inline]
+    fn new(index: u32) -> Self {
+        debug_assert!(index != NIL, "invalid timer index");
+        Self(NonZeroU32::new(index + 1).expect("timer index below u32::MAX"))
+    }
+
+    #[inline]
+    pub(crate) fn index(self) -> u32 {
+        self.0.get() - 1
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +39,6 @@ struct Entry {
     wheel_links: IntrusiveLinks,
     position: WheelPosition,
     deadline: u64,
-    version: u64,
     state: State,
     /// Free-list link while `Free`.
     next_free: u32,
@@ -89,9 +103,9 @@ impl TimerStore {
     }
 
     fn valid(&self, token: Token) -> bool {
-        self.entries.get(token.index as usize).is_some_and(|entry| {
-            entry.version == token.version && matches!(entry.state, State::Pending | State::Expired)
-        })
+        self.entries
+            .get(token.index() as usize)
+            .is_some_and(|entry| matches!(entry.state, State::Pending | State::Expired))
     }
 
     /// # Safety
@@ -110,7 +124,6 @@ impl TimerStore {
         let index = if self.free_head != NIL {
             let index = self.free_head;
             self.free_head = self.entries[index as usize].next_free;
-            self.entries[index as usize].version += 1;
             index
         } else {
             let index = Self::checked_index(self.entries.len())?;
@@ -123,7 +136,6 @@ impl TimerStore {
                 wheel_links: IntrusiveLinks::new(),
                 position: WheelPosition::Unlinked,
                 deadline,
-                version: 1,
                 state: State::Free,
                 next_free: NIL,
                 owner: std::ptr::null(),
@@ -135,32 +147,29 @@ impl TimerStore {
         entry.state = State::Pending;
         entry.owner = owner;
         self.wheel.insert(&mut self.entries, index);
-        Ok(Token {
-            index,
-            version: self.entries[index as usize].version,
-        })
+        Ok(Token::new(index))
     }
 
-    /// Token originated in this store (possibly stale). Call with the expiry
-    /// handoff fully drained.
+    /// Cancel an active registration originated in this store. Call with the expiry
+    /// handoff fully drained; callers must not reuse a token after cancellation.
     pub(crate) fn cancel(&mut self, token: Token) -> bool {
         self.drained();
         if !self.valid(token) {
             return false;
         }
-        self.release(token.index);
+        self.release(token.index());
         true
     }
 
     /// # Safety
-    /// Token originated in this store (possibly stale); `owner` as for
-    /// [`Self::register`]. Handoff is drained.
+    /// Active token originated in this store; `owner` as for [`Self::register`].
+    /// Handoff is drained.
     pub(crate) unsafe fn refresh(&mut self, token: Token, owner: *const TaskHeader) -> bool {
         self.drained();
         if !self.valid(token) {
             return false;
         }
-        self.entries[token.index as usize].owner = owner;
+        self.entries[token.index() as usize].owner = owner;
         true
     }
 

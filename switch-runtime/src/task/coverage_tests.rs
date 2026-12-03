@@ -119,7 +119,7 @@ fn foreign_ops_after_owner_exit_with_forgotten_runtime_leave_the_slot_alone() {
     .join()
     .unwrap();
     // The owner thread is joined; its writes to the header happen-before this read.
-    let flags = unsafe { TaskHeader::flags(header(&wakers[0])).get() };
+    let flags = unsafe { TaskHeader::get_flags(header(&wakers[0])) };
     assert_eq!(flags & (LIVE | QUEUED), LIVE);
     for (operation, waker) in wakers.into_iter().enumerate() {
         let target = header(&waker);
@@ -129,7 +129,7 @@ fn foreign_ops_after_owner_exit_with_forgotten_runtime_leave_the_slot_alone() {
             2 => waker.wake(),
             _ => drop(waker),
         }
-        assert_eq!(unsafe { TaskHeader::flags(target).get() }, flags);
+        assert_eq!(unsafe { TaskHeader::get_flags(target) }, flags);
     }
 }
 
@@ -191,10 +191,13 @@ fn wake_of_live_slot_in_panicked_runtime_queues_but_never_polls() {
     runtime.spawner().spawn(panics_when_polled()).unwrap();
     let payload = catch_unwind(AssertUnwindSafe(|| runtime.poll(0))).unwrap_err();
     assert_eq!(payload.downcast_ref::<usize>(), Some(&88));
-    let flags = unsafe { TaskHeader::flags(header(&stored)) };
-    assert_eq!(flags.get() & (LIVE | QUEUED), LIVE);
+    let task = header(&stored);
+    assert_eq!(unsafe { TaskHeader::get_flags(task) } & (LIVE | QUEUED), LIVE);
     stored.wake_by_ref();
-    assert_eq!(flags.get() & (LIVE | QUEUED), LIVE | QUEUED);
+    assert_eq!(
+        unsafe { TaskHeader::get_flags(task) } & (LIVE | QUEUED),
+        LIVE | QUEUED
+    );
     assert_eq!(runtime.poll(0), Err(RuntimeError::Panicked));
     assert_eq!((parked.polls.get(), parked.drops.get()), (1, 0));
     runtime.shutdown();

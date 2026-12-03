@@ -48,12 +48,16 @@ impl Owner {
 
 /// Slots holding a future or a queue entry: flags are 0 exactly when a slot is free or reserved.
 unsafe fn slots_in_use(executor: *mut Executor) -> usize {
-    unsafe { Executor::slots(executor).filter(|&header| TaskHeader::flags(header).get() != 0).count() }
+    unsafe {
+        Executor::slots(executor)
+            .filter(|&header| TaskHeader::get_flags(header) != 0)
+            .count()
+    }
 }
 
 /// Task state flags, without the slot-in-use bit.
 fn flags(task: *const TaskHeader) -> u8 {
-    unsafe { TaskHeader::flags(task).get() & !TAKEN }
+    unsafe { TaskHeader::get_flags(task) & !TAKEN }
 }
 
 /// Owner-thread wake of a task by reference (as timer expiry does).

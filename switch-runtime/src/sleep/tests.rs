@@ -165,7 +165,7 @@ fn transfer_keeps_registration_before_and_after_original_task_ends() {
 }
 
 #[test]
-fn drop_cancels_and_reused_slot_does_not_accept_old_token() {
+fn drop_cancels_and_reuses_slot_for_next_sleep() {
     let mut runtime = Runtime::new(0);
     let spawner = runtime.spawner();
     let slot = Rc::new(RefCell::new(Some(spawner.sleep_until(5).unwrap())));
@@ -175,17 +175,14 @@ fn drop_cancels_and_reused_slot_does_not_accept_old_token() {
     runtime.poll(0).unwrap();
     let old = slot.borrow().as_ref().unwrap().token.unwrap();
     drop(slot.borrow_mut().take());
+    // Dropping Sleep cancelled the registration, so a second cancel of the free slot is false.
+    assert!(!unsafe { (*crate::runtime::core(&runtime)).timers.cancel(old) });
     let next = Rc::new(RefCell::new(Some(spawner.sleep_until(6).unwrap())));
     spawner
         .spawn(holder(next.clone(), Rc::new(Cell::new(false))))
         .unwrap();
     runtime.poll(0).unwrap();
-    assert_ne!(next.borrow().as_ref().unwrap().token, Some(old));
-    assert!(!unsafe {
-        (*next.borrow().as_ref().unwrap().control.open_core().unwrap())
-            .timers
-            .cancel(old)
-    });
+    assert_eq!(next.borrow().as_ref().unwrap().token, Some(old));
     assert_eq!(runtime.poll(5).unwrap().tasks_polled, 0);
     assert_eq!(runtime.poll(6).unwrap().tasks_polled, 1);
 }

@@ -64,6 +64,8 @@ pub struct Sleep {
     result: Option<Result<(), SleepError>>,
 }
 
+const _: () = assert!(std::mem::size_of::<Sleep>() == 24);
+
 impl Sleep {
     pub(crate) fn new(deadline: u64, control: Rc<Control>) -> Self {
         Self {

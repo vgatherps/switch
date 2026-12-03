@@ -229,7 +229,6 @@ impl Runtime {
                 });
             }
             Executor::check_turn(root);
-            let mut turn = Executor::enter_turn(root);
             let mailbox = Executor::mailbox(root);
             if Mailbox::pending(mailbox) {
                 Mailbox::deliver(mailbox);
@@ -237,6 +236,13 @@ impl Runtime {
             Executor::undefer(root);
             (*root).timers.advance_to(now);
             (*root).timers.wake_expired(|task| Executor::wake(task));
+            if !Executor::has_ready(root) {
+                return Ok(PollReport {
+                    tasks_polled: 0,
+                    live_tasks: Executor::task_count(root),
+                });
+            }
+            let mut turn = Executor::enter_turn(root);
             let report = PollReport {
                 tasks_polled: Executor::poll_batch(&mut turn),
                 live_tasks: Executor::task_count(root),
