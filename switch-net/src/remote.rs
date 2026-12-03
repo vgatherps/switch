@@ -575,11 +575,10 @@ impl FramePool {
             self.free.set(self.free.get() - 1);
             let rc = NonNull::new_unchecked(slot.cast::<u16>());
             rc.as_ptr().write(1);
-            let data = NonNull::new_unchecked(slot.add(2));
             Some(OwnedFrame::from_raw_parts(
-                data,
-                self.capacity,
                 rc,
+                2,
+                self.capacity,
                 release_buffer,
                 Rc::into_raw(self.clone()).cast_mut().cast(),
             ))

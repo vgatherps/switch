@@ -411,9 +411,9 @@ impl RingReader {
         // and the retained Rc keeps the mapping alive through the last release.
         let frame = unsafe {
             OwnedFrame::from_raw_parts(
-                NonNull::new_unchecked(record.as_ptr().cast::<u8>().add(HEADER_SIZE)),
-                len,
                 NonNull::new_unchecked(std::ptr::addr_of_mut!((*record.as_ptr()).refs)),
+                (HEADER_SIZE - std::mem::offset_of!(RecordHeader, refs)) as u32,
+                len,
                 ring_release,
                 Rc::into_raw(Rc::clone(&self.shared)).cast_mut().cast(),
             )
