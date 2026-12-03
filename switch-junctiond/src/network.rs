@@ -136,7 +136,6 @@ impl Network {
                 break;
             };
             state.receive_control(message);
-            tx_work = true;
         }
 
         let mut idle = false;
@@ -150,7 +149,6 @@ impl Network {
                 // FIFO registration can overtake the bounded control drain.
                 while let Ok(control) = self.from_control.try_recv() {
                     state.receive_control(control);
-                    tx_work = true;
                     if state.live(session).is_some() || state.is_stale_session(session) {
                         // Handle this record before later ops or terminal control messages.
                         break;
@@ -164,7 +162,6 @@ impl Network {
                     entry.ended = true;
                     if entry.lost {
                         state.end(session, EndHow::Lost);
-                        tx_work = true;
                     }
                 }
             } else if state.live(session).is_some_and(|entry| !entry.errored) {
@@ -179,7 +176,6 @@ impl Network {
                 {
                     let id = ceph_proto::pack(index as u32, session.uid);
                     state.end(id, EndHow::Abort);
-                    tx_work = true;
                 }
             }
         }
@@ -190,7 +186,6 @@ impl Network {
                 {
                     let id = ceph_proto::pack(index as u32, session.uid);
                     state.release(id, true);
-                    tx_work = true;
                 }
             }
         }
