@@ -132,6 +132,25 @@ pub struct Receiver<T> {
     shared: NonNull<Shared<T>>,
 }
 
+impl<T> Receiver<T> {
+    /// Takes the channel's result if the sender has already sent or dropped, without
+    /// parking a waker.
+    ///
+    /// Returns `None` while the sender is still alive, `Some(Ok(value))` once a value was
+    /// sent, and `Some(Err(Canceled))` if the sender dropped without sending or the value
+    /// was already taken. Unlike awaiting the receiver, this may be called outside a switch
+    /// task.
+    #[inline]
+    pub fn try_recv(&mut self) -> Option<Result<T, Canceled>> {
+        let shared = unsafe { self.shared.as_ref() };
+        if shared.alone.get() {
+            Some(shared.value.take().ok_or(Canceled))
+        } else {
+            None
+        }
+    }
+}
+
 impl<T> fmt::Debug for Receiver<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Receiver").finish_non_exhaustive()
