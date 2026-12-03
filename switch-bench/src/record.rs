@@ -87,6 +87,11 @@ impl Recorder {
         self.latency.record(now_ns.saturating_sub(header.sched_ns));
     }
 
+    /// Step number this recorder is measuring.
+    pub fn step(&self) -> u32 {
+        self.step
+    }
+
     /// Measured messages.
     pub fn measured(&self) -> u64 {
         self.end - self.measured_from

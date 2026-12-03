@@ -444,22 +444,59 @@ fn peer(
     valid(report.failure)
 }
 
+/// Read up to the next newline from `fd` without blocking, leaving any
+/// subsequent lines (such as `close`) unread in the pipe.
+fn poll_stdin_line(fd: libc::c_int, buf: &mut Vec<u8>) -> Result<Option<String>, String> {
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid single pollfd entry; timeout 0 never blocks.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("stdin poll: {err}"));
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let mut byte = 0u8;
+        // SAFETY: `byte` is a writable 1-byte buffer on the stack.
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                return Ok(None);
+            }
+            return Err(format!("stdin: {err}"));
+        }
+        if n == 0 {
+            if buf.is_empty() {
+                return Err("expected `sent` from the parent".to_owned());
+            }
+            let line = String::from_utf8(std::mem::take(buf))
+                .map_err(|_| "stdin line not UTF-8".to_owned())?;
+            return Ok(Some(line));
+        }
+        if byte == b'\n' {
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            let line = String::from_utf8(std::mem::take(buf))
+                .map_err(|_| "stdin line not UTF-8".to_owned())?;
+            return Ok(Some(line));
+        }
+        buf.push(byte);
+    }
+}
+
 fn drive_udp_sink(peer: &mut Peer) -> Result<(), String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let result = io::stdin()
-            .read_line(&mut line)
-            .map_err(|error| format!("stdin: {error}"))
-            .and_then(|_| {
-                if line.trim_end() == "sent" {
-                    Ok(())
-                } else {
-                    Err("expected `sent` from the parent".to_owned())
-                }
-            });
-        let _ = tx.send(result);
-    });
+    let mut stdin_buf = Vec::with_capacity(16);
     let mut sent_at = None;
     loop {
         let now = Instant::now();
@@ -470,14 +507,11 @@ fn drive_udp_sink(peer: &mut Peer) -> Result<(), String> {
             return Ok(());
         }
         if sent_at.is_none() {
-            match rx.try_recv() {
-                Ok(result) => {
-                    result?;
+            if let Some(line) = poll_stdin_line(libc::STDIN_FILENO, &mut stdin_buf)? {
+                if line == "sent" {
                     sent_at = Some(now);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("stdin reader stopped".to_owned())
+                } else {
+                    return Err("expected `sent` from the parent".to_owned());
                 }
             }
         }
@@ -807,7 +841,7 @@ fn udp_loss_report(client: &str, peer: &str) -> Result<String, String> {
     let delivered = report_count(peer, "delivered")?;
     let lost = sent
         .checked_sub(delivered)
-        .expect("UDP delivered count exceeds sent");
+        .ok_or_else(|| format!("UDP delivered count ({delivered}) exceeds sent ({sent})"))?;
     let end = peer
         .strip_suffix('}')
         .ok_or("peer report is not a JSON object")?;
@@ -1141,5 +1175,34 @@ mod tests {
             rejected("run --dry-run --shape bulk --bytes 9 --warmup 0 --peer-cpu 0 --client-cpu 0 --control-cpu 0"),
             "--dry-run does not apply here"
         );
+    }
+
+    #[test]
+    fn udp_loss_report_errors_when_delivered_exceeds_sent() {
+        let client = r#"{"sent":10}"#;
+        let peer = r#"{"delivered":11}"#;
+        let err = udp_loss_report(client, peer).unwrap_err();
+        assert!(err.contains("exceeds sent"), "{err}");
+    }
+
+    #[test]
+    fn poll_stdin_line_reads_single_line_and_leaves_remainder_in_pipe() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+        let mut buf = Vec::new();
+        assert_eq!(poll_stdin_line(rfd, &mut buf).unwrap(), None);
+        let payload = b"sent\nclose\n";
+        assert_eq!(
+            unsafe { libc::write(wfd, payload.as_ptr().cast(), payload.len()) },
+            payload.len() as isize
+        );
+        assert_eq!(poll_stdin_line(rfd, &mut buf).unwrap().as_deref(), Some("sent"));
+        assert_eq!(poll_stdin_line(rfd, &mut buf).unwrap().as_deref(), Some("close"));
+        assert_eq!(poll_stdin_line(rfd, &mut buf).unwrap(), None);
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
     }
 }

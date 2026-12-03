@@ -81,6 +81,19 @@ impl Turns {
         Ok(())
     }
 
+    pub fn receive(&mut self, stack: &mut Stack, clock: &Clock) -> Result<(), String> {
+        let t = stack
+            .receive(clock.now(), 32)
+            .map_err(|e| format!("Stack::receive: {e}"))?;
+        self.received += t.rx_received as u64;
+        self.rejected += t.rx_rejected as u64;
+        self.processed += t.rx_processed as u64;
+        self.transmitted += t.tx_accepted as u64;
+        self.staged = t.rx_staged;
+        self.pending = t.tx_pending;
+        Ok(())
+    }
+
     pub fn send(&mut self, stack: &mut Stack) -> Result<(), String> {
         let sent = stack.send().map_err(|e| format!("Stack::send: {e}"))?;
         self.transmitted += sent.tx_accepted as u64;
