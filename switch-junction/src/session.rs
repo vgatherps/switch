@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ceph_ring::Writer;
 use shared_memory::Backing;
@@ -80,8 +81,8 @@ pub enum SendError {
     /// Send header plus payload exceed [`Session::max_record`]: a TCP payload is at most
     /// `max_record() - 16` bytes, a UDP payload `max_record() - 24`.
     TooLarge,
-    /// The socket is closing, its open was rejected, it was freed, or it is a TCP socket after
-    /// [`Session::shutdown`].
+    /// The socket is not yet connected/bound, is closing, its open was rejected, it was freed,
+    /// or it is a TCP socket after [`Session::shutdown`].
     NotOpen,
 }
 
@@ -186,6 +187,7 @@ impl std::error::Error for Lost {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free,
+    Pending,
     Open,
     Closing,
 }
@@ -342,7 +344,29 @@ impl Session {
     /// network card answers once it has finished. Then starts the `junction-ctl` reader thread,
     /// which inherits the calling thread's CPU affinity.
     pub fn connect(path: &Path, max_sockets: u16) -> Result<Self, ConnectError> {
+        Self::connect_inner(path, max_sockets, None)
+    }
+
+    /// Like [`connect`](Self::connect), but fails with `ConnectError::Io` (`TimedOut` or
+    /// `WouldBlock`) if the `Hello`/`Welcome` handshake does not finish within `timeout`.
+    pub fn connect_timeout(
+        path: &Path,
+        max_sockets: u16,
+        timeout: Duration,
+    ) -> Result<Self, ConnectError> {
+        Self::connect_inner(path, max_sockets, Some(timeout))
+    }
+
+    fn connect_inner(
+        path: &Path,
+        max_sockets: u16,
+        timeout: Option<Duration>,
+    ) -> Result<Self, ConnectError> {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut socket = UnixStream::connect(path).map_err(ConnectError::Io)?;
+        if let Some(timeout) = timeout {
+            socket.set_write_timeout(Some(timeout)).map_err(ConnectError::Io)?;
+        }
         let mut bytes = Vec::new();
         ClientMessage::Hello {
             version: VERSION,
@@ -366,6 +390,18 @@ impl Session {
                     }
                 }
             }
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ConnectError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for Welcome",
+                    )));
+                }
+                socket
+                    .set_read_timeout(Some(remaining))
+                    .map_err(ConnectError::Io)?;
+            }
             let mut chunk = [0; 4096];
             match socket.read(&mut chunk) {
                 Ok(0) => {
@@ -379,6 +415,10 @@ impl Session {
                 Err(error) => return Err(ConnectError::Io(error)),
             }
         };
+        if timeout.is_some() {
+            socket.set_read_timeout(None).map_err(ConnectError::Io)?;
+            socket.set_write_timeout(None).map_err(ConnectError::Io)?;
+        }
         if welcome.version != VERSION {
             return Err(ConnectError::Version {
                 host: welcome.version,
@@ -464,7 +504,7 @@ impl Session {
             .find(|(_, slot)| slot.state == State::Free)
             .ok_or(OpenError::NoFreeSlot)?;
         slot.generation = slot.generation.wrapping_add(1);
-        slot.state = State::Open;
+        slot.state = State::Pending;
         slot.tcp = tcp;
         slot.shut = false;
         Ok(SocketId {
@@ -604,7 +644,7 @@ impl Session {
         let slot = self.slot_for(id);
         assert!(slot.tcp, "shutdown requires a TCP socket: {id:?}");
         assert!(
-            slot.state == State::Open,
+            matches!(slot.state, State::Pending | State::Open),
             "shutdown requires an open socket: {id:?}"
         );
         slot.shut = true;
@@ -666,7 +706,7 @@ impl Session {
         let slot = self.slot_for(id);
         match slot.state {
             State::Free => false,
-            State::Open => {
+            State::Pending | State::Open => {
                 slot.state = State::Closing;
                 true
             }
@@ -702,9 +742,6 @@ impl Session {
         if self.written < self.output.len() {
             self.flush();
         }
-        if let Some(error) = self.write_error.take() {
-            return Err(lost_io(error));
-        }
         if let Some(error) = &self.read_error {
             return Err(repeat_lost(error));
         }
@@ -729,7 +766,12 @@ impl Session {
                     self.read_error = Some(error);
                     return Err(repeat_lost(self.read_error.as_ref().unwrap()));
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => {
+                    if let Some(error) = &self.write_error {
+                        return Err(lost_io_ref(error));
+                    }
+                    return Ok(());
+                }
                 Err(TryRecvError::Disconnected) => return Err(Lost::Disconnected),
             }
         }
@@ -787,7 +829,14 @@ impl Session {
             )));
         }
         match (event, slot.state) {
-            (Event::Rejected(_), State::Open | State::Closing) | (Event::Freed, State::Closing) => {
+            (Event::Connected { .. }, State::Pending) if slot.tcp => {
+                slot.state = State::Open;
+            }
+            (Event::Bound, State::Pending) if !slot.tcp => {
+                slot.state = State::Open;
+            }
+            (Event::Rejected(_), State::Pending | State::Open | State::Closing)
+            | (Event::Freed, State::Closing) => {
                 slot.state = State::Free;
             }
             _ => {}
@@ -902,5 +951,15 @@ fn lost_io(error: io::Error) -> Lost {
     match error.kind() {
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Lost::Disconnected,
         _ => Lost::Io(error),
+    }
+}
+
+fn lost_io_ref(error: &io::Error) -> Lost {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Lost::Disconnected,
+        _ => Lost::Io(match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(error.kind(), error.to_string()),
+        }),
     }
 }

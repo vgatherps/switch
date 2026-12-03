@@ -428,3 +428,156 @@ fn full_ingress_maps_to_stream_full_and_can_be_retried() {
     client.finish().unwrap();
     assert_eq!(host.end_records(), 1);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_error_does_not_mask_end_reason() {
+    let (mut host, mut client) = RawHost::connect();
+    host.end(EndReason::ProtocolError);
+    host.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    // Let junction-ctl read End(ProtocolError) into the channel before triggering EPIPE.
+    thread::sleep(Duration::from_millis(50));
+    client
+        .listen_tcp(
+            TcpConfig {
+                rx_capacity: 1024,
+                tx_capacity: 1024,
+                mss_cap: None,
+            },
+            ListenEndpoint {
+                addr: None,
+                port: 1234,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        client.poll_events(|_, _| panic!("unexpected event")),
+        Err(Lost::Ended(EndReason::ProtocolError))
+    ));
+}
+
+#[test]
+fn premature_send_before_connected_or_bound_returns_not_open() {
+    let (mut host, mut client) = RawHost::connect();
+    let tcp_id = client
+        .connect_tcp(
+            TcpConfig {
+                rx_capacity: 1024,
+                tx_capacity: 1024,
+                mss_cap: None,
+            },
+            "127.0.0.1:1234".parse().unwrap(),
+            ListenEndpoint {
+                addr: None,
+                port: 4321,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        client.send_tcp(tcp_id, b"early"),
+        Err(switch_junction::session::SendError::NotOpen)
+    );
+    let mut bytes = Vec::new();
+    HostMessage::Event {
+        id: tcp_id,
+        event: switch_junction::control::Event::Connected { mss: 1460 },
+    }
+    .encode(&mut bytes);
+    host.socket.write_all(&bytes).unwrap();
+    until(|| {
+        let mut connected = false;
+        client
+            .poll_events(|id, event| {
+                if id == tcp_id
+                    && event == (switch_junction::control::Event::Connected { mss: 1460 })
+                {
+                    connected = true;
+                }
+            })
+            .unwrap();
+        connected
+    });
+    assert_eq!(client.send_tcp(tcp_id, b"ready"), Ok(()));
+    client.close(tcp_id, false);
+    bytes.clear();
+    HostMessage::Event {
+        id: tcp_id,
+        event: switch_junction::control::Event::Freed,
+    }
+    .encode(&mut bytes);
+    host.socket.write_all(&bytes).unwrap();
+    until(|| {
+        let mut freed = false;
+        client
+            .poll_events(|id, event| {
+                if id == tcp_id && event == switch_junction::control::Event::Freed {
+                    freed = true;
+                }
+            })
+            .unwrap();
+        freed
+    });
+
+    let udp_id = client
+        .bind_udp(UdpConfig {
+            local: ListenEndpoint {
+                addr: None,
+                port: 5000,
+            },
+            rx_queue: 8,
+            tx_checksum: true,
+            broadcast: false,
+        })
+        .unwrap();
+    let dst = "127.0.0.1:5001".parse().unwrap();
+    assert_eq!(
+        client.send_udp(udp_id, dst, b"early"),
+        Err(switch_junction::session::SendError::NotOpen)
+    );
+    bytes.clear();
+    HostMessage::Event {
+        id: udp_id,
+        event: switch_junction::control::Event::Bound,
+    }
+    .encode(&mut bytes);
+    host.socket.write_all(&bytes).unwrap();
+    until(|| {
+        let mut bound = false;
+        client
+            .poll_events(|id, event| {
+                if id == udp_id && event == switch_junction::control::Event::Bound {
+                    bound = true;
+                }
+            })
+            .unwrap();
+        bound
+    });
+    assert_eq!(client.send_udp(udp_id, dst, b"ready"), Ok(()));
+}
+
+#[test]
+fn connect_timeout_expires_when_host_withholds_welcome() {
+    let path = std::env::temp_dir().join(format!(
+        "jnct-timeout-{}-{}.sock",
+        std::process::id(),
+        NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+    ));
+    let listener = UnixListener::bind(&path).unwrap();
+    let host = thread::spawn(move || {
+        let (_socket, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(250));
+    });
+    let err = Session::connect_timeout(&path, 1, Duration::from_millis(40))
+        .err()
+        .expect("connect_timeout must time out");
+    assert!(
+        matches!(
+            err,
+            switch_junction::session::ConnectError::Io(ref io)
+                if matches!(io.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        ),
+        "expected timeout error, got {err:?}"
+    );
+    host.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+}

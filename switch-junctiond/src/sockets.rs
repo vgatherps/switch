@@ -1,16 +1,27 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 
+use dpdk_smoltcp::smoltcp::phy::OwnedFrame;
 use dpdk_smoltcp::smoltcp::socket::tcp;
 use dpdk_smoltcp::smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 use dpdk_smoltcp::{
-    AddTcpError, AddUdpError, ReadySide, Stack, TcpFrame, TcpHandle, TcpReadyKey, UdpDatagram,
-    UdpHandle, UdpReadyKey,
+    AddTcpError, AddUdpError, ReadySide, Stack, TcpHandle, TcpReadyKey, UdpDatagram, UdpHandle,
+    UdpReadyKey,
 };
 use switch_junction::control::{Event, ListenEndpoint, Op, RejectCode, SocketId, TcpConfig};
 use switch_junction::host::{FromNetwork, SessionId};
 use switch_junction::rx::{TCP, UDP};
 use slice_ringbuffer::{PacketMeta, RingWriter};
+
+/// Minimum per-socket host TCP backlog ceiling before treating runaway sends as a protocol error.
+const MIN_TCP_BACKLOG_CAP: usize = 4 * 1024 * 1024;
+
+pub(crate) enum BacklogStatus {
+    Empty,
+    WaitingTx,
+    WaitingFrames,
+    Exceeded,
+}
 
 pub(crate) enum Socket {
     Tcp {
@@ -30,7 +41,7 @@ pub(crate) enum Socket {
 }
 
 pub(crate) enum HeldRx {
-    Tcp { frame: TcpFrame, offset: usize },
+    Tcp { frame: OwnedFrame, rx_timestamp: u64 },
     Udp(UdpDatagram),
 }
 
@@ -39,6 +50,7 @@ pub(crate) struct HostSocket {
     pub id: SocketId,
     pub socket: Socket,
     pub backlog: VecDeque<u8>,
+    pub frame_backlog_queued: bool,
     pub deferred: Option<Op>,
     pub held_rx: Option<HeldRx>,
 }
@@ -145,7 +157,7 @@ impl Socket {
         matches!(self, Self::Tcp { .. })
     }
 
-    pub fn arm(&self, stack: &mut Stack, token: u32) {
+    pub fn arm_rx(&self, stack: &mut Stack, token: u32) {
         match self {
             Self::Tcp {
                 key, closed: false, ..
@@ -157,7 +169,7 @@ impl Socket {
         }
     }
 
-    pub fn disarm(&self, stack: &mut Stack) {
+    pub fn disarm_rx(&self, stack: &mut Stack) {
         match self {
             Self::Tcp { key, .. } => {
                 stack.disarm_tcp(*key, ReadySide::Rx);
@@ -165,6 +177,21 @@ impl Socket {
             Self::Udp { key, .. } => {
                 stack.disarm_udp(*key);
             }
+        }
+    }
+
+    pub fn arm_tx(&self, stack: &mut Stack, token: u32) {
+        if let Self::Tcp {
+            key, closed: false, ..
+        } = self
+        {
+            stack.arm_tcp(*key, ReadySide::Tx, token);
+        }
+    }
+
+    pub fn disarm_tx(&self, stack: &mut Stack) {
+        if let Self::Tcp { key, .. } = self {
+            stack.disarm_tcp(*key, ReadySide::Tx);
         }
     }
 
@@ -206,7 +233,8 @@ impl HostSocket {
         matches!(self.held_rx, Some(HeldRx::Tcp { .. }))
     }
 
-    /// Retains an owned frame and TCP offset while the session RX ring is full.
+    /// Retains an owned frame while the session RX ring is full, advancing it in place on
+    /// partial writes without copying.
     pub fn receive(&mut self, stack: &mut Stack, rx: &mut RingWriter, udp_dropped: &mut u64) {
         if let Socket::Tcp { handle, .. } = &self.socket
             && stack.tcp(handle).reset_by_peer()
@@ -221,7 +249,10 @@ impl HostSocket {
                     Socket::Tcp {
                         handle, fin_seen, ..
                     } => match stack.tcp_mut(handle).recv() {
-                        Ok(Some(frame)) => HeldRx::Tcp { frame, offset: 0 },
+                        Ok(Some(frame)) => HeldRx::Tcp {
+                            rx_timestamp: frame.rx_timestamp(),
+                            frame: frame.into_frame(),
+                        },
                         Err(tcp::RecvError::Finished) => {
                             *fin_seen = true;
                             break;
@@ -235,10 +266,7 @@ impl HostSocket {
                 },
             };
             let payload = match &frame {
-                HeldRx::Tcp { frame, offset } => {
-                    let remaining = &frame.payload()[*offset..];
-                    &remaining[..remaining.len().min(rx.max_payload())]
-                }
+                HeldRx::Tcp { frame, .. } => &frame[..frame.len().min(rx.max_payload())],
                 HeldRx::Udp(frame) => {
                     if frame.payload().len() > rx.max_payload() {
                         *udp_dropped += 1;
@@ -248,14 +276,14 @@ impl HostSocket {
                 }
             };
             let meta = match &frame {
-                HeldRx::Tcp { frame, .. } => PacketMeta::new(
+                HeldRx::Tcp { rx_timestamp, .. } => PacketMeta::new(
                     self.id.slot,
                     self.id.generation,
                     TCP,
                     [0; 4],
                     0,
                     [0; 4],
-                    frame.rx_timestamp(),
+                    *rx_timestamp,
                 ),
                 HeldRx::Udp(frame) => {
                     let dpdk_smoltcp::smoltcp::wire::IpAddress::Ipv4(src) = frame.src().addr;
@@ -277,35 +305,75 @@ impl HostSocket {
             let len = payload.len();
             reserved.payload().copy_from_slice(payload);
             reserved.commit();
-            if let HeldRx::Tcp { frame: tcp, offset } = &mut frame {
-                *offset += len;
-                if *offset < tcp.payload().len() {
+            if let HeldRx::Tcp { frame: tcp, .. } = &mut frame {
+                tcp.advance(len);
+                if !tcp.is_empty() {
                     self.held_rx = Some(frame);
                 }
             }
         }
     }
 
-    pub fn send_tcp(&mut self, stack: &mut Stack, token: u32, payload: &[u8]) {
+    pub fn send_tcp(
+        &mut self,
+        stack: &mut Stack,
+        rx_token: u32,
+        tx_token: u32,
+        payload: &[u8],
+    ) -> BacklogStatus {
         let Socket::Tcp { handle, .. } = &self.socket else {
             unreachable!("validated TCP send must name a TCP socket")
         };
+        let cap = stack
+            .tcp(handle)
+            .send_capacity()
+            .saturating_mul(2)
+            .max(MIN_TCP_BACKLOG_CAP);
         if self.backlog.is_empty() {
-            self.socket.disarm(stack);
-            if let Ok(sent) = stack.tcp_mut(handle).send_slice(payload) {
-                self.backlog.extend(&payload[sent..]);
+            self.socket.disarm_rx(stack);
+            let result = stack.tcp_mut(handle).send_slice(payload);
+            if self.session.is_some() {
+                self.socket.arm_rx(stack, rx_token);
             }
-            self.socket.arm(stack, token);
+            if let Ok(sent) = result {
+                let tail = &payload[sent..];
+                if !tail.is_empty() {
+                    if tail.len() > cap {
+                        return BacklogStatus::Exceeded;
+                    }
+                    self.backlog.extend(tail);
+                    self.socket.arm_tx(stack, tx_token);
+                    return if stack.free_frames() == 0 {
+                        BacklogStatus::WaitingFrames
+                    } else {
+                        BacklogStatus::WaitingTx
+                    };
+                }
+            }
+            BacklogStatus::Empty
         } else {
+            if self.backlog.len().saturating_add(payload.len()) > cap {
+                return BacklogStatus::Exceeded;
+            }
             self.backlog.extend(payload);
+            BacklogStatus::WaitingTx
         }
     }
 
-    pub fn drain_backlog(&mut self, stack: &mut Stack, token: u32) {
+    pub fn drain_backlog(
+        &mut self,
+        stack: &mut Stack,
+        rx_token: u32,
+        tx_token: u32,
+    ) -> BacklogStatus {
         let Socket::Tcp { handle, .. } = &self.socket else {
             unreachable!("only TCP sockets have a send backlog")
         };
-        self.socket.disarm(stack);
+        if self.backlog.is_empty() {
+            return BacklogStatus::Empty;
+        }
+        self.socket.disarm_rx(stack);
+        self.socket.disarm_tx(stack);
         while !self.backlog.is_empty() {
             let (front, _) = self.backlog.as_slices();
             let len = front.len();
@@ -322,7 +390,19 @@ impl HostSocket {
                 }
             }
         }
-        self.socket.arm(stack, token);
+        if self.session.is_some() {
+            self.socket.arm_rx(stack, rx_token);
+        }
+        if self.backlog.is_empty() {
+            BacklogStatus::Empty
+        } else {
+            self.socket.arm_tx(stack, tx_token);
+            if stack.free_frames() == 0 {
+                BacklogStatus::WaitingFrames
+            } else {
+                BacklogStatus::WaitingTx
+            }
+        }
     }
 
     pub fn fired(&mut self, stack: &mut Stack, to_control: &Sender<FromNetwork>) {
