@@ -789,6 +789,18 @@ fn tx_profile_off_leaves_complete_frames_untouched() {
 }
 
 #[switch_test_support::pinned_test]
+fn empty_flush_with_tx_offload_skips_tx_prepare() {
+    with_test_eal(|eal| {
+        let (fixture, mut device) = open(eal, 4, 4);
+        enable_tx_tcp_checksum(&mut device.port);
+        let calls = prepare_calls();
+        assert_eq!(device.flush(), Ok(0));
+        assert_eq!(prepare_calls(), calls);
+        finish(fixture, device);
+    });
+}
+
+#[switch_test_support::pinned_test]
 fn dropped_tx_metadata_and_spare_flags_do_not_reach_next_frame() {
     with_test_eal(|eal| {
         let (fixture, mut device) = open(eal, 4, 4);

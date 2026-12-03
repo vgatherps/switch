@@ -54,7 +54,11 @@ impl Device {
     /// stays in order. Returns the total accepted.
     /// With either TX checksum profile on, first prepares every frame queued since
     /// the last flush and panics if the PMD refuses a frame.
+    #[inline]
     pub(crate) fn flush(&mut self) -> Result<usize, PortError> {
+        if self.tx.is_empty() {
+            return Ok(0);
+        }
         if self.port.tx_tcp_checksum() || self.port.tx_udp_checksum() {
             return self.prepare_and_offer();
         }
@@ -119,6 +123,11 @@ impl Device {
 
     pub(crate) fn pending(&self) -> usize {
         self.tx.len()
+    }
+
+    #[inline]
+    pub(crate) fn tx_full(&self) -> bool {
+        self.tx.len() == self.tx.capacity()
     }
 
     pub(crate) fn rx_pool_shortfall(&self) -> usize {

@@ -439,8 +439,13 @@ pub unsafe fn open(
     let offloads = offloads::resolve(&config.offloads, config.rx_timestamps, &device);
     let descriptors =
         adjusted_descriptors(port_id, config.descriptors).map_err(OpenError::Descriptors)?;
-    let port_config = port_config(port_id, config.mtu, offloads.offloads, descriptors, sizing)
-        .map_err(OpenError::PortConfig)?;
+    let numa = match &config.device {
+        Device::Pci(pci) if pci.numa_node >= 0 => pci.numa_node,
+        _ => -1,
+    };
+    let port_config =
+        port_config(port_id, config.mtu, offloads.offloads, descriptors, sizing, numa)
+            .map_err(OpenError::PortConfig)?;
     let rx_pool_count = port_config.rx_pool.count;
     let tx_pool_count = port_config.tx_pool.count;
     // SAFETY: the caller accepts this function's safety contract; EAL just
