@@ -374,6 +374,10 @@ impl Fifo {
                     };
                 }
                 Control::Close { slot, uid } => {
+                    assert!(
+                        (slot as usize) < self.slots.len(),
+                        "control thread's max_streams exceeds the fifo's"
+                    );
                     let state = &mut self.slots[slot as usize];
                     if state.uid == uid {
                         state.live = false;
