@@ -34,4 +34,6 @@ docs:
 miri:
 	cargo +nightly miri test -p switch-runtime --lib --test oneshot_join
 	MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p switch-runtime --lib --test oneshot_join
+	cargo +nightly miri test -p switch-frame
+	MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p switch-frame
 	cargo +nightly miri test -p switch-ws --lib

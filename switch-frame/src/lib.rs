@@ -7,7 +7,7 @@
 
 use core::fmt;
 use core::mem::{ManuallyDrop, align_of, size_of};
-use core::ops::{Deref, DerefMut, Range};
+use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
 use core::ptr::NonNull;
 
 /// A producer's function that takes frame storage back.
@@ -48,12 +48,42 @@ impl RawFrame {
         unsafe { NonNull::new_unchecked(self.data.as_ptr().sub(self.rc_off as usize).cast()) }
     }
 
-    fn slice(&mut self, range: Range<usize>) {
-        assert!(range.start <= range.end && range.end <= self.len as usize);
-        // SAFETY: the bounds check keeps the new pointer within the original payload.
-        self.data = unsafe { NonNull::new_unchecked(self.data.as_ptr().add(range.start)) };
-        self.len = (range.end - range.start) as u32;
-        self.rc_off += range.start as u32;
+    fn resolve_range(&self, range: impl RangeBounds<usize>) -> Range<usize> {
+        let len = self.len as usize;
+        let start = match range.start_bound() {
+            Bound::Included(&n) => n,
+            Bound::Excluded(&n) => n.checked_add(1).expect("frame slice start overflow"),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&n) => n.checked_add(1).expect("frame slice end overflow"),
+            Bound::Excluded(&n) => n,
+            Bound::Unbounded => len,
+        };
+        assert!(start <= end && end <= len, "frame slice {start}..{end} out of bounds (len {len})");
+        start..end
+    }
+
+    #[inline]
+    fn advance(&mut self, cnt: usize) {
+        assert!(cnt <= self.len as usize, "frame advance {cnt} exceeds len {}", self.len);
+        // SAFETY: bounds check keeps pointer within the original payload and preserves provenance.
+        // Constructor contract guarantees `(data - rc) + len <= u32::MAX`, so `rc_off + cnt` cannot overflow.
+        self.data = unsafe { NonNull::new_unchecked(self.data.as_ptr().add(cnt)) };
+        self.len -= cnt as u32;
+        self.rc_off += cnt as u32;
+    }
+
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len as usize, "frame truncate {len} exceeds len {}", self.len);
+        self.len = len as u32;
+    }
+
+    fn slice(&mut self, range: impl RangeBounds<usize>) {
+        let range = self.resolve_range(range);
+        self.advance(range.start);
+        self.truncate(range.end - range.start);
     }
 
     fn into_raw_parts(self) -> RawParts {
@@ -132,10 +162,23 @@ impl OwnedFrame {
         release: Release,
         ctx: *mut (),
     ) -> Self {
+        debug_assert!(rc.as_ptr().is_aligned(), "rc must be aligned for u16");
+        // SAFETY: caller guarantees rc is readable and *rc == 1.
+        debug_assert_eq!(unsafe { rc.as_ptr().read() }, 1, "OwnedFrame requires *rc == 1");
+        let off = data.as_ptr().addr().checked_sub(rc.as_ptr().addr());
+        debug_assert!(
+            off.is_some_and(|off| off >= size_of::<u16>()),
+            "rc must precede data by at least 2 bytes"
+        );
+        let rc_off = off.unwrap_or(0);
+        debug_assert!(
+            u32::try_from(rc_off).ok().and_then(|o| o.checked_add(len)).is_some(),
+            "(data - rc) + len must fit in u32"
+        );
         Self(RawFrame {
             data,
             len,
-            rc_off: (data.as_ptr() as usize - rc.as_ptr() as usize) as u32,
+            rc_off: rc_off as u32,
             release,
             ctx,
         })
@@ -149,11 +192,20 @@ impl OwnedFrame {
     /// Narrows the frame to `range` of its bytes, without copying.
     ///
     /// # Panics
-    /// Panics if `range.start > range.end` or `range.end` is past the end. The consumed frame
+    /// Panics if the resolved range is inverted or past the end. The consumed frame
     /// is still released.
-    pub fn slice(mut self, range: Range<usize>) -> Self {
+    pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
         self.0.slice(range);
         self
+    }
+
+    /// Advances the start of the frame by `cnt` bytes in place, without copying.
+    ///
+    /// # Panics
+    /// Panics if `cnt` is longer than the frame.
+    #[inline]
+    pub fn advance(&mut self, cnt: usize) {
+        self.0.advance(cnt);
     }
 
     /// Sets the length of producer-owned storage, for example to append after the current end.
@@ -164,6 +216,10 @@ impl OwnedFrame {
     /// The count offset must also satisfy `(data - rc) + len <= u32::MAX`,
     /// as required by `OwnedFrame::from_raw_parts`.
     pub unsafe fn set_len(&mut self, len: u32) {
+        debug_assert!(
+            self.0.rc_off.checked_add(len).is_some(),
+            "(data - rc) + len must fit in u32"
+        );
         self.0.len = len;
     }
 
@@ -171,9 +227,9 @@ impl OwnedFrame {
     ///
     /// # Panics
     /// Panics if `len` is longer than the frame.
+    #[inline]
     pub fn truncate(&mut self, len: usize) {
-        assert!(len <= self.0.len as usize);
-        self.0.len = len as u32;
+        self.0.truncate(len);
     }
 
     /// The data pointer, with its original provenance. For producers.
@@ -238,11 +294,17 @@ impl ImmutableFrame {
         self.0.into_raw_parts()
     }
 
+    /// Returns `true` when this is the sole live handle to the underlying bytes.
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        // SAFETY: the frame keeps the count alive and only this thread accesses it.
+        unsafe { self.0.rc().as_ptr().read() == 1 }
+    }
+
     /// Returns the frame as an [`OwnedFrame`] when no other handle to its bytes is alive, a
     /// clone or a slice anywhere included; gives it back as `Err` otherwise.
     pub fn try_own(self) -> Result<OwnedFrame, Self> {
-        // SAFETY: the frame keeps the count alive and only this thread accesses it.
-        if unsafe { self.0.rc().as_ptr().read() } == 1 {
+        if self.is_unique() {
             Ok(OwnedFrame(self.0))
         } else {
             Err(self)
@@ -252,11 +314,74 @@ impl ImmutableFrame {
     /// Narrows the frame to `range` of its bytes, without copying.
     ///
     /// # Panics
-    /// Panics if `range.start > range.end` or `range.end` is past the end. The consumed frame
+    /// Panics if the resolved range is inverted or past the end. The consumed frame
     /// is still released.
-    pub fn slice(mut self, range: Range<usize>) -> Self {
+    pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
         self.0.slice(range);
         self
+    }
+
+    /// Advances the start of the frame by `cnt` bytes in place, without copying.
+    ///
+    /// # Panics
+    /// Panics if `cnt` is longer than the frame.
+    #[inline]
+    pub fn advance(&mut self, cnt: usize) {
+        self.0.advance(cnt);
+    }
+
+    /// Shortens the frame to `len` bytes, keeping its start.
+    ///
+    /// # Panics
+    /// Panics if `len` is longer than the frame.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    /// Splits the frame into two at `at`, returning `[0..at)` and advancing `self` to `[at..len)`.
+    ///
+    /// # Panics
+    /// Panics if `at` is greater than `self.len()`, without modifying `self` or the reference count.
+    pub fn split_to(&mut self, at: usize) -> Self {
+        assert!(at <= self.0.len as usize, "frame split_to {at} exceeds len {}", self.0.len);
+        let mut head = self.clone();
+        head.0.truncate(at);
+        self.0.advance(at);
+        head
+    }
+
+    /// Splits the frame into two at `at`, returning `[at..len)` and truncating `self` to `[0..at)`.
+    ///
+    /// # Panics
+    /// Panics if `at` is greater than `self.len()`, without modifying `self` or the reference count.
+    pub fn split_off(&mut self, at: usize) -> Self {
+        assert!(at <= self.0.len as usize, "frame split_off {at} exceeds len {}", self.0.len);
+        let mut tail = self.clone();
+        tail.0.advance(at);
+        self.0.truncate(at);
+        tail
+    }
+
+    /// Returns a new handle narrowed to `subset`, which must be a subslice of `self`.
+    ///
+    /// # Panics
+    /// Panics if `subset` does not point within `self`'s byte range (including empty slices from
+    /// another buffer), without modifying the reference count.
+    pub fn slice_ref(&self, subset: &[u8]) -> Self {
+        let self_start = self.0.data.as_ptr().addr();
+        let self_end = self_start + self.0.len as usize;
+        let subset_start = subset.as_ptr().addr();
+        let subset_end = subset_start + subset.len();
+        assert!(
+            subset_start >= self_start && subset_end <= self_end,
+            "slice_ref subset out of frame bounds"
+        );
+        let offset = subset_start - self_start;
+        let mut out = self.clone();
+        out.0.advance(offset);
+        out.0.truncate(subset.len());
+        out
     }
 }
 
@@ -388,11 +513,24 @@ mod tests {
     fn clone_overflow_panics_without_acquiring_a_reference() {
         let producer = Producer::default();
         let frame = producer.frame().freeze();
+        #[cfg(not(miri))]
         let clones: std::vec::Vec<_> = (1..u16::MAX).map(|_| frame.clone()).collect();
+        #[cfg(miri)]
+        // SAFETY: `frame` is the sole handle on this thread; simulate saturation without 65535 Miri drops.
+        unsafe {
+            frame.0.rc().as_ptr().write(u16::MAX);
+        }
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(frame.clone());
         })).is_err());
+        #[cfg(not(miri))]
         drop(clones);
+        #[cfg(miri)]
+        // SAFETY: overflow panicked before modifying the count; restore the sole handle count.
+        unsafe {
+            assert_eq!(frame.0.rc().as_ptr().read(), u16::MAX);
+            frame.0.rc().as_ptr().write(1);
+        }
         assert_eq!(producer.releases.get(), 0);
         drop(frame);
         assert_eq!(producer.releases.get(), 1);
@@ -465,5 +603,216 @@ mod tests {
             })).is_err());
             assert_eq!(producer.releases.get(), 2);
         }
+    }
+
+    #[test]
+    fn owned_advance_and_range_bounds_slice() {
+        let producer = Producer::default();
+        let mut owned = producer.frame();
+        owned.advance(0);
+        assert_eq!(&*owned, b"abcdefgh");
+        owned.advance(2);
+        assert_eq!(&*owned, b"cdefgh");
+        owned[0] = b'C';
+        assert_eq!(&*owned, b"Cdefgh");
+        owned.advance(6);
+        assert_eq!(&*owned, b"");
+        drop(owned);
+        assert_eq!(producer.releases.get(), 1);
+
+        assert_eq!(&*producer.frame().slice(..), b"abcdefgh");
+        assert_eq!(&*producer.frame().slice(..3), b"abc");
+        assert_eq!(&*producer.frame().slice(..=3), b"abcd");
+        assert_eq!(&*producer.frame().slice(5..), b"fgh");
+        assert_eq!(&*producer.frame().slice(2..5), b"cde");
+        assert_eq!(&*producer.frame().slice(2..=5), b"cdef");
+        assert_eq!(&*producer.frame().slice((Bound::Excluded(1), Bound::Included(4))), b"cde");
+        assert_eq!(producer.releases.get(), 8);
+    }
+
+    #[test]
+    fn immutable_advance_truncate_and_range_bounds_slice() {
+        let producer = Producer::default();
+        let mut frame = producer.frame().freeze();
+        assert!(frame.is_unique());
+        frame.advance(2);
+        assert_eq!(&*frame, b"cdefgh");
+        frame.truncate(4);
+        assert_eq!(&*frame, b"cdef");
+        frame.advance(4);
+        assert_eq!(&*frame, b"");
+        drop(frame);
+        assert_eq!(producer.releases.get(), 1);
+
+        assert_eq!(&*producer.frame().freeze().slice(..), b"abcdefgh");
+        assert_eq!(&*producer.frame().freeze().slice(..3), b"abc");
+        assert_eq!(&*producer.frame().freeze().slice(..=3), b"abcd");
+        assert_eq!(&*producer.frame().freeze().slice(5..), b"fgh");
+        assert_eq!(&*producer.frame().freeze().slice(2..=5), b"cdef");
+        assert_eq!(
+            &*producer.frame().freeze().slice((Bound::Excluded(0), Bound::Excluded(4))),
+            b"bcd"
+        );
+        assert_eq!(producer.releases.get(), 7);
+    }
+
+    #[test]
+    fn advance_and_truncate_out_of_bounds_panic_without_mutating() {
+        let producer = Producer::default();
+        let mut owned = producer.frame();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            owned.advance(9);
+        })).is_err());
+        assert_eq!(&*owned, b"abcdefgh");
+        drop(owned);
+        assert_eq!(producer.releases.get(), 1);
+
+        let mut imm = producer.frame().freeze();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            imm.advance(9);
+        })).is_err());
+        assert_eq!(&*imm, b"abcdefgh");
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            imm.truncate(9);
+        })).is_err());
+        assert_eq!(&*imm, b"abcdefgh");
+        drop(imm);
+        assert_eq!(producer.releases.get(), 2);
+    }
+
+    #[test]
+    fn split_to_and_split_off_drop_orderings_and_try_own() {
+        // Head dropped before tail, then tail recovers ownership.
+        let producer = Producer::default();
+        let mut tail = producer.frame().freeze();
+        assert!(tail.is_unique());
+        let head = tail.split_to(3);
+        assert_eq!(&*head, b"abc");
+        assert_eq!(&*tail, b"defgh");
+        assert!(!head.is_unique());
+        assert!(!tail.is_unique());
+        let tail = tail.try_own().expect_err("head is still alive");
+        drop(head);
+        assert_eq!(producer.releases.get(), 0);
+        assert!(tail.is_unique());
+        let mut owned = tail.try_own().expect("sole remaining slice can be owned");
+        owned[0] = b'D';
+        assert_eq!(&*owned, b"Defgh");
+        drop(owned);
+        assert_eq!(producer.releases.get(), 1);
+
+        // Tail dropped before head, then head recovers ownership.
+        let mut head = producer.frame().freeze();
+        let tail = head.split_off(5);
+        assert_eq!(&*head, b"abcde");
+        assert_eq!(&*tail, b"fgh");
+        assert!(!head.is_unique());
+        assert!(!tail.is_unique());
+        drop(tail);
+        assert_eq!(producer.releases.get(), 1);
+        assert!(head.is_unique());
+        let mut owned = head.try_own().expect("sole remaining head can be owned");
+        owned[4] = b'E';
+        assert_eq!(&*owned, b"abcdE");
+        drop(owned);
+        assert_eq!(producer.releases.get(), 2);
+
+        // Boundary splits at 0 and len.
+        let mut frame = producer.frame().freeze();
+        let empty_head = frame.split_to(0);
+        let empty_tail = frame.split_off(frame.len());
+        assert_eq!(&*empty_head, b"");
+        assert_eq!(&*empty_tail, b"");
+        assert_eq!(&*frame, b"abcdefgh");
+        drop((empty_head, empty_tail));
+        assert!(frame.is_unique());
+        drop(frame);
+        assert_eq!(producer.releases.get(), 3);
+    }
+
+    #[test]
+    fn split_out_of_bounds_panics_without_bumping_refcount() {
+        let producer = Producer::default();
+        let mut frame = producer.frame().freeze();
+        assert!(frame.is_unique());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.split_to(9);
+        })).is_err());
+        assert!(frame.is_unique());
+        assert_eq!(&*frame, b"abcdefgh");
+
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.split_off(9);
+        })).is_err());
+        assert!(frame.is_unique());
+        assert_eq!(&*frame, b"abcdefgh");
+        drop(frame);
+        assert_eq!(producer.releases.get(), 1);
+    }
+
+    #[test]
+    fn slice_ref_promotes_subslice_and_rejects_foreign_slices() {
+        let producer = Producer::default();
+        let frame = producer.frame().freeze().slice(1..7); // "bcdefg"
+        let mid = frame.slice_ref(&frame[2..5]);
+        let empty_start = frame.slice_ref(&frame[0..0]);
+        let empty_mid = frame.slice_ref(&frame[3..3]);
+        let empty_end = frame.slice_ref(&frame[frame.len()..]);
+        assert_eq!(&*mid, b"def");
+        assert_eq!(&*empty_start, b"");
+        assert_eq!(&*empty_mid, b"");
+        assert_eq!(&*empty_end, b"");
+        assert!(!frame.is_unique());
+
+        // Foreign non-empty and empty slices must panic without touching refcount.
+        let other_producer = Producer::default();
+        let other = other_producer.frame().freeze();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.slice_ref(&other[0..2]);
+        })).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.slice_ref(&other[0..0]);
+        })).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.slice_ref(&b""[..]);
+        })).is_err());
+        // Subslice of the original allocation outside `frame`'s narrowed view must panic.
+        let orig_producer = Producer::default();
+        let orig = orig_producer.frame().freeze();
+        let narrowed = orig.clone().slice(2..6);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = narrowed.slice_ref(&orig[0..3]);
+        })).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = narrowed.slice_ref(&orig[5..7]);
+        })).is_err());
+
+        drop((other, orig, narrowed));
+        assert_eq!(other_producer.releases.get(), 1);
+        assert_eq!(orig_producer.releases.get(), 1);
+        drop((empty_start, empty_mid, empty_end, frame));
+        assert!(mid.is_unique());
+        let owned = mid.try_own().expect("last slice_ref handle can recover ownership");
+        assert_eq!(&*owned, b"def");
+        drop(owned);
+        assert_eq!(producer.releases.get(), 1);
+    }
+
+    #[test]
+    fn deref_slice_remains_valid_across_clone_and_drop() {
+        let producer = Producer::default();
+        let frame = producer.frame().freeze();
+        let bytes: &[u8] = &frame;
+        let clone = frame.clone();
+        let sub = frame.slice_ref(&bytes[2..6]);
+        assert_eq!(bytes, b"abcdefgh");
+        assert_eq!(&*clone, b"abcdefgh");
+        assert_eq!(&*sub, b"cdef");
+        drop(clone);
+        assert_eq!(bytes, b"abcdefgh");
+        drop(sub);
+        assert_eq!(bytes, b"abcdefgh");
+        drop(frame);
+        assert_eq!(producer.releases.get(), 1);
     }
 }
