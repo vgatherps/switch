@@ -218,6 +218,7 @@ pub enum Push {
 /// must be readable for 16 bytes when `0 < len - header_len < 16`, and for `len - header_len` bytes
 /// otherwise. The combined length and its padded record size must not overflow.
 #[cfg(target_os = "linux")]
+#[inline(never)]
 pub unsafe fn push_record(
     area: ThreadArea,
     rings: *const RingArgs,

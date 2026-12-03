@@ -83,6 +83,10 @@ fn hugepage_aliases_wrap_at_nonzero_offset_and_cleanup() {
             eprintln!("skipping: no free huge pages");
             return;
         }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping: /dev/hugepages is not writable: {error}");
+            return;
+        }
         Err(error) => panic!("{error}"),
     }
     // The second allocation also exercises release of the first set of huge mappings.

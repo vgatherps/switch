@@ -68,8 +68,10 @@ fn huge_page_ring_wraps_and_unlinks() {
         eprintln!("skipping: /dev/hugepages is not hugetlbfs");
         return;
     }
-    let cpu = allowed_cpu_past_first_two()
-        .expect("huge-page wrap test requires an allowed CPU numbered at least 2");
+    let Some(cpu) = allowed_cpu_past_first_two() else {
+        eprintln!("skipping: huge-page wrap test requires an allowed CPU numbered at least 2");
+        return;
+    };
     pin(cpu);
 
     let mut reader = match Reader::create(Config {
@@ -78,8 +80,12 @@ fn huge_page_ring_wraps_and_unlinks() {
         dir: dir.into(),
     }) {
         Ok(reader) => reader,
-        Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOMEM | libc::ENOSPC)) => {
             eprintln!("skipping: no free huge pages");
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping: /dev/hugepages is not writable: {e}");
             return;
         }
         Err(e) => panic!("{e}"),
