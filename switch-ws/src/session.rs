@@ -58,7 +58,7 @@ where
     R: PlainRx<Tx = T>,
     T: PlainTx,
     I: Input<Frame = R::Frame>,
-    Failure: From<R::Error>,
+    R::Error: Into<Failure>,
 {
     pub(crate) fn new(rx: WsRx<R>, tx: TxCore<T>, input: I) -> Self {
         Session { rx, tx, input, rx_in: RxIn::Reading }
@@ -116,6 +116,14 @@ where
 
     pub(crate) async fn send(&mut self, kind: crate::rx::Kind, payload: &[u8]) -> Result<(), TxError> {
         self.tx.send(kind, payload).await
+    }
+
+    pub(crate) async fn send_text(&mut self, text: &str) -> Result<(), TxError> {
+        self.tx.send_text(text).await
+    }
+
+    pub(crate) async fn send_binary(&mut self, data: &[u8]) -> Result<(), TxError> {
+        self.tx.send_binary(data).await
     }
 
     pub(crate) async fn close(&mut self, code: u16, reason: &str) -> Result<(), TxError> {

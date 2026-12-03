@@ -82,13 +82,81 @@ impl std::error::Error for UpgradeError {}
 /// The upgrade request for `path` on `host:port` with the 16 random bytes `key`, and the
 /// base64 key the response must answer. `default_port` is the scheme's (wss 443, ws 80).
 pub(crate) fn request(host: &str, port: u16, default_port: u16, path: &str, key: [u8; 16]) -> (String, String) {
+    request_with_headers(host, port, default_port, path, key, &[]).expect("no extra headers")
+}
+
+/// Like [`request`], appending caller-supplied HTTP headers (such as `Authorization`, `Origin`,
+/// or API keys). Rejects header names that are not valid HTTP tokens, values containing CR/LF/NUL,
+/// or headers reserved by the WebSocket handshake itself.
+pub(crate) fn request_with_headers(
+    host: &str,
+    port: u16,
+    default_port: u16,
+    path: &str,
+    key: [u8; 16],
+    extra_headers: &[(&str, &str)],
+) -> Result<(String, String), UpgradeError> {
+    use std::fmt::Write as _;
+
+    for &(name, value) in extra_headers {
+        if name.is_empty() || !name.bytes().all(is_tchar) {
+            return Err(UpgradeError::Malformed(format!("invalid header name: {name:?}")));
+        }
+        if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(UpgradeError::Malformed(format!("invalid value for header {name}")));
+        }
+        if is_reserved_upgrade_header(name) {
+            return Err(UpgradeError::Malformed(format!("reserved upgrade header: {name}")));
+        }
+    }
+
     let key = data_encoding::BASE64.encode(&key);
-    let request = format!(
+    let mut request = format!(
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+         Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n",
         host = host_header(host, port, default_port),
     );
-    (request, key)
+    for &(name, value) in extra_headers {
+        let _ = write!(request, "{name}: {value}\r\n");
+    }
+    request.push_str("\r\n");
+    Ok((request, key))
+}
+
+/// RFC 9110 §5.6.2 HTTP token characters.
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_reserved_upgrade_header(name: &str) -> bool {
+    [
+        "host",
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+        "sec-websocket-extensions",
+        "sec-websocket-protocol",
+    ]
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
 }
 
 /// Moves the bytes of `run` that belong to the head into `head`: how many it took,
@@ -440,5 +508,40 @@ mod tests {
              {extra}\r\n"
         );
         accept(padded_req.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn request_with_headers_appends_custom_headers_and_rejects_bad_ones() {
+        let extra = [
+            ("Authorization", "Bearer tok_123"),
+            ("X-API-Key", "k_abc"),
+            ("Origin", "https://example.test"),
+        ];
+        let (req, key) = request_with_headers("stream.example", 443, 443, "/ws", [1; 16], &extra).unwrap();
+        let mut headers = [httparse::EMPTY_HEADER; 16];
+        let mut parsed = httparse::Request::new(&mut headers);
+        assert!(parsed.parse(req.as_bytes()).unwrap().is_complete());
+        assert_eq!(single(parsed.headers, "Host"), Ok(Some(&b"stream.example"[..])));
+        assert_eq!(single(parsed.headers, "Sec-WebSocket-Key"), Ok(Some(key.as_bytes())));
+        assert_eq!(single(parsed.headers, "Authorization"), Ok(Some(&b"Bearer tok_123"[..])));
+        assert_eq!(single(parsed.headers, "X-API-Key"), Ok(Some(&b"k_abc"[..])));
+        assert_eq!(single(parsed.headers, "Origin"), Ok(Some(&b"https://example.test"[..])));
+
+        for bad in [
+            ("", "v"),
+            ("Bad Name", "v"),
+            ("Bad:Name", "v"),
+            ("Bad\r\nName", "v"),
+            ("X-Test", "ok\r\nInjected: yes"),
+            ("X-Test", "ok\nInjected: yes"),
+            ("X-Test", "ok\0nul"),
+            ("Host", "evil.example"),
+            ("Sec-WebSocket-Key", "AAAAAAAAAAAAAAAAAAAAAA=="),
+            ("sec-websocket-extensions", "permessage-deflate"),
+            ("Sec-WebSocket-Protocol", "chat"),
+        ] {
+            let err = request_with_headers("h", 443, 443, "/", [0; 16], &[bad]).unwrap_err();
+            assert!(matches!(err, UpgradeError::Malformed(_)), "expected Malformed for {bad:?}, got {err:?}");
+        }
     }
 }

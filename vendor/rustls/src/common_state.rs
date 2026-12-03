@@ -298,6 +298,77 @@ impl CommonState {
         Ok(self.write_fragments(outgoing_tls, fragments))
     }
 
+    pub(crate) fn write_plaintext_in_place(
+        &mut self,
+        outgoing_tls: &mut [u8],
+        plain_len: usize,
+    ) -> Result<usize, EncryptError> {
+        if plain_len == 0 {
+            return Ok(0);
+        }
+
+        if plain_len > self.message_fragmenter.max_frag() {
+            let min_needed = self.sendable_tls.len() + 5 + plain_len;
+            if outgoing_tls.len() < min_needed {
+                return Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                    required_size: min_needed,
+                }));
+            }
+            let copy = outgoing_tls[5..5 + plain_len].to_vec();
+            return self.write_plaintext(copy.as_slice().into(), outgoing_tls);
+        }
+
+        match self.record_layer.pre_encrypt_action(0) {
+            PreEncryptAction::Nothing => {}
+            PreEncryptAction::RefreshOrClose => match self.negotiated_version {
+                Some(ProtocolVersion::TLSv1_3) => {
+                    // driven by caller, as we don't have the `State` here
+                    self.refresh_traffic_keys_pending = true;
+                }
+                _ => {
+                    error!(
+                        "traffic keys exhausted, closing connection to prevent security failure"
+                    );
+                    self.send_close_notify();
+                    return Err(EncryptError::EncryptExhausted);
+                }
+            },
+            PreEncryptAction::Refuse => {
+                return Err(EncryptError::EncryptExhausted);
+            }
+        }
+
+        self.perhaps_write_key_update();
+
+        let prefix_len = self.sendable_tls.len();
+        let record_len = 5 + self.record_layer.encrypted_len(plain_len);
+        let required_size = prefix_len + record_len;
+        if required_size > outgoing_tls.len() {
+            return Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                required_size,
+            }));
+        }
+
+        if prefix_len > 0 {
+            outgoing_tls.copy_within(5..5 + plain_len, prefix_len + 5);
+            let mut written = 0;
+            while let Some(message) = self.sendable_tls.pop() {
+                let len = message.len();
+                outgoing_tls[written..written + len].copy_from_slice(&message);
+                written += len;
+            }
+            debug_assert_eq!(written, prefix_len);
+        }
+
+        let encrypted = self.record_layer.encrypt_outgoing_in_place(
+            ContentType::ApplicationData,
+            &mut outgoing_tls[prefix_len..],
+            plain_len,
+        );
+        debug_assert_eq!(encrypted, record_len);
+        Ok(prefix_len + encrypted)
+    }
+
     // Changing the keys must not span any fragmented handshake
     // messages.  Otherwise the defragmented messages will have
     // been protected with two different record layer protections,

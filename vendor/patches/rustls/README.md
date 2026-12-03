@@ -13,11 +13,15 @@ API changes (unbuffered only; buffered `ClientConnection`/`ServerConnection` unc
 
 Upstream-only hunks (skipped by `vendor/rustls.sh`, since the crate ships neither): tests in `rustls/tests/unbuffered.rs` and the discard fix in `fuzz/fuzzers/unbuffered.rs`. They run only in an upstream checkout. Existing tests are adjusted for the discard accounting. New tests: `read_traffic_payload_is_decrypted_in_place`, `read_traffic_unread_record_is_not_decrypted_again`, `read_traffic_unread_record_after_key_update`, `read_traffic_unread_record_after_tls12_handshake`, `read_traffic_unread_record_before_key_update`, `read_traffic_unread_record_before_alert`.
 
-Send side (`WriteTraffic::encrypt`) still copies; not patched.
+Send side (`WriteTraffic::encrypt_in_place`) is patched by 0003.
 
 ## 0002-tls13-oversized-record-gets-record-overflow.patch
 
 RFC 8446 §5.2: once TLS 1.3 is negotiated, a record whose ciphertext exceeds 2^14 + 256 B fails with `PeerSentOversizedRecord` and a record_overflow alert, checked before decryption (`process_more_input` in conn.rs). Upstream rejected it only after decrypting it (plaintext check); one that did not decrypt got bad_record_mac. Headers over 18431 B still fail at the header with decode_error (`MessageTooLarge`), as upstream. No upstream test in the patch; `sheath/tests/tx.rs` `oversized_record_gets_a_record_overflow_alert` covers it.
+
+## 0003-tls13-encrypt-in-place.patch
+
+Unbuffered API send side: adds `MessageEncrypter::encrypt_in_place` (with a zero-alloc override for `ring`'s `Tls13MessageEncrypter` using `seal_in_place_separate_tag`) and `WriteTraffic::encrypt_in_place`. Callers place `plain_len` bytes of plaintext at `outgoing_tls[5..5 + plain_len]`; on the hot path (no queued `KeyUpdate` records), encryption seals in place and writes the detached AEAD tag and 5-byte TLS 1.3 outer header with 0 copies and 0 allocations. When peer-requested or confidentiality-limit `KeyUpdate` record(s) must precede the data record, the plaintext is shifted right via `copy_within` before prepending them and sealing in place.
 
 ## Update to a new rustls version
 

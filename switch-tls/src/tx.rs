@@ -60,8 +60,6 @@ pub struct TlsTx<L> {
     /// message that is still incomplete. Every rustls call must be given a buffer starting
     /// with them, also the ones made here to send. Empty unless such a message is split.
     held: Vec<u8>,
-    /// The plaintext of the frame being sealed: rustls encrypts from one buffer into another.
-    plaintext: Vec<u8>,
     /// Records rustls queued itself (the alert after an error), for `take_pending`.
     pub(crate) pending: Vec<u8>,
     state: State,
@@ -94,8 +92,6 @@ impl<L: FrameTx> TlsTx<L> {
             conn,
             lower,
             held: Vec::new(),
-            // allocated at the first seal, then kept
-            plaintext: Vec::new(),
             pending: Vec::new(),
             state: State::Open,
             in_flight: false,
@@ -146,6 +142,10 @@ impl<L: FrameTx> TlsTx<L> {
     pub(crate) fn hold(&mut self, held: &[u8]) {
         self.held.clear();
         self.held.extend_from_slice(held);
+    }
+
+    pub(crate) fn held_is_empty(&self) -> bool {
+        self.held.is_empty()
     }
 
     /// Moves records rustls queued itself into `pending`. Once receiving has failed, rustls is
@@ -212,7 +212,9 @@ impl<L: FrameTx> TlsTx<L> {
     /// Their sequence numbers are used, so a failure here breaks the connection for good.
     fn finish(&mut self, f: L::Frame, n: usize) -> Result<Sealed<L::Sealed>, TxError<L::Error>> {
         self.in_flight = true;
-        self.collect();
+        if self.conn.wants_write() {
+            self.collect();
+        }
         match self.lower.seal(f, n) {
             Ok(sealed) => Ok(Sealed(sealed)),
             Err(e) => {
@@ -295,19 +297,12 @@ impl<L: FrameTx> FrameTx for TlsTx<L> {
             len <= self.room,
             "{len} B of plaintext exceed the frame room"
         );
-        let start = head + RECORD_HEAD;
-        self.plaintext.clear();
-        self.plaintext.reserve_exact(self.room);
-        self.plaintext
-            .extend_from_slice(&f.room_mut()[start..start + len]);
-        let plaintext = core::mem::take(&mut self.plaintext);
         let encrypted = self.write_traffic().map(|mut traffic| {
             traffic
-                .encrypt(&plaintext, &mut f.room_mut()[head..head + room])
+                .encrypt_in_place(&mut f.room_mut()[head..head + room], len)
                 .expect("frame room reserved for the record and KeyUpdates")
-        });
-        self.plaintext = plaintext;
-        self.finish(f, encrypted?)
+        })?;
+        self.finish(f, encrypted)
     }
 
     fn try_send(&mut self, f: Self::Sealed) -> Result<(), Self::Sealed> {
