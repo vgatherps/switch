@@ -21,7 +21,12 @@ mod eal_affinity;
 
 pub use open::{open, OpenError, OpenReport, Opened};
 
-const CACHE: u32 = 8;
+fn pool_cache_size(count: u32) -> u32 {
+    // DPDK requires cache_size <= RTE_MEMPOOL_CACHE_MAX_SIZE (512) and <= count / 1.5.
+    // 256 (flushthresh = 384) holds 2-3 full 128-pkt bursts in L1 cache while adding
+    // only ~1.1% overhead to RX_POOL (32767) and shrinking cleanly for tiny pools.
+    256.min(count / 2).max(1)
+}
 const RX_BURST: u16 = 128;
 /// RX pool mbufs: 2^15 - 1 as DPDK prefers. Below the pool's low mark the stack frees
 /// frames TCP sockets hold past a gap (out-of-order data); this many mbufs keeps the pool
@@ -57,9 +62,9 @@ const RX_POOL: u32 = 32767;
 /// by receiving and dropping frames.
 ///
 /// The card's receive ring takes part of those buffers. The 32767 must cover
-/// `2 × max(RX descriptors, 32) + 128 + rx_staging + 12`, where the descriptor count is the
+/// `2 × max(RX descriptors, 32) + 128 + rx_staging + 384`, where the descriptor count is the
 /// config's `descriptors` after the driver has adjusted it (the report's `descriptors`
-/// line). With `rx_staging: 32` that allows up to 16297 descriptors, and a larger
+/// line). With `rx_staging: 32` that allows up to 16111 descriptors, and a larger
 /// `rx_staging` allows fewer. Past the limit `open` fails with [`OpenError::Stack`] carrying
 /// `RxPoolTooSmall`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +141,7 @@ fn port_config(
     offloads: Offloads,
     (rx_desc, tx_desc): (u16, u16),
     sizing: &Sizing,
+    numa: i32,
 ) -> Result<PortConfig<'static>, String> {
     // Stack::new refuses an RX pool below rx_reserve, a TX pool below tx_reserve
     // (a NIC PMD may hold a full TX ring of sent mbufs until it reclaims them)
@@ -155,9 +161,9 @@ fn port_config(
         Ok(PoolConfig {
             name,
             count,
-            cache_size: CACHE,
+            cache_size: pool_cache_size(count),
             data_room_size: u16::try_from(room).map_err(|_| "pool data room exceeds u16")?,
-            socket_id: -1,
+            socket_id: numa,
         })
     };
     Ok(PortConfig {
@@ -167,7 +173,7 @@ fn port_config(
         tx_descriptors: tx_desc,
         rx_burst: RX_BURST,
         tx_burst: 32,
-        queue_socket: -1,
+        queue_socket: numa,
         rx_pool: pool(c"nic_rx", RX_POOL, rx_room)?,
         tx_pool: pool(c"nic_tx", tx_count, tx_room)?,
         frame_pool: pool(c"nic_frame", frame_count, tx_room)?,
@@ -254,16 +260,38 @@ mod tests {
                 },
             ),
         ] {
-            let config = port_config(0, 1500, Offloads::default(), adjusted, &sizing).unwrap();
-            assert_eq!((config.rx_descriptors, config.tx_descriptors), adjusted);
-            assert_eq!(config.rx_burst, 128);
-            assert_eq!(config.tx_burst, 32);
-            let held = u32::from(adjusted.1) + u32::try_from(sizing.tx_pending).unwrap();
-            assert_eq!(config.tx_pool.count, held);
-            assert_eq!(config.frame_pool.count, held + 1 + u32::try_from(sizing.frame_share).unwrap());
-            // Stack::new accepts the RX pool at every geometry.
-            let reserve = rx_reserve(adjusted.0, config.rx_burst, sizing.rx_staging, CACHE);
-            assert!(config.rx_pool.count as usize >= reserve, "RX pool below {reserve}");
+            for numa in [-1, 1] {
+                let config =
+                    port_config(0, 1500, Offloads::default(), adjusted, &sizing, numa).unwrap();
+                assert_eq!((config.rx_descriptors, config.tx_descriptors), adjusted);
+                assert_eq!(config.rx_burst, 128);
+                assert_eq!(config.tx_burst, 32);
+                assert_eq!(config.queue_socket, numa);
+                assert_eq!(config.rx_pool.socket_id, numa);
+                assert_eq!(config.tx_pool.socket_id, numa);
+                assert_eq!(config.frame_pool.socket_id, numa);
+                assert!(config.rx_pool.cache_size >= 64);
+                assert_eq!(config.rx_pool.cache_size, pool_cache_size(config.rx_pool.count));
+                assert_eq!(config.tx_pool.cache_size, pool_cache_size(config.tx_pool.count));
+                assert_eq!(
+                    config.frame_pool.cache_size,
+                    pool_cache_size(config.frame_pool.count)
+                );
+                let held = u32::from(adjusted.1) + u32::try_from(sizing.tx_pending).unwrap();
+                assert_eq!(config.tx_pool.count, held);
+                assert_eq!(
+                    config.frame_pool.count,
+                    held + 1 + u32::try_from(sizing.frame_share).unwrap()
+                );
+                // Stack::new accepts the RX pool at every geometry.
+                let reserve = rx_reserve(
+                    adjusted.0,
+                    config.rx_burst,
+                    sizing.rx_staging,
+                    config.rx_pool.cache_size,
+                );
+                assert!(config.rx_pool.count as usize >= reserve, "RX pool below {reserve}");
+            }
         }
     }
 }

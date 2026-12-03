@@ -111,12 +111,28 @@ fn init_with_affinity(
         }
     }
     let result = Eal::init(args);
-    // EAL pins its main lcore on success; also restore on every error path.
-    match (result, set_affinity(&polling)) {
-        (Ok(eal), Ok(())) => Ok(eal),
-        (Err(error), Ok(())) => Err(OpenError::Eal(error)),
-        (Ok(_), Err(error)) => Err(OpenError::HelperAffinity(error)),
-        (Err(error), Err(restore)) => Err(OpenError::EalAffinityRestore { error, restore }),
+    // EAL pins its main lcore on success; skip the redundant syscall when it already
+    // restored the polling CPU, and always restore on error.
+    match result {
+        Ok(eal) => {
+            if switch_dpdk_sys::only_allowed_cpu().ok() == Some(cpu) {
+                Ok(eal)
+            } else {
+                match set_affinity(&polling) {
+                    Ok(()) => Ok(eal),
+                    Err(error) => Err(OpenError::HelperAffinity(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "EAL initialized, failed to restore polling CPU {cpu} affinity: {error}"
+                        ),
+                    ))),
+                }
+            }
+        }
+        Err(error) => match set_affinity(&polling) {
+            Ok(()) => Err(OpenError::Eal(error)),
+            Err(restore) => Err(OpenError::EalAffinityRestore { error, restore }),
+        },
     }
 }
 

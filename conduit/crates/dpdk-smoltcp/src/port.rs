@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use smoltcp::phy::{RxBuf, TxSource};
-use switch_buffer::{FramePool, Mbuf, PoolConfig, PoolCreateError, PoolManager};
+use switch_buffer::{FramePool, Mbuf, PoolConfig, PoolCreateError, PoolManager, FRAME_DATA_OFF};
 use switch_dpdk_sys::*;
 
 use crate::eal::Eal;
@@ -450,7 +450,7 @@ impl Drop for TxPacket {
     fn drop(&mut self) {
         // SAFETY: this value owns one reference to a direct, single-segment
         // mbuf whose pool's cache slot is set; it returns with its last reference.
-        unsafe { switch_pktmbuf_free_seg(self.as_ptr()) };
+        unsafe { switch_dpdk_sys::free_seg(self.as_ptr()) };
     }
 }
 
@@ -479,7 +479,7 @@ unsafe fn release_packet(owner: NonNull<()>) {
     // (refcnt 1, one segment, no next, direct, no external buffer); the
     // mbuf's pool is a production pool with its cache slot set, on this
     // owner thread. TX preparation changes only offload metadata and bytes.
-    unsafe { switch_pktmbuf_free_minimal(raw) };
+    unsafe { switch_dpdk_sys::free_minimal(raw) };
 }
 
 #[derive(Clone, Copy)]
@@ -670,6 +670,11 @@ impl Port {
         if config.mtu < info.min_mtu || config.mtu > info.max_mtu {
             return Err(PortError::InvalidSettings("MTU is outside device limits").into());
         }
+        if config.mtu > u16::MAX - 14 {
+            return Err(
+                PortError::InvalidSettings("MTU exceeds Ethernet frame u16 limit").into(),
+            );
+        }
         let rx_offloads = config.offloads.rx_flags() & !RX_OFFLOAD_TIMESTAMP;
         if info.rx_offload_capa & rx_offloads != rx_offloads {
             return Err(PortError::InvalidSettings(
@@ -715,7 +720,12 @@ impl Port {
         {
             return Err(PortError::InvalidSettings("pool room cannot hold the frame").into());
         }
-        if u64::from(config.frame_pool.data_room_size) < headroom + frame {
+        // The largest UDP payload; FRAME_DATA_OFF + frame_room must fit data_room_size
+        // even when mtu < 28 (where frame_room saturates to 0).
+        let frame_room = (config.mtu + 14).saturating_sub(42);
+        if u64::from(config.frame_pool.data_room_size)
+            < u64::from(FRAME_DATA_OFF) + u64::from(frame_room)
+        {
             return Err(PortError::InvalidSettings("frame pool room cannot hold the frame").into());
         }
         let rx = PoolManager::new_production(config.rx_pool).map_err(|error| PortError::Pool {
@@ -726,8 +736,6 @@ impl Port {
             direction: "TX",
             error,
         })?;
-        // The largest UDP payload; `data_room_size` >= headroom + frame was checked above.
-        let frame_room = (config.mtu + 14).saturating_sub(42);
         let frame_pool =
             FramePool::new(config.frame_pool, frame_room).map_err(|error| PortError::Pool {
                 direction: "frame",
@@ -1166,6 +1174,9 @@ impl Port {
         for (slot, packet) in self.tx_scratch[..count].iter_mut().zip(pending.iter()) {
             *slot = packet.as_ptr();
         }
+        // Clear the lookahead tail after short bursts so PMDs that prefetch
+        // `tx_pkts[i + 4]` (e.g. ENA) never dereference freed/recycled mbufs.
+        self.tx_scratch[count..count + TX_LOOKAHEAD].fill(null_mut());
         // `count` fits: it is at most the configured u16 `tx_burst`.
         let accepted =
             unsafe { eth_tx_burst(self.port_id, 0, self.tx_scratch.as_mut_ptr(), count as u16) };
