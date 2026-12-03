@@ -270,6 +270,7 @@ fn verify_bind(roots: &Roots, state: &State<'_>) -> Result<PathBuf> {
 fn recover(
     roots: &Roots,
     state: &State<'_>,
+    rebind_kernel: bool,
     failure: DiscoverError,
     output: &mut impl Write,
 ) -> DiscoverError {
@@ -282,21 +283,25 @@ fn recover(
         false,
         output,
     );
-    let rebound = write_sysfs(
-        &step(
-            roots
-                .sys
-                .join("bus/pci/drivers")
-                .join(&state.pci.kernel_driver)
-                .join("bind"),
-            &state.pci.pci,
-        ),
-        false,
-        output,
-    );
-    let recovery = match rebound {
-        Ok(()) => "rebind ok".into(),
-        Err(e) => format!("rebind: {e}"),
+    let recovery = if rebind_kernel {
+        let rebound = write_sysfs(
+            &step(
+                roots
+                    .sys
+                    .join("bus/pci/drivers")
+                    .join(&state.pci.kernel_driver)
+                    .join("bind"),
+                &state.pci.pci,
+            ),
+            false,
+            output,
+        );
+        match rebound {
+            Ok(()) => "; rebind ok".into(),
+            Err(e) => format!("; rebind: {e}"),
+        }
+    } else {
+        String::new()
     };
     let detach = match detach {
         Ok(()) => String::new(),
@@ -311,7 +316,7 @@ fn recover(
         Err(e) => format!("unreadable ({e})"),
     };
     error(format!(
-        "{failure}{detach}{clear}; {recovery}; current driver {current}"
+        "{failure}{detach}{clear}{recovery}; current driver {current}"
     ))
 }
 
@@ -392,21 +397,28 @@ pub fn bind(
         }
     }
     let unbind_path = state.device.join("driver/unbind");
-    // a failure after this run unbound the kernel driver puts the device back on it; a write
-    // failing on a device that had no driver changed no binding, so nothing is recovered
+    let override_path = state.device.join("driver_override");
+    // A failure after this run unbound the kernel driver puts the device back on it; a failure
+    // on an originally driverless device still detaches vfio-pci and clears driver_override
+    // without binding it to the kernel driver.
     let mut unbound = false;
+    let mut override_set = false;
     for write in &plan {
         if let Err(e) = write_sysfs(write, dry_run, output) {
-            return Err(if unbound && !dry_run {
-                recover(roots, &state, e, output)
+            return Err(if !dry_run && (unbound || override_set) {
+                recover(roots, &state, unbound, e, output)
             } else {
                 e
             });
         }
         unbound |= write.path == unbind_path;
+        if write.path == override_path {
+            override_set = write.value != "\n";
+        }
     }
     if !dry_run {
-        let group = verify_bind(roots, &state).map_err(|e| recover(roots, &state, e, output))?;
+        let group = verify_bind(roots, &state)
+            .map_err(|e| recover(roots, &state, unbound, e, output))?;
         writeln!(
             output,
             "{} bound to vfio-pci ({})",

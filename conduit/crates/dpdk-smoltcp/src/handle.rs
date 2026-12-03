@@ -1,6 +1,4 @@
 use std::fmt;
-use std::mem::ManuallyDrop;
-use std::ptr;
 
 use smoltcp::iface::{DropQueue, SocketHandle};
 
@@ -14,17 +12,24 @@ use smoltcp::iface::{DropQueue, SocketHandle};
 /// A handle may outlive its Stack; dropping it afterwards does nothing.
 pub struct TcpHandle {
     pub(crate) raw: SocketHandle,
-    pub(crate) queue: DropQueue,
+    queue: Option<DropQueue>,
 }
 
 impl TcpHandle {
-    pub(crate) fn into_raw(self) -> SocketHandle {
-        let handle = ManuallyDrop::new(self);
-        let raw = handle.raw;
-        // SAFETY: ManuallyDrop prevents the handle's Drop. Read and drop the
-        // queue once to release its Rc; raw is Copy and has no destructor.
-        unsafe { drop(ptr::read(&handle.queue)) };
-        raw
+    pub(crate) fn new(raw: SocketHandle, queue: DropQueue) -> Self {
+        Self {
+            raw,
+            queue: Some(queue),
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, queue: &DropQueue) -> bool {
+        self.queue.as_ref().is_some_and(|q| q.same(queue))
+    }
+
+    pub(crate) fn into_raw(mut self) -> SocketHandle {
+        self.queue = None;
+        self.raw
     }
 }
 
@@ -43,7 +48,9 @@ impl fmt::Display for TcpHandle {
 
 impl Drop for TcpHandle {
     fn drop(&mut self) {
-        self.queue.push_tcp(self.raw);
+        if let Some(queue) = self.queue.take() {
+            queue.push_tcp(self.raw);
+        }
     }
 }
 
@@ -57,17 +64,24 @@ impl Drop for TcpHandle {
 /// holds stay valid and keep their packet buffers until dropped.
 pub struct UdpHandle {
     pub(crate) raw: smoltcp::iface::UdpHandle,
-    pub(crate) queue: DropQueue,
+    queue: Option<DropQueue>,
 }
 
 impl UdpHandle {
-    pub(crate) fn into_raw(self) -> smoltcp::iface::UdpHandle {
-        let handle = ManuallyDrop::new(self);
-        let raw = handle.raw;
-        // SAFETY: ManuallyDrop prevents the handle's Drop. Read and drop the
-        // queue once to release its Rc; raw is Copy and has no destructor.
-        unsafe { drop(ptr::read(&handle.queue)) };
-        raw
+    pub(crate) fn new(raw: smoltcp::iface::UdpHandle, queue: DropQueue) -> Self {
+        Self {
+            raw,
+            queue: Some(queue),
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, queue: &DropQueue) -> bool {
+        self.queue.as_ref().is_some_and(|q| q.same(queue))
+    }
+
+    pub(crate) fn into_raw(mut self) -> smoltcp::iface::UdpHandle {
+        self.queue = None;
+        self.raw
     }
 }
 
@@ -79,6 +93,8 @@ impl fmt::Debug for UdpHandle {
 
 impl Drop for UdpHandle {
     fn drop(&mut self) {
-        self.queue.push_udp(self.raw);
+        if let Some(queue) = self.queue.take() {
+            queue.push_udp(self.raw);
+        }
     }
 }

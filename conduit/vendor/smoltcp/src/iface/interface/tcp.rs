@@ -263,7 +263,7 @@ impl InterfaceInner {
                 socket.finish_time_wait();
                 sockets.update_identity(index);
                 sockets.check_reapable(index);
-                sockets.mark_dirty(index);
+                sockets.mark_dirty_and_fire(index);
                 winner = Some(listener);
             }
         }
@@ -293,7 +293,7 @@ impl InterfaceInner {
             if state_changed {
                 sockets.check_reapable(index);
             }
-            sockets.mark_dirty(index);
+            sockets.mark_dirty_and_fire(index);
             if let Some(pending) = pending {
                 sockets.pending_rx_attach = Some((index, pending));
             }

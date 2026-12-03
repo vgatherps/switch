@@ -230,7 +230,8 @@ fn egress_idle_means_next_pass_does_nothing() {
             "refused" => assert_eq!(sockets.ready_len(), 1),
             "bounded" => {
                 assert_eq!(device.inner.tx_queue.len(), 2);
-                assert_eq!(sockets.dirty_list, vec![1, 0]);
+                assert!(sockets.dirty_list.is_empty());
+                assert_eq!(sockets.ready_len(), 2);
             }
             "parked" => assert_eq!(sockets.waiting, vec![0]),
             "touched" => {
@@ -1089,9 +1090,10 @@ fn one_segment_per_visit_while_others_wait_then_lone_burst() {
                     PollResult::SocketStateChanged
                 }
             );
+            assert!(sockets.dirty_list.is_empty());
             assert_eq!(
-                sockets.dirty_list.contains(&0),
-                a_segments == 4 && pass_number < 3
+                sockets.ready_len(),
+                if a_segments == 4 && pass_number < 3 { 2 } else { 0 }
             );
             assert_eq!(device.tx_queue.len(), pass.len());
             for &index in *pass {
@@ -1341,7 +1343,7 @@ fn queued_future_deadline_stays_exact_after_device_refusal() {
     assert_eq!(sockets.get(b).send_queue(), 2);
     assert_eq!(
         iface.poll_at(START, &mut sockets),
-        Some(Instant::from_micros(400_500))
+        Some(Instant::from_micros(401_000))
     );
     assert_eq!(sockets.ready_len(), 2);
     device.remaining = 2;
@@ -1562,4 +1564,54 @@ fn partial_prune_keeps_the_frame_nearest_the_gap() {
     hold_out_of_order(&mut iface, &mut sockets, &mut device, 1234, ack1, &[10, 20, 30, 40]);
     assert_eq!(sockets.prune_out_of_order(3), 3);
     assert_eq!(fill_gap(&mut iface, &mut sockets, &mut device, (s1, 1234, ack1)), 15);
+}
+
+/// Multi-socket round-robin TX and device backpressure (Exhausted) reschedule sockets
+/// without spuriously firing armed RX or TX readiness tokens.
+#[test]
+fn socket_egress_multi_socket_and_backpressure_fire_zero_tokens() {
+    use crate::iface::ReadySide::{Rx, Tx};
+
+    let (mut iface, mut sockets, mut device) = setup_eth();
+    let a = establish(&mut iface, &mut sockets, &mut device, 1234).0;
+    let b = establish(&mut iface, &mut sockets, &mut device, 1235).0;
+    assert_eq!(sockets.get_mut(a).send_slice(&[1; 3 * 512]), Ok(3 * 512));
+    assert_eq!(sockets.get_mut(b).send_slice(&[2; 3 * 512]), Ok(3 * 512));
+    while sockets.pop_fired().is_some() {}
+
+    sockets.arm(a, Rx, 10);
+    sockets.arm(a, Tx, 11);
+    sockets.arm(b, Rx, 20);
+    sockets.arm(b, Tx, 21);
+
+    // First pass sends 1 segment from each socket and re-queues both onto ready.
+    assert_eq!(
+        iface.poll_egress(START, &mut device, &mut sockets),
+        PollResult::SocketStateChanged
+    );
+    assert_eq!(device.tx_queue.len(), 2);
+    assert_eq!(sockets.pop_fired(), None, "multi-socket round-robin must not fire tokens");
+    device.tx_queue.clear();
+
+    // Device refusal (Exhausted) mid-egress must not fire armed tokens either.
+    let mut refusing = RefusingDevice {
+        inner: device,
+        remaining: 0,
+    };
+    assert_eq!(
+        iface.poll_egress(START, &mut refusing, &mut sockets),
+        PollResult::None
+    );
+    assert_eq!(sockets.pop_fired(), None, "backpressure Exhausted must not fire tokens");
+
+    // Draining remaining segments fires nothing until a state change or peer ACK.
+    refusing.remaining = usize::MAX;
+    while iface.poll_egress(START, &mut refusing, &mut sockets) == PollResult::SocketStateChanged {
+        refusing.inner.tx_queue.clear();
+    }
+    assert_eq!(sockets.pop_fired(), None, "egress data drain must not fire tokens");
+    assert!(sockets.disarm(a, Rx));
+    assert!(sockets.disarm(a, Tx));
+    assert!(sockets.disarm(b, Rx));
+    assert!(sockets.disarm(b, Tx));
 }

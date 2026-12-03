@@ -741,6 +741,68 @@ fn bind_verification_failure_detaches_vfio_before_kernel_rebind() {
     assert!(err.ends_with("; rebind ok; current driver ena"), "{err}");
 }
 
+#[test]
+fn bind_driverless_failure_clears_override_and_detaches_without_kernel_rebind() {
+    // Case 1: verify_bind fails on a device that started with no driver — detach vfio-pci and
+    // clear driver_override, but do NOT bind it to the kernel driver.
+    let tree = Tree::new();
+    tree.driver(None);
+    fs::remove_file(tree.roots.dev.join("vfio/7")).unwrap();
+    let mut output = KernelOutput::steps(
+        &tree,
+        &[
+            (
+                ("bus/pci/devices/0000:00:06.0/driver_override", "\n"),
+                Some("vfio-pci"),
+            ),
+            (("bus/pci/drivers/vfio-pci/unbind", BDF), None),
+        ],
+    );
+    let err = devbind::bind(&tree.roots, &tree.config, 0, false, false, &mut output)
+        .unwrap_err()
+        .to_string();
+    let mut expected = tree.bind_writes(false);
+    expected.extend([
+        ("bus/pci/drivers/vfio-pci/unbind", BDF),
+        ("bus/pci/devices/0000:00:06.0/driver_override", "\n"),
+    ]);
+    assert_eq!(output.text, tree.log(&expected, false));
+    assert!(err.contains("bind verification: neither"), "{err}");
+    assert!(!err.contains("rebind"), "{err}");
+    assert!(err.ends_with("; current driver none"), "{err}");
+    assert_eq!(
+        fs::read(tree.roots.sys.join("bus/pci/drivers/ena/bind")).unwrap(),
+        b""
+    );
+
+    // Case 2: vfio-pci/bind fails mid-plan on a driverless device — clear driver_override and
+    // do NOT bind to the kernel driver.
+    let tree = Tree::new();
+    tree.driver(None);
+    fs::remove_file(tree.roots.sys.join("bus/pci/drivers/vfio-pci/bind")).unwrap();
+    let mut output = Vec::new();
+    let err = devbind::bind(&tree.roots, &tree.config, 0, false, false, &mut output)
+        .unwrap_err()
+        .to_string();
+    let expected = [
+        ("bus/pci/devices/0000:00:06.0/driver_override", "vfio-pci"),
+        ("bus/pci/drivers/vfio-pci/bind", BDF),
+        ("bus/pci/devices/0000:00:06.0/driver_override", "\n"),
+    ];
+    assert_eq!(String::from_utf8(output).unwrap(), tree.log(&expected, false));
+    assert_eq!(
+        fs::read(tree.roots.sys.join(DEVICE).join("driver_override")).unwrap(),
+        b"\nfio-pci"
+    );
+    assert_eq!(
+        fs::read(tree.roots.sys.join("bus/pci/drivers/ena/bind")).unwrap(),
+        b""
+    );
+    assert!(err.contains("vfio-pci/bind"), "{err}");
+    assert!(!err.contains("rebind"), "{err}");
+    assert!(err.ends_with("; current driver none"), "{err}");
+}
+
 fn success_unbind(bound: bool, back: bool) {
     let tree = Tree::new();
     tree.driver(if bound { Some("vfio-pci") } else { None });

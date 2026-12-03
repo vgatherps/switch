@@ -209,6 +209,7 @@ pub(crate) struct UdpTemplate {
     prefix: Ipv4Prefix,
     src_port: u16,
     dst_port: u16,
+    max_payload: u16,
 }
 
 impl UdpTemplate {
@@ -219,12 +220,29 @@ impl UdpTemplate {
         src_port: u16,
         dst_port: u16,
         changes: u64,
+        max_payload: u16,
     ) -> Self {
         Self {
             prefix: Ipv4Prefix::new(src_mac, dst_mac, ip, changes),
             src_port,
             dst_port,
+            max_payload,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn matches_destination(
+        &self,
+        changes: u64,
+        dst: Ipv4Address,
+        dst_port: u16,
+    ) -> bool {
+        self.prefix.changes == changes && self.prefix.dst == dst && self.dst_port == dst_port
+    }
+
+    #[inline(always)]
+    pub(crate) fn max_payload(&self) -> u16 {
+        self.max_payload
     }
 
     pub(crate) fn fits(

@@ -172,6 +172,7 @@ pub struct InterfaceInner {
     ipv4_gateway: Option<Ipv4Address>,
     path_mtus: Option<PathMtus>,
     pub(crate) owned_ipv4: OwnedIpv4,
+    pub(crate) tx_scratch: alloc::vec::Vec<u8>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -245,6 +246,7 @@ impl Interface {
             (u64::from(rand.rand_u32()) << 32) | u64::from(rand.rand_u32()),
         ];
 
+        let tx_scratch_cap = caps.ip_mtu();
         Interface {
             inner: InterfaceInner {
                 now,
@@ -257,6 +259,7 @@ impl Interface {
                 neighbor_cache: NeighborCache::new(config.neighbor_capacity),
                 probe_owed: None,
                 tcp_isn_secret,
+                tx_scratch: alloc::vec::Vec::with_capacity(tx_scratch_cap),
             },
         }
     }
@@ -346,6 +349,7 @@ impl Interface {
     /// The caller fixes this table for the Stack lifetime. It does not route traffic.
     /// Path MTUs do not change next hops, so the neighbor cache stays valid.
     pub fn set_path_mtus(&mut self, paths: PathMtus) {
+        self.inner.neighbor_cache.bump();
         self.inner.path_mtus = Some(paths);
     }
 
@@ -353,6 +357,7 @@ impl Interface {
     /// otherwise fixed by `Config::owned_ipv4`.
     #[cfg(test)]
     pub(crate) fn set_owned_ipv4(&mut self, owned: OwnedIpv4) {
+        self.inner.neighbor_cache.bump();
         self.inner.owned_ipv4 = owned;
     }
 
@@ -607,9 +612,15 @@ impl Interface {
                     Some(Ok(())) => item.socket.reply_sent(tcp),
                     Some(Err(err)) => {
                         net_debug!("Failed to send response: {:?}", err);
-                        item.socket.reply_dropped();
+                        if tcp.control == TcpControl::None {
+                            item.socket.reply_dropped();
+                        }
                     }
-                    None => item.socket.reply_dropped(),
+                    None => {
+                        if tcp.control == TcpControl::None {
+                            item.socket.reply_dropped();
+                        }
+                    }
                 }
             } else if let Some(tx_token) = tx_token {
                 if let Err(err) = self.inner.dispatch(tx_token, packet) {
@@ -661,7 +672,7 @@ impl Interface {
             if !item.meta.egress_permitted(handle, self.inner.now, |ip_addr| {
                 self.inner.has_neighbor(&ip_addr)
             }) {
-                sockets.mark_dirty(index);
+                sockets.schedule_dirty(index);
                 continue;
             }
 
@@ -803,7 +814,7 @@ impl Interface {
                     .meta
                     .is_waiting();
                 sockets.set_waiting(index, waiting);
-                sockets.mark_dirty(index);
+                sockets.schedule_dirty(index);
                 sockets.push_ready(index, true);
             } else {
                 if let Some(socket_poll_at) = end_poll_at {
@@ -812,7 +823,7 @@ impl Interface {
                     classify(&mut self.inner, sockets, index, timestamp);
                 }
                 if sockets.deadline_due(index, timestamp) {
-                    sockets.mark_dirty(index);
+                    sockets.push_ready(index, false);
                 } else {
                     sockets.include_deadline(index);
                 }
@@ -874,7 +885,7 @@ fn classify_dirty(inner: &mut InterfaceInner, sockets: &mut TcpSet, timestamp: I
     };
     if rescan_waiting {
         for position in 0..sockets.waiting.len() {
-            sockets.mark_dirty(sockets.waiting[position]);
+            sockets.schedule_dirty(sockets.waiting[position]);
         }
     }
     for position in 0..sockets.dirty_list.len() {
