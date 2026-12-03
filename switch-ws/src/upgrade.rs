@@ -81,6 +81,7 @@ impl std::error::Error for UpgradeError {}
 
 /// The upgrade request for `path` on `host:port` with the 16 random bytes `key`, and the
 /// base64 key the response must answer. `default_port` is the scheme's (wss 443, ws 80).
+#[cfg(test)]
 pub(crate) fn request(host: &str, port: u16, default_port: u16, path: &str, key: [u8; 16]) -> (String, String) {
     request_with_headers(host, port, default_port, path, key, &[]).expect("no extra headers")
 }
