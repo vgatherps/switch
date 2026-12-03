@@ -43,11 +43,13 @@ const _: () = {
 };
 
 impl RawFrame {
+    #[inline]
     fn rc(&self) -> NonNull<u16> {
         // SAFETY: the constructor's contract places the count rc_off bytes before data.
         unsafe { NonNull::new_unchecked(self.data.as_ptr().sub(self.rc_off as usize).cast()) }
     }
 
+    #[inline]
     fn resolve_range(&self, range: impl RangeBounds<usize>) -> Range<usize> {
         let len = self.len as usize;
         let start = match range.start_bound() {
@@ -68,7 +70,7 @@ impl RawFrame {
     fn advance(&mut self, cnt: usize) {
         assert!(cnt <= self.len as usize, "frame advance {cnt} exceeds len {}", self.len);
         // SAFETY: bounds check keeps pointer within the original payload and preserves provenance.
-        // Constructor contract guarantees `(data - rc) + len <= u32::MAX`, so `rc_off + cnt` cannot overflow.
+        // Constructor contract guarantees `data_off + len <= u32::MAX`, so `rc_off + cnt` cannot overflow.
         self.data = unsafe { NonNull::new_unchecked(self.data.as_ptr().add(cnt)) };
         self.len -= cnt as u32;
         self.rc_off += cnt as u32;
@@ -80,12 +82,14 @@ impl RawFrame {
         self.len = len as u32;
     }
 
+    #[inline]
     fn slice(&mut self, range: impl RangeBounds<usize>) {
         let range = self.resolve_range(range);
         self.advance(range.start);
         self.truncate(range.end - range.start);
     }
 
+    #[inline]
     fn into_raw_parts(self) -> RawParts {
         let frame = ManuallyDrop::new(self);
         RawParts {
@@ -99,6 +103,7 @@ impl RawFrame {
 }
 
 impl Drop for RawFrame {
+    #[inline]
     fn drop(&mut self) {
         let rc = self.rc();
         // SAFETY: this thread exclusively accesses the count; each frame owns one reference.
@@ -140,51 +145,54 @@ impl OwnedFrame {
     /// Creates the first handle to a producer's packet storage. For libraries that manage
     /// packet memory.
     ///
-    /// The count is a `u16` in the same allocation as the data, before it. Frames outlive the
-    /// objects that handed them out, so the producer keeps everything `release` uses alive
-    /// until the last handle is dropped; the usual way is to pass a counted reference
-    /// (`Rc::into_raw`) as `ctx` and take it back in `release`.
+    /// The count is a `u16` in the same allocation as the payload, `data_off` bytes before the
+    /// payload start. Frames outlive the objects that handed them out, so the producer keeps
+    /// everything `release` uses alive until the last handle is dropped; the usual way is to
+    /// pass a counted reference (`Rc::into_raw`) as `ctx` and take it back in `release`.
     ///
     /// # Safety
     /// `*rc == 1` and the count is owned by this frame. `rc` must be aligned for
-    /// `u16`, and the whole count must precede the payload:
-    /// `rc.as_ptr().cast::<u8>().add(2) <= data.as_ptr()`. Both pointers must be
-    /// derived from the same allocation pointer, so subtracting the stored offset
-    /// from `data` can reach the count, with `(data - rc) + len <= u32::MAX`.
-    /// `data..data+len` is valid for reads and writes while the count is nonzero.
-    /// Other holders may share the count if they use the same plain increment/decrement
+    /// `u16`, and `data_off >= size_of::<u16>()` so the whole count precedes the payload.
+    /// `rc` must carry provenance over the entire allocation through `rc + data_off + len`
+    /// (for example via `ptr::addr_of_mut!` from the containing allocation pointer, not from a
+    /// `&mut u16` borrow), with `data_off + len <= u32::MAX`.
+    /// `(rc + data_off)..(rc + data_off + len)` is valid for reads and writes while the count is
+    /// nonzero. Other holders may share the count if they use the same plain increment/decrement
     /// protocol on this thread and the last holder calls `release(rc, ctx)` exactly once.
     /// Mutable access requires exclusive ownership of the storage.
+    #[inline]
     pub unsafe fn from_raw_parts(
-        data: NonNull<u8>,
-        len: u32,
         rc: NonNull<u16>,
+        data_off: u32,
+        len: u32,
         release: Release,
         ctx: *mut (),
     ) -> Self {
         debug_assert!(rc.as_ptr().is_aligned(), "rc must be aligned for u16");
         // SAFETY: caller guarantees rc is readable and *rc == 1.
         debug_assert_eq!(unsafe { rc.as_ptr().read() }, 1, "OwnedFrame requires *rc == 1");
-        let off = data.as_ptr().addr().checked_sub(rc.as_ptr().addr());
         debug_assert!(
-            off.is_some_and(|off| off >= size_of::<u16>()),
-            "rc must precede data by at least 2 bytes"
+            data_off as usize >= size_of::<u16>(),
+            "data_off must be at least 2 bytes past rc"
         );
-        let rc_off = off.unwrap_or(0);
         debug_assert!(
-            u32::try_from(rc_off).ok().and_then(|o| o.checked_add(len)).is_some(),
-            "(data - rc) + len must fit in u32"
+            data_off.checked_add(len).is_some(),
+            "data_off + len must fit in u32"
         );
+        // SAFETY: caller guarantees rc..rc + data_off + len lies within one allocation
+        // and rc carries provenance for the whole range.
+        let data = unsafe { NonNull::new_unchecked(rc.as_ptr().cast::<u8>().add(data_off as usize)) };
         Self(RawFrame {
             data,
             len,
-            rc_off: rc_off as u32,
+            rc_off: data_off,
             release,
             ctx,
         })
     }
 
     /// Turns this into a shared, read-only handle, without copying or changing the count.
+    #[inline]
     pub fn freeze(self) -> ImmutableFrame {
         ImmutableFrame(self.0)
     }
@@ -194,6 +202,7 @@ impl OwnedFrame {
     /// # Panics
     /// Panics if the resolved range is inverted or past the end. The consumed frame
     /// is still released.
+    #[inline]
     pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
         self.0.slice(range);
         self
@@ -215,6 +224,7 @@ impl OwnedFrame {
     /// `data..data+len` is storage this frame owns; the producer knows its room.
     /// The count offset must also satisfy `(data - rc) + len <= u32::MAX`,
     /// as required by `OwnedFrame::from_raw_parts`.
+    #[inline]
     pub unsafe fn set_len(&mut self, len: u32) {
         debug_assert!(
             self.0.rc_off.checked_add(len).is_some(),
@@ -233,16 +243,19 @@ impl OwnedFrame {
     }
 
     /// The data pointer, with its original provenance. For producers.
+    #[inline]
     pub fn data_ptr(&self) -> NonNull<u8> {
         self.0.data
     }
 
     /// The `ctx` given to [`from_raw_parts`](Self::from_raw_parts). For producers.
+    #[inline]
     pub fn ctx(&self) -> *mut () {
         self.0.ctx
     }
 
     /// Turns this handle into a [`RawParts`] without changing the count. For producers.
+    #[inline]
     pub fn into_raw_parts(self) -> RawParts {
         self.0.into_raw_parts()
     }
@@ -251,6 +264,7 @@ impl OwnedFrame {
 impl Deref for OwnedFrame {
     type Target = [u8];
 
+    #[inline]
     fn deref(&self) -> &[u8] {
         // SAFETY: the frame holds a reference to the valid payload.
         unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.len as usize) }
@@ -258,6 +272,7 @@ impl Deref for OwnedFrame {
 }
 
 impl DerefMut for OwnedFrame {
+    #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
         // SAFETY: OwnedFrame holds the sole reference to the payload.
         unsafe { core::slice::from_raw_parts_mut(self.0.data.as_ptr(), self.0.len as usize) }
@@ -280,16 +295,19 @@ pub struct ImmutableFrame(RawFrame);
 
 impl ImmutableFrame {
     /// The data pointer, with its original provenance. For producers.
+    #[inline]
     pub fn data_ptr(&self) -> NonNull<u8> {
         self.0.data
     }
 
     /// The `ctx` given to [`OwnedFrame::from_raw_parts`]. For producers.
+    #[inline]
     pub fn ctx(&self) -> *mut () {
         self.0.ctx
     }
 
     /// Turns this handle into a [`RawParts`] without changing the count. For producers.
+    #[inline]
     pub fn into_raw_parts(self) -> RawParts {
         self.0.into_raw_parts()
     }
@@ -303,6 +321,7 @@ impl ImmutableFrame {
 
     /// Returns the frame as an [`OwnedFrame`] when no other handle to its bytes is alive, a
     /// clone or a slice anywhere included; gives it back as `Err` otherwise.
+    #[inline]
     pub fn try_own(self) -> Result<OwnedFrame, Self> {
         if self.is_unique() {
             Ok(OwnedFrame(self.0))
@@ -316,6 +335,7 @@ impl ImmutableFrame {
     /// # Panics
     /// Panics if the resolved range is inverted or past the end. The consumed frame
     /// is still released.
+    #[inline]
     pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
         self.0.slice(range);
         self
@@ -343,6 +363,7 @@ impl ImmutableFrame {
     ///
     /// # Panics
     /// Panics if `at` is greater than `self.len()`, without modifying `self` or the reference count.
+    #[inline]
     pub fn split_to(&mut self, at: usize) -> Self {
         assert!(at <= self.0.len as usize, "frame split_to {at} exceeds len {}", self.0.len);
         let mut head = self.clone();
@@ -355,6 +376,7 @@ impl ImmutableFrame {
     ///
     /// # Panics
     /// Panics if `at` is greater than `self.len()`, without modifying `self` or the reference count.
+    #[inline]
     pub fn split_off(&mut self, at: usize) -> Self {
         assert!(at <= self.0.len as usize, "frame split_off {at} exceeds len {}", self.0.len);
         let mut tail = self.clone();
@@ -362,30 +384,10 @@ impl ImmutableFrame {
         self.0.truncate(at);
         tail
     }
-
-    /// Returns a new handle narrowed to `subset`, which must be a subslice of `self`.
-    ///
-    /// # Panics
-    /// Panics if `subset` does not point within `self`'s byte range (including empty slices from
-    /// another buffer), without modifying the reference count.
-    pub fn slice_ref(&self, subset: &[u8]) -> Self {
-        let self_start = self.0.data.as_ptr().addr();
-        let self_end = self_start + self.0.len as usize;
-        let subset_start = subset.as_ptr().addr();
-        let subset_end = subset_start + subset.len();
-        assert!(
-            subset_start >= self_start && subset_end <= self_end,
-            "slice_ref subset out of frame bounds"
-        );
-        let offset = subset_start - self_start;
-        let mut out = self.clone();
-        out.0.advance(offset);
-        out.0.truncate(subset.len());
-        out
-    }
 }
 
 impl Clone for ImmutableFrame {
+    #[inline]
     fn clone(&self) -> Self {
         let rc = self.0.rc();
         // SAFETY: this thread exclusively accesses the count, and self keeps it alive.
@@ -402,6 +404,7 @@ impl Clone for ImmutableFrame {
 impl Deref for ImmutableFrame {
     type Target = [u8];
 
+    #[inline]
     fn deref(&self) -> &[u8] {
         // SAFETY: the frame holds a reference to the valid payload.
         unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.len as usize) }
@@ -440,12 +443,12 @@ mod tests {
         fn frame(&self) -> OwnedFrame {
             let storage = Box::into_raw(Box::new(Storage { refs: 1, bytes: *b"abcdefgh" }));
             self.storage.set(NonNull::new(storage));
-            // SAFETY: both field pointers derive from the same live allocation.
+            // SAFETY: rc derives from the whole Storage allocation and bytes sits offset_of! past it.
             // The producer retains its raw pointer until the last release.
             unsafe {
                 let rc = NonNull::new_unchecked(core::ptr::addr_of_mut!((*storage).refs));
-                let data = NonNull::new_unchecked(core::ptr::addr_of_mut!((*storage).bytes).cast());
-                OwnedFrame::from_raw_parts(data, 8, rc, release, (self as *const Self).cast_mut().cast())
+                let data_off = (core::mem::offset_of!(Storage, bytes) - core::mem::offset_of!(Storage, refs)) as u32;
+                OwnedFrame::from_raw_parts(rc, data_off, 8, release, (self as *const Self).cast_mut().cast())
             }
         }
     }
@@ -751,60 +754,12 @@ mod tests {
     }
 
     #[test]
-    fn slice_ref_promotes_subslice_and_rejects_foreign_slices() {
-        let producer = Producer::default();
-        let frame = producer.frame().freeze().slice(1..7); // "bcdefg"
-        let mid = frame.slice_ref(&frame[2..5]);
-        let empty_start = frame.slice_ref(&frame[0..0]);
-        let empty_mid = frame.slice_ref(&frame[3..3]);
-        let empty_end = frame.slice_ref(&frame[frame.len()..]);
-        assert_eq!(&*mid, b"def");
-        assert_eq!(&*empty_start, b"");
-        assert_eq!(&*empty_mid, b"");
-        assert_eq!(&*empty_end, b"");
-        assert!(!frame.is_unique());
-
-        // Foreign non-empty and empty slices must panic without touching refcount.
-        let other_producer = Producer::default();
-        let other = other_producer.frame().freeze();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = frame.slice_ref(&other[0..2]);
-        })).is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = frame.slice_ref(&other[0..0]);
-        })).is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = frame.slice_ref(&b""[..]);
-        })).is_err());
-        // Subslice of the original allocation outside `frame`'s narrowed view must panic.
-        let orig_producer = Producer::default();
-        let orig = orig_producer.frame().freeze();
-        let narrowed = orig.clone().slice(2..6);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = narrowed.slice_ref(&orig[0..3]);
-        })).is_err());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = narrowed.slice_ref(&orig[5..7]);
-        })).is_err());
-
-        drop((other, orig, narrowed));
-        assert_eq!(other_producer.releases.get(), 1);
-        assert_eq!(orig_producer.releases.get(), 1);
-        drop((empty_start, empty_mid, empty_end, frame));
-        assert!(mid.is_unique());
-        let owned = mid.try_own().expect("last slice_ref handle can recover ownership");
-        assert_eq!(&*owned, b"def");
-        drop(owned);
-        assert_eq!(producer.releases.get(), 1);
-    }
-
-    #[test]
     fn deref_slice_remains_valid_across_clone_and_drop() {
         let producer = Producer::default();
         let frame = producer.frame().freeze();
         let bytes: &[u8] = &frame;
         let clone = frame.clone();
-        let sub = frame.slice_ref(&bytes[2..6]);
+        let sub = frame.clone().slice(2..6);
         assert_eq!(bytes, b"abcdefgh");
         assert_eq!(&*clone, b"abcdefgh");
         assert_eq!(&*sub, b"cdef");
