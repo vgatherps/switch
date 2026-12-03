@@ -424,11 +424,11 @@ fn wss_recv_owned_echo_without_recv_with_sender() {
         let ptr = Box::into_raw(buf);
         unsafe {
             let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
-            let data = NonNull::new_unchecked(addr_of_mut!((*ptr).data).cast());
+            let data_off = (core::mem::offset_of!(HeapBuf, data) - core::mem::offset_of!(HeapBuf, refs)) as u32;
             OwnedFrame::from_raw_parts(
-                data,
-                u32::try_from(bytes.len()).unwrap(),
                 rc,
+                data_off,
+                u32::try_from(bytes.len()).unwrap(),
                 release,
                 core::ptr::null_mut(),
             )
