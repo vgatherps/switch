@@ -96,19 +96,6 @@ fn recv_all(device: &mut crate::tests::TestingDevice, timestamp: Instant) -> Vec
     pkts
 }
 
-#[derive(Debug, PartialEq)]
-struct MockTxToken;
-
-impl TxToken for MockTxToken {
-    fn consume<R, F>(self, len: usize, f: F) -> R
-    where
-        F: FnOnce(&mut [u8]) -> R,
-    {
-        let mut junk = [0; 1536];
-        f(&mut junk[..len])
-    }
-}
-
 struct CaptureTxToken<'a>(&'a mut Vec<u8>);
 
 impl TxToken for CaptureTxToken<'_> {

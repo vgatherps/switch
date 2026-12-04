@@ -163,6 +163,7 @@ pub struct Interface {
 pub struct InterfaceInner {
     caps: DeviceCapabilities,
     now: Instant,
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) tcp_isn_secret: [u64; 2],
 
     neighbor_cache: NeighborCache,
@@ -172,7 +173,7 @@ pub struct InterfaceInner {
     ipv4_gateway: Option<Ipv4Address>,
     path_mtus: Option<PathMtus>,
     pub(crate) owned_ipv4: OwnedIpv4,
-    pub(crate) tx_scratch: alloc::vec::Vec<u8>,
+    pub(crate) tx_scratch: std::vec::Vec<u8>,
 }
 
 /// Configuration structure used for creating a network interface.
@@ -259,7 +260,7 @@ impl Interface {
                 neighbor_cache: NeighborCache::new(config.neighbor_capacity),
                 probe_owed: None,
                 tcp_isn_secret,
-                tx_scratch: alloc::vec::Vec::with_capacity(tx_scratch_cap),
+                tx_scratch: std::vec::Vec::with_capacity(tx_scratch_cap),
             },
         }
     }
@@ -754,7 +755,6 @@ impl Interface {
                     .dispatch(&mut self.inner, |inner, meta, (ip, tcp, frame)| {
                         respond(inner, meta, ip, tcp, frame)
                     });
-
 
                 match dispatch_result {
                     Err(EgressError::Exhausted) => {}

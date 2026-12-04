@@ -76,7 +76,6 @@ mod field {
 
 mod arp;
 mod ethernet;
-mod icmp;
 mod icmpv4;
 pub(crate) mod ip;
 pub(crate) mod ipv4;
@@ -109,12 +108,8 @@ pub use self::ipv4::{
 pub(crate) use self::ipv4::AddressExt as Ipv4AddressExt;
 
 pub use self::icmpv4::{
-    DstUnreachable as Icmpv4DstUnreachable, Message as Icmpv4Message, Packet as Icmpv4Packet,
-    ParamProblem as Icmpv4ParamProblem, Redirect as Icmpv4Redirect, Repr as Icmpv4Repr,
-    TimeExceeded as Icmpv4TimeExceeded,
+    Message as Icmpv4Message, Packet as Icmpv4Packet, Repr as Icmpv4Repr,
 };
-
-pub use self::icmp::Repr as IcmpRepr;
 
 pub use self::udp::{HEADER_LEN as UDP_HEADER_LEN, Packet as UdpPacket, Repr as UdpRepr};
 

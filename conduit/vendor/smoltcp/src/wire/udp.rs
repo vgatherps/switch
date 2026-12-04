@@ -101,13 +101,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
         NetworkEndian::read_u16(&data[field::CHECKSUM])
     }
 
-    /// Validate the partial packet checksum.
-    /// Uses IPv4 source and destination addresses.
-    pub fn verify_partial_checksum(&self, src_addr: &IpAddress, dst_addr: &IpAddress) -> bool {
-        checksum::pseudo_header(src_addr, dst_addr, IpProtocol::Udp, self.len() as u32)
-            == self.checksum()
-    }
-
     /// Validate the packet checksum.
     /// Uses IPv4 source and destination addresses.
     pub fn verify_checksum(&self, src_addr: &IpAddress, dst_addr: &IpAddress) -> bool {

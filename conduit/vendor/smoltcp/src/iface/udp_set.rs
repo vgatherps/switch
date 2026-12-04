@@ -1,4 +1,4 @@
-use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use std::{collections::VecDeque, rc::Rc, vec::Vec};
 use core::ops::Range;
 use switch_frame::OwnedFrame;
 
@@ -281,16 +281,22 @@ impl UdpSet {
     /// token to whatever socket the slot holds or holds next, where it fires spuriously.
     /// Panics if the handle's slot index is out of range.
     pub fn arm_rx(&mut self, handle: UdpHandle, token: u32) {
-        let slot = &mut self.slots[handle.slot];
-        debug_assert!(slot.generation == handle.generation && slot.socket.is_some(), "stale UDP handle");
+        let slot = self
+            .slots
+            .get_mut(handle.slot)
+            .filter(|slot| slot.generation == handle.generation && slot.socket.is_some())
+            .expect("stale UDP handle");
         slot.rx_token = Some(token);
     }
 
     /// Disarm the socket's receive queue. Returns whether a token was armed; `false` when none
     /// was, or it fired and waits in the fired list until popped. Handle checks as in `arm_rx`.
     pub fn disarm_rx(&mut self, handle: UdpHandle) -> bool {
-        let slot = &mut self.slots[handle.slot];
-        debug_assert!(slot.generation == handle.generation && slot.socket.is_some(), "stale UDP handle");
+        let slot = self
+            .slots
+            .get_mut(handle.slot)
+            .filter(|slot| slot.generation == handle.generation && slot.socket.is_some())
+            .expect("stale UDP handle");
         slot.rx_token.take().is_some()
     }
 
@@ -434,7 +440,7 @@ mod tests {
         let enqueue = |set: &mut UdpSet, slot| {
             set.commit_rx(
                 slot,
-                RxBuf::counted_frame(alloc::vec![0, 1, 0], 0, releases.clone()),
+                RxBuf::counted_frame(vec![0, 1, 0], 0, releases.clone()),
                 PendingUdp {
                     src: IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 4321),
                     dst_addr: Ipv4Address::new(192, 168, 1, 1),
@@ -478,7 +484,7 @@ mod tests {
         let enqueue = |set: &mut UdpSet, byte| {
             set.commit_rx(
                 handle.slot,
-                RxBuf::from_vec(alloc::vec![0, byte, 0]),
+                RxBuf::from_vec(vec![0, byte, 0]),
                 PendingUdp {
                     src: IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 4321),
                     dst_addr: Ipv4Address::new(192, 168, 1, 1),
@@ -524,7 +530,7 @@ mod tests {
         for byte in [1, 2] {
             set.commit_rx(
                 handle.slot,
-                RxBuf::counted_frame(alloc::vec![0, byte, 0], 0, releases.clone()),
+                RxBuf::counted_frame(vec![0, byte, 0], 0, releases.clone()),
                 PendingUdp {
                     src: IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 4321),
                     dst_addr: Ipv4Address::new(192, 168, 1, 1),
@@ -559,7 +565,7 @@ mod tests {
         for byte in [1, 2, 3] {
             set.commit_rx(
                 handle.slot,
-                RxBuf::counted_frame(alloc::vec![byte], 0, releases.clone()),
+                RxBuf::counted_frame(vec![byte], 0, releases.clone()),
                 PendingUdp {
                     src: IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 4321),
                     dst_addr: Ipv4Address::new(192, 168, 1, 1),
@@ -590,7 +596,7 @@ mod tests {
         for byte in [1, 2] {
             set.commit_rx(
                 handle.slot,
-                RxBuf::counted_frame(alloc::vec![byte], 0, releases.clone()),
+                RxBuf::counted_frame(vec![byte], 0, releases.clone()),
                 PendingUdp {
                     src: IpEndpoint::new(IpAddress::v4(192, 168, 1, 2), 4321),
                     dst_addr: Ipv4Address::new(192, 168, 1, 1),

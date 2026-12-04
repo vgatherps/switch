@@ -35,36 +35,18 @@ impl fmt::Display for Version {
 enum_with_unknown! {
     /// IP datagram encapsulated protocol.
     pub enum Protocol(u8) {
-        HopByHop  = 0x00,
-        Icmp      = 0x01,
-        Igmp      = 0x02,
-        Tcp       = 0x06,
-        Udp       = 0x11,
-        Ipv6Route = 0x2b,
-        Ipv6Frag  = 0x2c,
-        IpSecEsp  = 0x32,
-        IpSecAh   = 0x33,
-        Icmpv6    = 0x3a,
-        Ipv6NoNxt = 0x3b,
-        Ipv6Opts  = 0x3c
+        Icmp = 0x01,
+        Tcp  = 0x06,
+        Udp  = 0x11
     }
 }
 
 impl fmt::Display for Protocol {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
-            Protocol::HopByHop => write!(f, "Hop-by-Hop"),
             Protocol::Icmp => write!(f, "ICMP"),
-            Protocol::Igmp => write!(f, "IGMP"),
             Protocol::Tcp => write!(f, "TCP"),
             Protocol::Udp => write!(f, "UDP"),
-            Protocol::Ipv6Route => write!(f, "IPv6-Route"),
-            Protocol::Ipv6Frag => write!(f, "IPv6-Frag"),
-            Protocol::IpSecEsp => write!(f, "IPsec-ESP"),
-            Protocol::IpSecAh => write!(f, "IPsec-AH"),
-            Protocol::Icmpv6 => write!(f, "ICMPv6"),
-            Protocol::Ipv6NoNxt => write!(f, "IPv6-NoNxt"),
-            Protocol::Ipv6Opts => write!(f, "IPv6-Opts"),
             Protocol::Unknown(id) => write!(f, "0x{id:02x}"),
         }
     }
@@ -149,6 +131,15 @@ impl fmt::Display for Address {
     }
 }
 
+impl std::str::FromStr for Address {
+    type Err = ();
+
+    /// Parse a string representation of an IP address.
+    fn from_str(s: &str) -> core::result::Result<Self, ()> {
+        s.parse::<Ipv4Address>().map(Address::Ipv4).map_err(|_| ())
+    }
+}
+
 /// A specification of a CIDR block, containing an address and a variable-length
 /// subnet masking prefix length.
 #[derive(Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
@@ -184,21 +175,15 @@ impl Cidr {
     /// Query whether the subnetwork described by this CIDR block contains
     /// the given address.
     pub fn contains_addr(&self, addr: &Address) -> bool {
-        match (self, addr) {
-            (Cidr::Ipv4(cidr), Address::Ipv4(addr)) => cidr.contains_addr(addr),
-            #[allow(unreachable_patterns)]
-            _ => false,
-        }
+        let (Cidr::Ipv4(cidr), Address::Ipv4(addr)) = (self, addr);
+        cidr.contains_addr(addr)
     }
 
     /// Query whether the subnetwork described by this CIDR block contains
     /// the subnetwork described by the given CIDR block.
     pub fn contains_subnet(&self, subnet: &Cidr) -> bool {
-        match (self, subnet) {
-            (Cidr::Ipv4(cidr), Cidr::Ipv4(other)) => cidr.contains_subnet(other),
-            #[allow(unreachable_patterns)]
-            _ => false,
-        }
+        let (Cidr::Ipv4(cidr), Cidr::Ipv4(other)) = (self, subnet);
+        cidr.contains_subnet(other)
     }
 }
 
@@ -213,6 +198,15 @@ impl fmt::Display for Cidr {
         match *self {
             Cidr::Ipv4(cidr) => write!(f, "{cidr}"),
         }
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = ();
+
+    /// Parse a string representation of an IP CIDR.
+    fn from_str(s: &str) -> core::result::Result<Self, ()> {
+        s.parse::<Ipv4Cidr>().map(Cidr::Ipv4)
     }
 }
 
@@ -232,6 +226,27 @@ impl Endpoint {
     /// Create an endpoint address from given address and port.
     pub const fn new(addr: Address, port: u16) -> Endpoint {
         Endpoint { addr, port }
+    }
+}
+
+impl std::str::FromStr for Endpoint {
+    type Err = ();
+
+    fn from_str(s: &str) -> core::result::Result<Self, ()> {
+        let (ip_str, port) = match s.split_once(':') {
+            Some((ip, p)) => {
+                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(());
+                }
+                (ip, p.parse::<u16>().map_err(|_| ())?)
+            }
+            None => (s, 0),
+        };
+        let ip: Ipv4Address = ip_str.parse().map_err(|_| ())?;
+        Ok(Endpoint {
+            addr: Address::Ipv4(ip),
+            port,
+        })
     }
 }
 
@@ -341,65 +356,8 @@ impl From<Ipv4Repr> for Repr {
     }
 }
 
-/// A read/write wrapper around a generic Internet Protocol packet buffer.
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub struct Packet<T: AsRef<[u8]>> {
-    buffer: T,
-}
-
-mod field {
-    use crate::wire::field::*;
-    // 4-bit version number
-    pub const VER: Field = 0..1;
-}
-
-impl<T: AsRef<[u8]>> Packet<T> {
-    /// Create a raw octet buffer with an IP packet structure. This packet structure can be either
-    /// IPv4 or Ipv6
-    pub const fn new_unchecked(buffer: T) -> Packet<T> {
-        Packet { buffer }
-    }
-
-    /// Shorthand for a combination of [new_unchecked] and [check_len].
-    ///
-    /// [new_unchecked]: #method.new_unchecked
-    /// [check_len]: #method.check_len
-    pub fn new_checked(buffer: T) -> Result<Packet<T>> {
-        let packet = Self::new_unchecked(buffer);
-        packet.check_len()?;
-        Ok(packet)
-    }
-
-    /// Ensure that reading the version field of the buffer will not panic if called.
-    /// Returns `Err(Error)` if the buffer is too short.
-    pub fn check_len(&self) -> Result<()> {
-        // Both IPv4 and IPv6 headers contain Internet Protocol version in the upper nibble of the
-        // first packet byte
-        if self.buffer.as_ref().len() < field::VER.end {
-            Err(Error)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Consume the packet, returning the underlying buffer
-    pub fn into_inner(self) -> T {
-        self.buffer
-    }
-
-    /// Returns the version field.
-    pub fn version(&self) -> u8 {
-        let data = self.buffer.as_ref();
-        data[field::VER.start] >> 4
-    }
-}
-
 impl Repr {
     /// Create a new IpRepr, choosing the right IP version for the src/dst addrs.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `src_addr` and `dst_addr` are different IP version.
     pub fn new(
         src_addr: Address,
         dst_addr: Address,
@@ -407,34 +365,14 @@ impl Repr {
         payload_len: usize,
         hop_limit: u8,
     ) -> Self {
-        match (src_addr, dst_addr) {
-            (Address::Ipv4(src_addr), Address::Ipv4(dst_addr)) => Self::Ipv4(Ipv4Repr {
-                src_addr,
-                dst_addr,
-                next_header,
-                payload_len,
-                hop_limit,
-            }),
-            #[allow(unreachable_patterns)]
-            _ => panic!("IP version mismatch: src={src_addr:?} dst={dst_addr:?}"),
-        }
-    }
-
-    /// Parse an IPv4 packet using the supplied [ChecksumCapabilities].
-    /// Returns `Err(Error)` if the packet is not valid IPv4.
-    pub fn parse<T: AsRef<[u8]> + ?Sized>(
-        packet: &Packet<&T>,
-        checksum_caps: &ChecksumCapabilities,
-    ) -> Result<Repr> {
-        packet.check_len()?;
-        match packet.version() {
-            4 => {
-                let packet = Ipv4Packet::new_checked(packet.buffer)?;
-                let ipv4_repr = Ipv4Repr::parse(&packet, checksum_caps)?;
-                Ok(Repr::Ipv4(ipv4_repr))
-            }
-            _ => Err(Error),
-        }
+        let (Address::Ipv4(src_addr), Address::Ipv4(dst_addr)) = (src_addr, dst_addr);
+        Self::Ipv4(Ipv4Repr {
+            src_addr,
+            dst_addr,
+            next_header,
+            payload_len,
+            hop_limit,
+        })
     }
 
     /// Return the protocol version.
@@ -594,23 +532,16 @@ pub mod checksum {
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        match (src_addr, dst_addr) {
-            (Address::Ipv4(src_addr), Address::Ipv4(dst_addr)) => {
-                pseudo_header_v4(src_addr, dst_addr, next_header, length)
-            }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
-        }
+        let (Address::Ipv4(src_addr), Address::Ipv4(dst_addr)) = (src_addr, dst_addr);
+        pseudo_header_v4(src_addr, dst_addr, next_header, length)
     }
 }
 
 #[cfg(test)]
 pub(crate) mod test {
-    #![allow(unused)]
-
     use super::*;
-    use crate::wire::{IpAddress, IpCidr, IpProtocol, IpRepr};
-    use crate::wire::{Ipv4Address, Ipv4Repr};
+    use crate::wire::IpAddress;
+    use crate::wire::Ipv4Address;
 
     fn rfc1071_sum(data: &[u8]) -> u16 {
         let mut sum: u64 = 0;
@@ -730,59 +661,5 @@ pub(crate) mod test {
             None,
             IpAddress::from(Ipv4Address::new(255, 255, 255, 1)).prefix_len()
         );
-    }
-
-    #[test]
-    fn parse_ipv4_packet() {
-        let ipv4_packet_bytes: [u8; 20] = [
-            0x45, 0x00, 0x00, 0x14, 0x00, 0x01, 0x40, 0x00, 0x40, 0x01, 0xd2, 0x7c, 0x11, 0x12,
-            0x13, 0x14, 0x21, 0x22, 0x23, 0x24,
-        ];
-
-        let expected = Ipv4Repr {
-            src_addr: crate::wire::ipv4::Address::new(0x11, 0x12, 0x13, 0x14),
-            dst_addr: crate::wire::ipv4::Address::new(0x21, 0x22, 0x23, 0x24),
-            next_header: Protocol::Icmp,
-            payload_len: 0,
-            hop_limit: 64,
-        };
-
-        let packet = Packet::new_unchecked(&ipv4_packet_bytes[..]);
-        let ip_repr = IpRepr::parse(&packet, &ChecksumCapabilities::default()).unwrap();
-        assert_eq!(ip_repr.version(), Version::Ipv4);
-        let IpRepr::Ipv4(ipv4_repr) = ip_repr else {
-            panic!("expected Ipv4Repr");
-        };
-        assert_eq!(ipv4_repr, expected);
-        assert_eq!(packet.into_inner(), ipv4_packet_bytes);
-    }
-
-    #[test]
-    fn parse_ipv4_packet_error() {
-        let ipv4_packet_bytes: [u8; 29] = [
-            0x45, 0x00, 0x00, 0x1e, 0x01, 0x02, 0x62, 0x03, 0x1a, 0x01, 0xd5, 0x6e, 0x11, 0x12,
-            0x13, 0x14, 0x21, 0x22, 0x23, 0x24, 0xaa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00,
-        ];
-
-        let packet = Packet::new_unchecked(&ipv4_packet_bytes[..]);
-        let ip_repr_result = IpRepr::parse(&packet, &ChecksumCapabilities::default());
-        assert!(ip_repr_result.is_err());
-    }
-
-    #[test]
-    fn parse_packet_too_short() {
-        // Test empty packet where no version can be parsed
-        let ip_packet = [0u8; 0];
-        let packet_result = Packet::new_checked(&ip_packet[..]);
-        assert!(packet_result.is_err());
-    }
-
-    #[test]
-    fn parse_packet_invalid_version() {
-        let packet_bytes: [u8; 1] = [0xFF];
-        let packet = Packet::new_unchecked(&packet_bytes[..]);
-        let ip_repr_result = IpRepr::parse(&packet, &ChecksumCapabilities::default());
-        assert!(ip_repr_result.is_err());
     }
 }

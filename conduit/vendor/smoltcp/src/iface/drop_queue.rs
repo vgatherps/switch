@@ -1,4 +1,4 @@
-use alloc::{rc::Rc, vec::Vec};
+use std::{rc::Rc, vec::Vec};
 use core::cell::{Cell, RefCell};
 
 use super::SocketHandle;

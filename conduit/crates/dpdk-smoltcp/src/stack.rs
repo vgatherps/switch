@@ -154,13 +154,21 @@ pub enum UdpSendFrameError {
     Foreign,
 }
 
-/// A TCP socket's readiness key from [`Stack::tcp_ready_key`], checked once against its handle.
+/// A TCP socket's readiness key from [`Stack::tcp_ready_key`], checked against its stack and slot generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TcpReadyKey(SocketHandle);
+pub struct TcpReadyKey {
+    stack_id: u64,
+    handle: SocketHandle,
+}
 
-/// A UDP socket's readiness key from [`Stack::udp_ready_key`], checked once against its handle.
+/// A UDP socket's readiness key from [`Stack::udp_ready_key`], checked against its stack and slot generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UdpReadyKey(smoltcp::iface::UdpHandle);
+pub struct UdpReadyKey {
+    stack_id: u64,
+    handle: smoltcp::iface::UdpHandle,
+}
+
+static NEXT_STACK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Counters from one receive step or combined network turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +308,8 @@ pub struct Stack {
     /// The last RX pool reading was below the low mark: every turn reads it again, received
     /// packets or not, until a reading is not.
     rx_pool_low: bool,
+    /// Unique identifier for release-mode readiness key ownership checks.
+    id: u64,
 }
 
 impl Stack {
@@ -403,6 +413,7 @@ impl Stack {
             now,
             next_service: now,
             rx_pool_low: false,
+            id: NEXT_STACK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 
@@ -961,14 +972,32 @@ impl Stack {
         self.sockets.remove(handle);
     }
 
+    /// Configure the minimum RTO variance floor on a TCP socket (e.g. sub-millisecond for
+    /// datacenter links). Survives reset and reconnect.
+    ///
+    /// Panics if `duration` is zero or exceeds 60 s.
+    pub fn set_min_rto(&mut self, handle: &TcpHandle, duration: Duration) {
+        self.tcp_mut_no_fire(handle).set_min_rto(duration);
+    }
+
+    /// Configure the initial RTO used before the first RTT sample on a TCP socket.
+    /// Survives reset and reconnect.
+    ///
+    /// Panics if `duration` is zero or exceeds 60 s.
+    pub fn set_initial_rto(&mut self, handle: &TcpHandle, duration: Duration) {
+        self.tcp_mut_no_fire(handle).set_initial_rto(duration);
+    }
+
     /// The socket's readiness key, checked against `handle` as `tcp` does: it belongs to this
-    /// network stack and names a live socket. Arming then runs on every park without repeating that
-    /// check. The key is valid for this network stack until the socket is removed; take it once per
-    /// socket and keep it beside the handle.
+    /// network stack and names a live socket. Both debug and release builds verify stack
+    /// ownership and slot generation on every `arm_tcp` / `disarm_tcp`.
     pub fn tcp_ready_key(&self, handle: &TcpHandle) -> TcpReadyKey {
         let raw = self.tcp_raw(handle);
         self.sockets.get(raw);
-        TcpReadyKey(raw)
+        TcpReadyKey {
+            stack_id: self.id,
+            handle: raw,
+        }
     }
 
     /// Arm `token` for `side` of the socket, replacing a token armed there. `ReadySide::Rx`
@@ -986,36 +1015,42 @@ impl Stack {
     /// socket, or disarm before and arm after: otherwise the application's own `recv` fires
     /// the token it just armed.
     ///
-    /// Only debug builds check that `key` still names a live socket; a key used after its
-    /// socket was removed, or on another network stack, misdirects the token to whatever socket holds
-    /// that slot, where it fires spuriously, and panics if the slot does not exist.
+    /// Panics (in both debug and release builds) if `key` belongs to another `Stack` or its
+    /// socket has been removed.
     pub fn arm_tcp(&mut self, key: TcpReadyKey, side: ReadySide, token: u32) {
-        self.sockets.arm(key.0, side, token);
+        assert_eq!(key.stack_id, self.id, "TCP ready key belongs to another Stack");
+        self.sockets.arm(key.handle, side, token);
     }
 
     /// Disarm `side` of the socket. `true` when a token was armed; `false` when none was, or
     /// it fired and `pop_fired` has not returned it yet. Key checks as in [`Self::arm_tcp`].
     pub fn disarm_tcp(&mut self, key: TcpReadyKey, side: ReadySide) -> bool {
-        self.sockets.disarm(key.0, side)
+        assert_eq!(key.stack_id, self.id, "TCP ready key belongs to another Stack");
+        self.sockets.disarm(key.handle, side)
     }
 
     /// [`Self::tcp_ready_key`] for a UDP socket.
     pub fn udp_ready_key(&self, handle: &UdpHandle) -> UdpReadyKey {
         let raw = self.udp_raw(handle);
         self.udp.get(raw);
-        UdpReadyKey(raw)
+        UdpReadyKey {
+            stack_id: self.id,
+            handle: raw,
+        }
     }
 
     /// Arm `token` for the UDP socket's receive queue, replacing a token armed there; the next
     /// queued datagram fires it as in [`Self::arm_tcp`]. `remove_udp`, or the network stack processing
     /// a dropped handle, disarms it. Key checks as in [`Self::arm_tcp`].
     pub fn arm_udp(&mut self, key: UdpReadyKey, token: u32) {
-        self.udp.arm_rx(key.0, token);
+        assert_eq!(key.stack_id, self.id, "UDP ready key belongs to another Stack");
+        self.udp.arm_rx(key.handle, token);
     }
 
     /// [`Self::disarm_tcp`] for the UDP socket's receive queue.
     pub fn disarm_udp(&mut self, key: UdpReadyKey) -> bool {
-        self.udp.disarm_rx(key.0)
+        assert_eq!(key.stack_id, self.id, "UDP ready key belongs to another Stack");
+        self.udp.disarm_rx(key.handle)
     }
 
     /// One fired token, in no particular order; `None` once every fired token was returned.
