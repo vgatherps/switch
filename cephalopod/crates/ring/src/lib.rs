@@ -433,9 +433,9 @@ impl Reader {
     #[inline]
     pub fn payload_at(&self, ring: usize, len: usize) -> &[u8] {
         let slot = &self.slots[ring];
-        assert_eq!(
-            slot.peeked_len.get(),
-            len,
+        let peeked = slot.peeked_len.get();
+        assert!(
+            peeked != usize::MAX && peeked == len,
             "ring {ring}: payload_at called without matching peek"
         );
         // SAFETY: `peek` acquired the committed tag and validated `len <= self.max_record`,
@@ -481,9 +481,9 @@ impl Reader {
     #[inline]
     pub fn advance_len(&mut self, ring: usize, len: usize) {
         let slot = &mut self.slots[ring];
-        assert_eq!(
-            *slot.peeked_len.get_mut(),
-            len,
+        let peeked = *slot.peeked_len.get_mut();
+        assert!(
+            peeked != usize::MAX && peeked == len,
             "ring {ring}: advance_len called without matching peek"
         );
         *slot.peeked_len.get_mut() = usize::MAX;
@@ -1054,5 +1054,47 @@ mod tests {
     fn advance_len_without_peek_panics() {
         let mut reader = reader(64);
         reader.advance_len(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "payload_at called without matching peek")]
+    fn payload_at_usize_max_without_peek_panics() {
+        let reader = reader(64);
+        let _ = reader.payload_at(0, usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "advance_len called without matching peek")]
+    fn advance_len_usize_max_without_peek_panics() {
+        let mut reader = reader(64);
+        reader.advance_len(0, usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "payload_at called without matching peek")]
+    fn payload_at_usize_max_after_advance_len_panics() {
+        let mut reader = reader(64);
+        let writer = Writer::attach(reader.name()).unwrap();
+        writer.try_push(b"hello", 1, 0).unwrap();
+        let mut ready = Vec::new();
+        reader.poll(&mut ready);
+        let ring = ready[0];
+        let header = reader.peek(ring).unwrap();
+        reader.advance_len(ring, header.len);
+        let _ = reader.payload_at(ring, usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "advance_len called without matching peek")]
+    fn advance_len_usize_max_after_advance_len_panics() {
+        let mut reader = reader(64);
+        let writer = Writer::attach(reader.name()).unwrap();
+        writer.try_push(b"hello", 1, 0).unwrap();
+        let mut ready = Vec::new();
+        reader.poll(&mut ready);
+        let ring = ready[0];
+        let header = reader.peek(ring).unwrap();
+        reader.advance_len(ring, header.len);
+        reader.advance_len(ring, usize::MAX);
     }
 }
