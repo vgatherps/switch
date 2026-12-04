@@ -61,7 +61,7 @@ required-features = ["switch-net"]
 
 [[test]]
 name = "zero_alloc"
-required-features = ["switch-net"]
+required-features = ["e2e"]
 
 [[bench]]
 name = "echo"
