@@ -612,6 +612,9 @@ impl Stack {
             if self.device.pending() == pending {
                 break;
             }
+            if self.device.tx_full() {
+                break;
+            }
             if self.iface.egress_idle(&self.sockets) {
                 break;
             }
@@ -632,6 +635,11 @@ impl Stack {
     /// The card's `PortConfig::tx_burst`: the most frames one flush burst offers the card.
     pub fn tx_burst(&self) -> usize {
         self.device.tx_burst_size()
+    }
+
+    /// Maximum payload bytes of one frame from [`Self::tx_frame`].
+    pub fn frame_capacity(&self) -> usize {
+        usize::from(self.device.frame_pool().room())
     }
 
     /// When sockets next want a turn, evaluated at the latest time given
