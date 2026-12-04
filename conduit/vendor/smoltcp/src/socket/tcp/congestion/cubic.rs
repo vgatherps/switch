@@ -134,11 +134,15 @@ impl Cubic {
         }
     }
 
-    // K = cbrt(w_max * (1 - beta) / C) ^ 1/3
+    // K = cbrt(w_max * (1 - beta) / C)
     fn recompute_k(&mut self) {
         let c_as_bytes = C * usize::from(self.mss) as f64;
         let k3 = (self.w_max as f64) * (1.0 - BETA_CUBIC) / c_as_bytes;
-        self.k = cube_root(k3);
+        self.k = if k3 >= f64::MIN_POSITIVE && k3.is_finite() {
+            k3.cbrt()
+        } else {
+            0.0
+        };
     }
 
     // RFC 9438 §4.2: subtract the most recent idle period from t by sliding
@@ -363,68 +367,6 @@ impl Cubic {
             self.peer_window_seen = true;
         }
     }
-}
-
-/// Efficient cube root using f64 bit tricks and Newton-Raphson.
-///
-/// a = mantissa * 2^e
-///
-/// cbrt(a) = cbrt(mantissa * 2^e)
-/// cbrt(a) = cbrt(mantissa) * cbrt(2^e)
-/// -> cbrt(2^e) = 2^(e/3)
-///     -> e = 3q + r
-///   -> 2^(e/3) = 2^(3q + r)
-///   -> 2^(e/3) = 2^q * 2^(r/3)
-/// cbrt(a) = cbrt(mantissa) * 2^q * 2^(r/3)
-///
-/// Floats are constructed from a mantissa and expontnet component.
-/// Cbrt of a float can be achieved by cbrt of these two components.
-///
-/// The mantissa is always between 1 and 2, putting the cbrt between 1
-/// and 1.2599. The slope of the curve between those two points is
-/// almost a straight line, so a linear interpolatoin between those
-/// two points gives an error less than 2%.
-///
-///
-/// The exponent `e` of `2^e` has two parts, tt's quotient and remainder: `e = 3q + r`.
-/// Which means cbrt `2^e` is cbrt `2^3q * 2^r` which becomes `2^q * 2^(r/3)`.
-///
-/// The remainder operation means `r` can only be 0, 1, or 2, so we can calaculate
-/// `2^(r/3)` ahead of time.
-///
-/// Multiplying everything gets us a pretty close answer to the true cbrt.
-/// `cbrt(a) = cbrt(mantissa) * 2^q * 2^(r/3)`
-///
-/// One or two Newton-Raphson iterations reduce any error enough not to matter.
-fn cube_root(a: f64) -> f64 {
-    if !(a >= f64::MIN_POSITIVE && a.is_finite()) {
-        return 0.0;
-    }
-
-    const POW2_REM_OVER_3: [f64; 3] = [1.0, 1.2599210498948732, 1.5874010519681994];
-
-    // decompose a into IEEE-754 components
-    let bits = a.to_bits();
-
-    // extract mantissa, get rough cbrt using linear interpolation
-    let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
-    let cbrt_m = m.mul_add(0.2599, 0.7401);
-
-    // extract exponent, break into quotient and remainder
-    // e = 3q + r where r ∈ {0, 1, 2}
-    let e = (((bits >> 52) & 0x7FF) as i64) - 1023;
-    let q = e.div_euclid(3);
-    let r = e.rem_euclid(3) as usize;
-
-    // calculate 2^q efficiently by constructing f64 from bits
-    let pow2q = f64::from_bits(((q + 1023) as u64) << 52);
-
-    // add cbrt mantissa and other component back in:
-    // cbrt mantiassa * 2^q * 2^(r/3)
-    let x = cbrt_m * pow2q * POW2_REM_OVER_3[r];
-
-    // a single iteration should bring us close enough
-    (2.0 * x + a / (x * x)) / 3.0
 }
 
 #[cfg(test)]
@@ -950,32 +892,6 @@ mod test {
         let w_max_prev = cubic.w_max;
         cubic.on_loss(Instant::from_millis(0), cubic.cwnd);
         assert!(cubic.w_max < w_max_prev);
-    }
-
-    #[test]
-    fn test_cube_root() {
-        let mut max_err = 0.0;
-        let mut max_err_at = 0;
-        let mut max_err_expected = 0.0;
-        let mut max_err_found = 0.0;
-
-        for i in (1..1_000_000).step_by(99) {
-            let found = cube_root(i as f64);
-            let expected = (i as f64).cbrt();
-            let err = (found - expected).abs() / expected;
-
-            if err > max_err {
-                max_err = err;
-                max_err_at = i;
-                max_err_found = found;
-                max_err_expected = expected;
-            }
-        }
-
-        assert!(
-            max_err < 0.0005,
-            "cube_root({max_err_at}) = {max_err_found}, expected ~{max_err_expected}, rel err {max_err:.3e}"
-        );
     }
 
     #[test]

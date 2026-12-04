@@ -205,26 +205,20 @@ impl Interface {
         // SAFETY: a unique frame from this UDP set's producer, at its original start.
         #[allow(unsafe_code)]
         let (headers, payload) = unsafe { crate::phy::frame_headroom(&mut frame, UDP_FRAME_HEADER_LEN) };
-        emit_udp_header(
-            headers,
+        let changes = next_hop.map_or(0, |(changes, _)| changes);
+        let template = UdpTemplate::new(
             src_mac,
             hardware_addr.ethernet_or_panic(),
             &ip_repr,
-            &udp_repr,
-            payload,
-            &checksum_caps,
+            udp_repr.src_port,
+            udp_repr.dst_port,
+            changes,
+            max_payload,
         );
+        template.emit_header(headers, &ip_repr, payload, &checksum_caps);
         token.consume(frame.freeze(), UDP_FRAME_HEADER_LEN, tx_checksum);
-        if let Some((changes, mac)) = next_hop {
-            socket.template = Some(UdpTemplate::new(
-                src_mac,
-                mac,
-                &ip_repr,
-                udp_repr.src_port,
-                udp_repr.dst_port,
-                changes,
-                max_payload,
-            ));
+        if next_hop.is_some() {
+            socket.template = Some(template);
         }
         self.inner.dispatch_neighbor_probe(device);
         Ok(())
@@ -349,44 +343,5 @@ fn udp_dispatch_error(error: DispatchError) -> UdpSendError {
     match error {
         DispatchError::NoRoute => UdpSendError::NoRoute,
         DispatchError::NeighborPending => UdpSendError::NeighborPending,
-    }
-}
-
-/// The generic emitters' header bytes for a datagram whose payload is not behind them: the
-/// UDP checksum covers the header words written here and `payload` where it lies. `bytes` is
-/// 42 long and `ip_repr.payload_len` is the UDP length of `payload` and fits u16.
-fn emit_udp_header(
-    bytes: &mut [u8],
-    src_mac: EthernetAddress,
-    dst_mac: EthernetAddress,
-    ip_repr: &Ipv4Repr,
-    udp_repr: &UdpRepr,
-    payload: &[u8],
-    checksum_caps: &ChecksumCapabilities,
-) {
-    debug_assert_eq!(ip_repr.payload_len, UDP_HEADER_LEN + payload.len());
-    let udp_len = ip_repr.payload_len as u16;
-    let mut frame = EthernetFrame::new_unchecked(&mut bytes[..]);
-    frame.set_src_addr(src_mac);
-    frame.set_dst_addr(dst_mac);
-    frame.set_ethertype(EthernetProtocol::Ipv4);
-    ip_repr.emit(&mut Ipv4Packet::new_unchecked(&mut bytes[14..34]), checksum_caps);
-    let mut packet = UdpPacket::new_unchecked(&mut bytes[34..]);
-    packet.set_src_port(udp_repr.src_port);
-    packet.set_dst_port(udp_repr.dst_port);
-    packet.set_len(udp_len);
-    packet.set_checksum(0);
-    if checksum_caps.udp.tx() {
-        let sum = !checksum::combine(&[
-            checksum::pseudo_header_v4(
-                &ip_repr.src_addr,
-                &ip_repr.dst_addr,
-                IpProtocol::Udp,
-                u32::from(udp_len),
-            ),
-            checksum::data(packet.as_ref()),
-            checksum::data(payload),
-        ]);
-        packet.set_checksum(if sum == 0 { 0xffff } else { sum });
     }
 }

@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use crate::wire::{Ipv4Address, Ipv4Cidr};
 
 /// IPv4 addresses the interface owns besides its own address: single addresses (/32) and

@@ -1,5 +1,5 @@
 use super::*;
-use alloc::rc::Rc;
+use std::rc::Rc;
 use core::cell::Cell;
 use std::collections::VecDeque;
 
@@ -997,9 +997,7 @@ fn arp_request(addr: Ipv4Address) -> Vec<u8> {
 fn assert_send_error(test: &mut Test, to: Option<IpEndpoint>, len: usize, error: UdpSendError) {
     assert_eq!(test.send(to, &vec![0; len]), Err(error));
     if error == UdpSendError::NeighborPending {
-        let IpAddress::Ipv4(addr) = to.unwrap().addr else {
-            panic!("ARP requires IPv4");
-        };
+        let IpAddress::Ipv4(addr) = to.unwrap().addr;
         assert_eq!(test.device.tx, vec![arp_request(addr)]);
     } else {
         assert!(test.device.tx.is_empty());

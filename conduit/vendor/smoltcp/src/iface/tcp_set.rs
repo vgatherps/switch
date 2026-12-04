@@ -1,7 +1,6 @@
 use core::fmt;
 
-use alloc::collections::VecDeque;
-use alloc::vec::Vec;
+use std::collections::VecDeque;
 
 use super::socket_meta::Meta;
 use super::interface::InterfaceInner;
@@ -9,7 +8,7 @@ use crate::socket::tcp;
 
 use super::{bind_word, slot_map, tuple_word, BindKey, SlotMap};
 use super::timer_wheel::{
-    InsertOutcome, IntrusiveLinks, Linked, Timed, TimerWheel, WheelEntry, WheelPosition,
+    InsertOutcome, IntrusiveLinks, TimerWheel, WheelEntry, WheelPosition,
 };
 use crate::socket::PollAt;
 use crate::time::Instant;
@@ -116,7 +115,7 @@ fn deadline_tick(instant: Instant) -> u64 {
     }
 }
 
-impl Linked for FlowSlot {
+impl WheelEntry for FlowSlot {
     fn links(&self) -> &IntrusiveLinks {
         &self.timer_links
     }
@@ -124,18 +123,14 @@ impl Linked for FlowSlot {
     fn links_mut(&mut self) -> &mut IntrusiveLinks {
         &mut self.timer_links
     }
-}
 
-impl Timed for FlowSlot {
     fn deadline(&self) -> u64 {
         match self.deadline {
             PollAt::Time(instant) => deadline_tick(instant),
             _ => unreachable!("TCP wheel entry has no timed deadline"),
         }
     }
-}
 
-impl WheelEntry for FlowSlot {
     fn wheel_position(&self) -> WheelPosition {
         self.timer_position
     }
@@ -251,8 +246,8 @@ impl<'a> TcpSet<'a> {
             pending_rx_attach: None,
             pending_tcp_reply: None,
             len: 0,
-            occupied: alloc::vec![0u64; slot_count.div_ceil(64)],
-            flow_slots: alloc::vec![FlowSlot::EMPTY; slot_count],
+            occupied: vec![0u64; slot_count.div_ceil(64)],
+            flow_slots: vec![FlowSlot::EMPTY; slot_count],
             exact: slot_map(slot_count),
             listeners: slot_map(slot_count),
             last_exact: None,
@@ -743,10 +738,12 @@ impl<'a> TcpSet<'a> {
     }
 
     /// Iterate every socket in this set.
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn items(&self) -> impl Iterator<Item = &Item<'a>> + '_ {
         self.sockets.iter().filter_map(|x| x.inner.as_ref())
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn slot_count(&self) -> usize {
         self.sockets.len()
     }
@@ -1159,7 +1156,7 @@ impl TcpSet<'_> {
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn check_flow_index(&self) {
         assert_eq!(self.flow_slots.len(), self.sockets.len());
-        let mut seen = alloc::vec![false; self.sockets.len()];
+        let mut seen = vec![false; self.sockets.len()];
         for (&word, &index) in &self.exact {
             let index = index as usize;
             assert!(!seen[index], "TCP slot holds two flows");
@@ -1194,7 +1191,7 @@ impl TcpSet<'_> {
                 index = slot.next;
             }
         }
-        let mut dirty = alloc::vec![false; self.sockets.len()];
+        let mut dirty = vec![false; self.sockets.len()];
         for &index in &self.dirty_list {
             assert!(!dirty[index], "TCP dirty list contains a duplicate");
             dirty[index] = true;
@@ -1217,9 +1214,7 @@ impl TcpSet<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString;
-    use alloc::vec;
-
+    
     fn socket() -> tcp::Socket<'static> {
         tcp::Socket::test_socket(0, 0)
     }
@@ -1590,8 +1585,8 @@ mod tests {
         use crate::wire::IpAddress;
         use ReadySide::{Rx, Tx};
 
-        fn fired(set: &mut TcpSet) -> alloc::vec::Vec<u32> {
-            let mut fired: alloc::vec::Vec<u32> = core::iter::from_fn(|| set.pop_fired()).collect();
+        fn fired(set: &mut TcpSet) -> Vec<u32> {
+            let mut fired: Vec<u32> = core::iter::from_fn(|| set.pop_fired()).collect();
             fired.sort_unstable();
             fired
         }
@@ -1682,8 +1677,8 @@ mod tests {
     fn get_mut_side_and_no_fire_do_not_cross_fire() {
         use ReadySide::{Rx, Tx};
 
-        fn fired(set: &mut TcpSet) -> alloc::vec::Vec<u32> {
-            let mut fired: alloc::vec::Vec<u32> = core::iter::from_fn(|| set.pop_fired()).collect();
+        fn fired(set: &mut TcpSet) -> Vec<u32> {
+            let mut fired: Vec<u32> = core::iter::from_fn(|| set.pop_fired()).collect();
             fired.sort_unstable();
             fired
         }

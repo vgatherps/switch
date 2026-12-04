@@ -2,280 +2,116 @@
 //! Intrusive timer wheel driven by caller-supplied absolute u64 ticks.
 //! Each of four levels uses one five-bit timestamp digit; the top level wraps.
 
-mod links {
-    //! Intrusive link structures and traits.
+/// Sentinel value for "no link".
+pub(crate) const NIL: u32 = u32::MAX;
 
-    /// Sentinel value for "no link".
-    pub(crate) const NIL: u32 = u32::MAX;
-
-    /// Intrusive links for list structures.
-    ///
-    /// For doubly-linked list: uses a (prev), b (next)
-    #[derive(Clone, Copy, Debug, Default)]
-    #[repr(C)]
-    pub(crate) struct IntrusiveLinks {
-        pub(crate) a: u32,
-        pub(crate) b: u32,
-    }
-
-    impl IntrusiveLinks {
-        pub(crate) const fn new() -> Self {
-            Self {
-                a: NIL,
-                b: NIL,
-            }
-        }
-    }
-
-    /// Entry that can be linked into intrusive structures.
-    pub(crate) trait Linked {
-        fn links(&self) -> &IntrusiveLinks;
-        fn links_mut(&mut self) -> &mut IntrusiveLinks;
-    }
-
-    /// Entry with a deadline for timer structures.
-    pub(crate) trait Timed: Linked {
-        fn deadline(&self) -> u64;
-    }
-
-    /// List-specific accessors.
-    pub(crate) trait ListLinked: Linked {
-        #[inline]
-        fn prev(&self) -> u32 {
-            self.links().a
-        }
-
-        #[inline]
-        fn next(&self) -> u32 {
-            self.links().b
-        }
-
-        #[inline]
-        fn set_prev(&mut self, v: u32) {
-            self.links_mut().a = v;
-        }
-
-        #[inline]
-        fn set_next(&mut self, v: u32) {
-            self.links_mut().b = v;
-        }
-    }
-
-    impl<T: Linked> ListLinked for T {}
+/// Intrusive links for the timer wheel's doubly-linked bucket lists.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub(crate) struct IntrusiveLinks {
+    pub(crate) prev: u32,
+    pub(crate) next: u32,
 }
 
-mod list {
-    //! Intrusive doubly-linked list.
+impl IntrusiveLinks {
+    pub(crate) const fn new() -> Self {
+        Self {
+            prev: NIL,
+            next: NIL,
+        }
+    }
+}
 
-    use super::links::{ListLinked, NIL};
-    #[cfg(test)]
-    use alloc::vec::Vec;
+/// Entry that can be linked into the timer wheel.
+pub(crate) trait WheelEntry {
+    fn links(&self) -> &IntrusiveLinks;
+    fn links_mut(&mut self) -> &mut IntrusiveLinks;
+    fn deadline(&self) -> u64;
+    fn wheel_position(&self) -> WheelPosition;
+    fn set_wheel_position(&mut self, position: WheelPosition);
+}
 
-    /// Head of an intrusive doubly-linked list.
-    #[derive(Clone, Copy, Debug, Default)]
-    pub(crate) struct ListHead {
-        pub(crate) first: u32,
-        pub(crate) last: u32,
+/// Head of an intrusive doubly-linked list.
+#[derive(Clone, Copy, Debug, Default)]
+struct ListHead {
+    first: u32,
+    last: u32,
+}
+
+impl ListHead {
+    const fn new() -> Self {
+        Self {
+            first: NIL,
+            last: NIL,
+        }
     }
 
-    impl ListHead {
-        pub(crate) const fn new() -> Self {
-            Self {
-                first: NIL,
-                last: NIL,
-            }
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first == NIL
+    }
+
+    /// Push to back. O(1).
+    fn push_back<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32) {
+        debug_assert!(idx != NIL);
+        let links = entries[idx as usize].links_mut();
+        links.prev = self.last;
+        links.next = NIL;
+
+        if self.last != NIL {
+            entries[self.last as usize].links_mut().next = idx;
+        } else {
+            self.first = idx;
         }
+        self.last = idx;
+    }
 
-        #[inline]
-        pub(crate) fn is_empty(&self) -> bool {
-            self.first == NIL
-        }
+    /// Remove by index. O(1).
+    fn remove<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32) {
+        debug_assert!(idx != NIL);
+        let prev = entries[idx as usize].links().prev;
+        let next = entries[idx as usize].links().next;
 
-        /// Push to back. O(1).
-        pub(crate) fn push_back<T: ListLinked>(&mut self, entries: &mut [T], idx: u32) {
-            debug_assert!(idx != NIL);
-            let entry = &mut entries[idx as usize];
-            entry.set_prev(self.last);
-            entry.set_next(NIL);
-
-            if self.last != NIL {
-                entries[self.last as usize].set_next(idx);
-            } else {
-                self.first = idx;
-            }
-            self.last = idx;
-        }
-
-        /// Remove by index. O(1).
-        pub(crate) fn remove<T: ListLinked>(&mut self, entries: &mut [T], idx: u32) {
-            debug_assert!(idx != NIL);
-            let prev = entries[idx as usize].prev();
-            let next = entries[idx as usize].next();
-
-            if prev != NIL {
-                entries[prev as usize].set_next(next);
-            } else {
-                self.first = next;
-            }
-
-            if next != NIL {
-                entries[next as usize].set_prev(prev);
-            } else {
-                self.last = prev;
-            }
-
-            // Clear links
-            entries[idx as usize].set_prev(NIL);
-            entries[idx as usize].set_next(NIL);
-        }
-
-        /// Pop from front. O(1).
-        pub(crate) fn pop_front<T: ListLinked>(&mut self, entries: &mut [T]) -> Option<u32> {
-            if self.first == NIL {
-                return None;
-            }
-
-            let idx = self.first;
-            let next = entries[idx as usize].next();
-
+        if prev != NIL {
+            entries[prev as usize].links_mut().next = next;
+        } else {
             self.first = next;
-            if next != NIL {
-                entries[next as usize].set_prev(NIL);
-            } else {
-                self.last = NIL;
-            }
-
-            entries[idx as usize].set_prev(NIL);
-            entries[idx as usize].set_next(NIL);
-
-            Some(idx)
         }
+
+        if next != NIL {
+            entries[next as usize].links_mut().prev = prev;
+        } else {
+            self.last = prev;
+        }
+
+        let links = entries[idx as usize].links_mut();
+        links.prev = NIL;
+        links.next = NIL;
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::super::links::{IntrusiveLinks, Linked};
-        use super::*;
-
-        #[derive(Default)]
-        struct TestEntry {
-            links: IntrusiveLinks,
+    /// Pop from front. O(1).
+    fn pop_front<T: WheelEntry>(&mut self, entries: &mut [T]) -> Option<u32> {
+        if self.first == NIL {
+            return None;
         }
 
-        impl Linked for TestEntry {
-            fn links(&self) -> &IntrusiveLinks {
-                &self.links
-            }
-            fn links_mut(&mut self) -> &mut IntrusiveLinks {
-                &mut self.links
-            }
+        let idx = self.first;
+        let next = entries[idx as usize].links().next;
+
+        self.first = next;
+        if next != NIL {
+            entries[next as usize].links_mut().prev = NIL;
+        } else {
+            self.last = NIL;
         }
 
-        fn make_entries(n: usize) -> Vec<TestEntry> {
-            (0..n)
-                .map(|_| TestEntry {
-                    links: IntrusiveLinks::new(),
-                })
-                .collect()
-        }
+        let links = entries[idx as usize].links_mut();
+        links.prev = NIL;
+        links.next = NIL;
 
-        #[test]
-        fn test_push_back_multiple() {
-            let mut entries = make_entries(5);
-            let mut list = ListHead::new();
-
-            list.push_back(&mut entries, 0);
-            list.push_back(&mut entries, 1);
-            list.push_back(&mut entries, 2);
-
-            assert_eq!(list.first, 0);
-            assert_eq!(list.last, 2);
-
-            // Check forward links
-            assert_eq!(entries[0].next(), 1);
-            assert_eq!(entries[1].next(), 2);
-            assert_eq!(entries[2].next(), NIL);
-
-            // Check backward links
-            assert_eq!(entries[0].prev(), NIL);
-            assert_eq!(entries[1].prev(), 0);
-            assert_eq!(entries[2].prev(), 1);
-        }
-
-        #[test]
-        fn test_pop_front() {
-            let mut entries = make_entries(5);
-            let mut list = ListHead::new();
-
-            list.push_back(&mut entries, 0);
-            list.push_back(&mut entries, 1);
-            list.push_back(&mut entries, 2);
-
-            assert_eq!(list.pop_front(&mut entries), Some(0));
-            assert_eq!(list.first, 1);
-            assert_eq!(entries[1].prev(), NIL);
-
-            assert_eq!(list.pop_front(&mut entries), Some(1));
-            assert_eq!(list.pop_front(&mut entries), Some(2));
-            assert_eq!(list.pop_front(&mut entries), None);
-            assert!(list.is_empty());
-        }
-
-        #[test]
-        fn test_remove_middle() {
-            let mut entries = make_entries(5);
-            let mut list = ListHead::new();
-
-            list.push_back(&mut entries, 0);
-            list.push_back(&mut entries, 1);
-            list.push_back(&mut entries, 2);
-
-            list.remove(&mut entries, 1);
-
-            assert_eq!(list.first, 0);
-            assert_eq!(list.last, 2);
-            assert_eq!(entries[0].next(), 2);
-            assert_eq!(entries[2].prev(), 0);
-        }
-
-        #[test]
-        fn test_remove_first() {
-            let mut entries = make_entries(5);
-            let mut list = ListHead::new();
-
-            list.push_back(&mut entries, 0);
-            list.push_back(&mut entries, 1);
-            list.push_back(&mut entries, 2);
-
-            list.remove(&mut entries, 0);
-
-            assert_eq!(list.first, 1);
-            assert_eq!(entries[1].prev(), NIL);
-        }
-
-        #[test]
-        fn test_remove_last() {
-            let mut entries = make_entries(5);
-            let mut list = ListHead::new();
-
-            list.push_back(&mut entries, 0);
-            list.push_back(&mut entries, 1);
-            list.push_back(&mut entries, 2);
-
-            list.remove(&mut entries, 2);
-
-            assert_eq!(list.last, 1);
-            assert_eq!(entries[1].next(), NIL);
-        }
+        Some(idx)
     }
 }
-
-#[cfg(test)]
-use alloc::vec;
-use alloc::vec::Vec;
-
-pub(crate) use links::{IntrusiveLinks, Linked, ListLinked, NIL, Timed};
-pub(crate) use list::ListHead;
 
 pub(crate) const DEFAULT_LEVELS: usize = 4;
 pub(crate) const DEFAULT_SLOTS: usize = 32;
@@ -290,11 +126,6 @@ pub(crate) enum WheelPosition {
         level: u8,
         slot: u8,
     },
-}
-
-pub(crate) trait WheelEntry: Timed + ListLinked {
-    fn wheel_position(&self) -> WheelPosition;
-    fn set_wheel_position(&mut self, position: WheelPosition);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,22 +350,16 @@ mod tests {
         position: WheelPosition,
     }
 
-    impl Linked for TestTimer {
+    impl WheelEntry for TestTimer {
         fn links(&self) -> &IntrusiveLinks {
             &self.links
         }
         fn links_mut(&mut self) -> &mut IntrusiveLinks {
             &mut self.links
         }
-    }
-
-    impl Timed for TestTimer {
         fn deadline(&self) -> u64 {
             self.deadline
         }
-    }
-
-    impl WheelEntry for TestTimer {
         fn wheel_position(&self) -> WheelPosition {
             self.position
         }
@@ -638,22 +463,16 @@ mod test_entries {
         position: WheelPosition,
     }
 
-    impl Linked for Entry {
+    impl WheelEntry for Entry {
         fn links(&self) -> &IntrusiveLinks {
             &self.links
         }
         fn links_mut(&mut self) -> &mut IntrusiveLinks {
             &mut self.links
         }
-    }
-
-    impl Timed for Entry {
         fn deadline(&self) -> u64 {
             self.deadline
         }
-    }
-
-    impl WheelEntry for Entry {
         fn wheel_position(&self) -> WheelPosition {
             self.position
         }
@@ -822,8 +641,8 @@ mod boundary_tests {
             heads
         );
         assert_eq!(entries[0].wheel_position(), position);
-        assert_eq!(entries[0].prev(), NIL);
-        assert_eq!(entries[0].next(), NIL);
+        assert_eq!(entries[0].links().prev, NIL);
+        assert_eq!(entries[0].links().next, NIL);
         assert_eq!(expired, [77]);
         assert_eq!(expired.capacity(), capacity);
         check_future_positions(&wheel, &entries);
@@ -856,8 +675,8 @@ mod boundary_tests {
                     entries[index as usize].wheel_position(),
                     WheelPosition::Unlinked
                 );
-                assert_eq!(entries[index as usize].prev(), NIL);
-                assert_eq!(entries[index as usize].next(), NIL);
+                assert_eq!(entries[index as usize].links().prev, NIL);
+                assert_eq!(entries[index as usize].links().next, NIL);
             }
             check_future_positions(&wheel, &entries);
             let mut expired = Vec::new();
@@ -977,20 +796,16 @@ mod boundary_tests {
         dispositions: usize,
     }
 
-    impl Linked for CountedEntry {
+    impl WheelEntry for CountedEntry {
         fn links(&self) -> &IntrusiveLinks {
             &self.links
         }
         fn links_mut(&mut self) -> &mut IntrusiveLinks {
             &mut self.links
         }
-    }
-    impl Timed for CountedEntry {
         fn deadline(&self) -> u64 {
             MAX_DEADLINE_DISTANCE - 1
         }
-    }
-    impl WheelEntry for CountedEntry {
         fn wheel_position(&self) -> WheelPosition {
             self.position
         }
@@ -1054,7 +869,7 @@ mod membership_tests {
                     let entry = &entries[index as usize];
                     assert!(!seen[index as usize], "duplicate list membership");
                     seen[index as usize] = true;
-                    assert_eq!(entry.prev(), previous);
+                    assert_eq!(entry.links().prev, previous);
                     assert_eq!(
                         entry.wheel_position(),
                         WheelPosition::Linked {
@@ -1063,7 +878,7 @@ mod membership_tests {
                         }
                     );
                     previous = index;
-                    index = entry.next();
+                    index = entry.links().next;
                 }
                 assert_eq!(bucket.last, previous);
                 if bucket.first != NIL {
@@ -1082,8 +897,8 @@ mod membership_tests {
                 entry.wheel_position() != WheelPosition::Unlinked
             );
             if !seen[index] {
-                assert_eq!(entry.prev(), NIL);
-                assert_eq!(entry.next(), NIL);
+                assert_eq!(entry.links().prev, NIL);
+                assert_eq!(entry.links().next, NIL);
             }
         }
     }
@@ -1107,7 +922,7 @@ mod membership_tests {
                 .collect(),
             entries
                 .iter()
-                .map(|entry| (entry.wheel_position(), entry.prev(), entry.next()))
+                .map(|entry| (entry.wheel_position(), entry.links().prev, entry.links().next))
                 .collect(),
             wheel.pending.to_vec(),
             wheel.current_tick(),
@@ -1224,22 +1039,16 @@ mod model_tests {
         position: WheelPosition,
     }
 
-    impl Linked for Entry {
+    impl WheelEntry for Entry {
         fn links(&self) -> &IntrusiveLinks {
             &self.links
         }
         fn links_mut(&mut self) -> &mut IntrusiveLinks {
             &mut self.links
         }
-    }
-
-    impl Timed for Entry {
         fn deadline(&self) -> u64 {
             self.deadline
         }
-    }
-
-    impl WheelEntry for Entry {
         fn wheel_position(&self) -> WheelPosition {
             self.position
         }
@@ -1299,7 +1108,7 @@ mod model_tests {
                     assert!(i < entries.len());
                     assert!(!seen[i]);
                     seen[i] = true;
-                    assert_eq!(entries[i].prev(), previous);
+                    assert_eq!(entries[i].links().prev, previous);
                     assert_eq!(
                         entries[i].wheel_position(),
                         WheelPosition::Linked {
@@ -1308,7 +1117,7 @@ mod model_tests {
                         }
                     );
                     previous = index;
-                    index = entries[i].next();
+                    index = entries[i].links().next;
                 }
                 assert_eq!(bucket.last, previous);
                 if bucket.first != NIL {
@@ -1321,8 +1130,8 @@ mod model_tests {
             assert_eq!(seen[i], live[i].is_some());
             if !seen[i] {
                 assert_eq!(entry.wheel_position(), WheelPosition::Unlinked);
-                assert_eq!(entry.prev(), NIL);
-                assert_eq!(entry.next(), NIL);
+                assert_eq!(entry.links().prev, NIL);
+                assert_eq!(entry.links().next, NIL);
             }
         }
     }

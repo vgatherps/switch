@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use crate::wire::{Ipv4Address, Ipv4Cidr};
 
 /// One destination prefix and the IP MTU of the path to it.
@@ -71,8 +70,8 @@ mod tests {
     fn path_mtus_reject_host_bits_and_duplicates() {
         let subnet = "10.0.1.5/24".parse().unwrap();
         for (rules, reason) in [
-            (alloc::vec![rule("10.0.1.5/24", 1500)], "path prefix has host bits set"),
-            (alloc::vec![rule("0.0.0.0/0", 1500), rule("0.0.0.0/0", 1500)],
+            (vec![rule("10.0.1.5/24", 1500)], "path prefix has host bits set"),
+            (vec![rule("0.0.0.0/0", 1500), rule("0.0.0.0/0", 1500)],
                 "duplicate path prefix"),
         ] {
             assert_eq!(PathMtus::new(&rules, subnet, 9000).unwrap_err(), reason);

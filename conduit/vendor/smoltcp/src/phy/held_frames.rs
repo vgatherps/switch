@@ -1,4 +1,4 @@
-use alloc::rc::Rc;
+use std::rc::Rc;
 use core::cell::Cell;
 
 #[derive(Debug)]

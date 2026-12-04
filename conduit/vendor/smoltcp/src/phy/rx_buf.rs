@@ -2,7 +2,7 @@
 
 use core::{fmt, mem::ManuallyDrop, ops::Range, ptr::NonNull, slice};
 
-use alloc::{alloc::{alloc, dealloc, handle_alloc_error, Layout}, rc::Rc, vec::Vec};
+use std::{alloc::{alloc, dealloc, handle_alloc_error, Layout}, rc::Rc};
 use switch_frame::{OwnedFrame, Release};
 
 use super::RxShared;
@@ -203,7 +203,7 @@ fn heap_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{boxed::Box, rc::Rc};
+    use std::{boxed::Box, rc::Rc};
     use core::cell::Cell;
 
     #[repr(C)]
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn rx_timestamp_kept_through_narrow() {
-        let mut frame = RxBuf::counted_frame(alloc::vec![1, 2, 3], 2, Rc::new(Cell::new(0)));
+        let mut frame = RxBuf::counted_frame(vec![1, 2, 3], 2, Rc::new(Cell::new(0)));
         frame.set_rx_timestamp(7);
         frame.narrow(1..2);
         assert_eq!(frame.as_slice(), &[2]);

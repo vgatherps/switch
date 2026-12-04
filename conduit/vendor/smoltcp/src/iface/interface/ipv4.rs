@@ -232,12 +232,11 @@ impl InterfaceInner {
                 self.icmpv4_reply(ip_repr, icmp_reply_repr)
             }
 
+            #[cfg(not(feature = "auto-icmp-echo-reply"))]
+            Icmpv4Repr::EchoRequest { .. } => None,
+
             // Ignore any echo replies.
             Icmpv4Repr::EchoReply { .. } => None,
-
-            // FIXME: do something correct here?
-            // By doing nothing, this arm handles the case when auto echo replies are disabled.
-            _ => None,
         }
     }
 

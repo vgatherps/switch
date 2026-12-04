@@ -1,4 +1,4 @@
-use alloc::collections::VecDeque;
+use std::collections::VecDeque;
 use core::ops::Range;
 
 use crate::phy::RxBuf;
@@ -37,10 +37,6 @@ struct View {
 }
 
 impl View {
-    fn range(&self) -> Range<usize> {
-        self.start..self.end()
-    }
-
     fn end(&self) -> usize {
         self.start
             .checked_add(self.len)
@@ -400,7 +396,7 @@ impl RxStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::{rc::Rc, vec, vec::Vec};
+    use std::{rc::Rc, vec, vec::Vec};
     use core::cell::Cell;
     use rand::{Rng, SeedableRng, rngs::StdRng};
 

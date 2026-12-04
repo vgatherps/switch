@@ -3057,7 +3057,7 @@ impl<'a> Socket<'a> {
         let mut is_fast_retransmit = false;
         let mut payload_len = 0usize;
         let mut whole_frame = None;
-        let mut coalesced_payload = alloc::vec::Vec::new();
+        let mut coalesced_payload = Vec::new();
 
         let packet_meta = PacketMeta::default();
 
@@ -8080,7 +8080,7 @@ mod test {
     #[test]
     fn cloned_received_frame_keeps_storage_until_final_release() {
         let mut s = socket_established();
-        let releases = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let releases = std::rc::Rc::new(core::cell::Cell::new(0));
         let frame = RxBuf::counted_frame(b"abc".to_vec(), 0, releases.clone());
         send_frame(
             &mut s, Instant::ZERO,
@@ -8166,9 +8166,9 @@ mod test {
         control: TcpControl,
     ) -> (
         Option<TcpRepr<'static>>,
-        alloc::rc::Rc<core::cell::Cell<usize>>,
+        std::rc::Rc<core::cell::Cell<usize>>,
     ) {
-        let releases = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let releases = std::rc::Rc::new(core::cell::Cell::new(0));
         let reply = send_frame(
             s,
             Instant::ZERO,
@@ -8240,7 +8240,7 @@ mod test {
     #[test]
     fn rst_closed_socket_reads_held_bytes() {
         let mut s = socket_established();
-        let releases = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let releases = std::rc::Rc::new(core::cell::Cell::new(0));
         assert_eq!(
             send_frame(
                 &mut s,
@@ -8273,8 +8273,8 @@ mod test {
     fn held_trailing_frame(
         s: &mut TestSocket,
         payload: &[u8],
-    ) -> alloc::rc::Rc<core::cell::Cell<usize>> {
-        let releases = alloc::rc::Rc::new(core::cell::Cell::new(0));
+    ) -> std::rc::Rc<core::cell::Cell<usize>> {
+        let releases = std::rc::Rc::new(core::cell::Cell::new(0));
         let frame = RxBuf::counted_frame(payload.to_vec(), 0, releases.clone());
         let reply = send_frame(
             s,
@@ -8371,7 +8371,7 @@ mod test {
     fn reset_releases_held_frames() {
         let mut s = socket_established();
         let releases = held_trailing_frame(&mut s, b"def");
-        let in_order = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let in_order = std::rc::Rc::new(core::cell::Cell::new(0));
         send_frame(
             &mut s,
             Instant::ZERO,

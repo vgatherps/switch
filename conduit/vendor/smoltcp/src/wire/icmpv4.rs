@@ -1,34 +1,17 @@
 use byteorder::{ByteOrder, NetworkEndian};
-use core::{cmp, fmt};
+use std::{cmp, fmt};
 
 use super::{Error, Result};
 use crate::phy::ChecksumCapabilities;
 use crate::wire::ip::checksum;
-use crate::wire::{Ipv4Packet, Ipv4Repr};
 
 enum_with_unknown! {
     /// Internet protocol control message type.
     pub enum Message(u8) {
         /// Echo reply
-        EchoReply      =  0,
-        /// Destination unreachable
-        DstUnreachable =  3,
-        /// Message redirect
-        Redirect       =  5,
+        EchoReply   = 0,
         /// Echo request
-        EchoRequest    =  8,
-        /// Router advertisement
-        RouterAdvert   =  9,
-        /// Router solicitation
-        RouterSolicit  = 10,
-        /// Time exceeded
-        TimeExceeded   = 11,
-        /// Parameter problem
-        ParamProblem   = 12,
-        /// Timestamp
-        Timestamp      = 13,
-        /// Timestamp reply
-        TimestampReply = 14
+        EchoRequest = 8
     }
 }
 
@@ -36,127 +19,9 @@ impl fmt::Display for Message {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Message::EchoReply => write!(f, "echo reply"),
-            Message::DstUnreachable => write!(f, "destination unreachable"),
-            Message::Redirect => write!(f, "message redirect"),
             Message::EchoRequest => write!(f, "echo request"),
-            Message::RouterAdvert => write!(f, "router advertisement"),
-            Message::RouterSolicit => write!(f, "router solicitation"),
-            Message::TimeExceeded => write!(f, "time exceeded"),
-            Message::ParamProblem => write!(f, "parameter problem"),
-            Message::Timestamp => write!(f, "timestamp"),
-            Message::TimestampReply => write!(f, "timestamp reply"),
             Message::Unknown(id) => write!(f, "{id}"),
         }
-    }
-}
-
-enum_with_unknown! {
-    /// Internet protocol control message subtype for type "Destination Unreachable".
-    pub enum DstUnreachable(u8) {
-        /// Destination network unreachable
-        NetUnreachable   =  0,
-        /// Destination host unreachable
-        HostUnreachable  =  1,
-        /// Destination protocol unreachable
-        ProtoUnreachable =  2,
-        /// Destination port unreachable
-        PortUnreachable  =  3,
-        /// Fragmentation required, and DF flag set
-        FragRequired     =  4,
-        /// Source route failed
-        SrcRouteFailed   =  5,
-        /// Destination network unknown
-        DstNetUnknown    =  6,
-        /// Destination host unknown
-        DstHostUnknown   =  7,
-        /// Source host isolated
-        SrcHostIsolated  =  8,
-        /// Network administratively prohibited
-        NetProhibited    =  9,
-        /// Host administratively prohibited
-        HostProhibited   = 10,
-        /// Network unreachable for ToS
-        NetUnreachToS    = 11,
-        /// Host unreachable for ToS
-        HostUnreachToS   = 12,
-        /// Communication administratively prohibited
-        CommProhibited   = 13,
-        /// Host precedence violation
-        HostPrecedViol   = 14,
-        /// Precedence cutoff in effect
-        PrecedCutoff     = 15
-    }
-}
-
-impl fmt::Display for DstUnreachable {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            DstUnreachable::NetUnreachable => write!(f, "destination network unreachable"),
-            DstUnreachable::HostUnreachable => write!(f, "destination host unreachable"),
-            DstUnreachable::ProtoUnreachable => write!(f, "destination protocol unreachable"),
-            DstUnreachable::PortUnreachable => write!(f, "destination port unreachable"),
-            DstUnreachable::FragRequired => write!(f, "fragmentation required, and DF flag set"),
-            DstUnreachable::SrcRouteFailed => write!(f, "source route failed"),
-            DstUnreachable::DstNetUnknown => write!(f, "destination network unknown"),
-            DstUnreachable::DstHostUnknown => write!(f, "destination host unknown"),
-            DstUnreachable::SrcHostIsolated => write!(f, "source host isolated"),
-            DstUnreachable::NetProhibited => write!(f, "network administratively prohibited"),
-            DstUnreachable::HostProhibited => write!(f, "host administratively prohibited"),
-            DstUnreachable::NetUnreachToS => write!(f, "network unreachable for ToS"),
-            DstUnreachable::HostUnreachToS => write!(f, "host unreachable for ToS"),
-            DstUnreachable::CommProhibited => {
-                write!(f, "communication administratively prohibited")
-            }
-            DstUnreachable::HostPrecedViol => write!(f, "host precedence violation"),
-            DstUnreachable::PrecedCutoff => write!(f, "precedence cutoff in effect"),
-            DstUnreachable::Unknown(id) => write!(f, "{id}"),
-        }
-    }
-}
-
-enum_with_unknown! {
-    /// Internet protocol control message subtype for type "Redirect Message".
-    pub enum Redirect(u8) {
-        /// Redirect Datagram for the Network
-        Net     = 0,
-        /// Redirect Datagram for the Host
-        Host    = 1,
-        /// Redirect Datagram for the ToS & network
-        NetToS  = 2,
-        /// Redirect Datagram for the ToS & host
-        HostToS = 3
-    }
-}
-
-enum_with_unknown! {
-    /// Internet protocol control message subtype for type "Time Exceeded".
-    pub enum TimeExceeded(u8) {
-        /// TTL expired in transit
-        TtlExpired  = 0,
-        /// Fragment reassembly time exceeded
-        FragExpired = 1
-    }
-}
-
-impl fmt::Display for TimeExceeded {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            TimeExceeded::TtlExpired => write!(f, "time-to-live exceeded in transit"),
-            TimeExceeded::FragExpired => write!(f, "fragment reassembly time exceeded"),
-            TimeExceeded::Unknown(id) => write!(f, "{id}"),
-        }
-    }
-}
-
-enum_with_unknown! {
-    /// Internet protocol control message subtype for type "Parameter Problem".
-    pub enum ParamProblem(u8) {
-        /// Pointer indicates the error
-        AtPointer     = 0,
-        /// Missing a required option
-        MissingOption = 1,
-        /// Bad length
-        BadLength     = 2
     }
 }
 
@@ -172,8 +37,6 @@ mod field {
     pub const TYPE: usize = 0;
     pub const CODE: usize = 1;
     pub const CHECKSUM: Field = 2..4;
-
-    pub const UNUSED: Field = 4..8;
 
     pub const ECHO_IDENT: Field = 4..6;
     pub const ECHO_SEQNO: Field = 6..8;
@@ -199,10 +62,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
 
     /// Ensure that no accessor method will panic if called.
     /// Returns `Err(Error)` if the buffer is too short.
-    ///
-    /// The result of this check is invalidated by calling [set_header_len].
-    ///
-    /// [set_header_len]: #method.set_header_len
     pub fn check_len(&self) -> Result<()> {
         let len = self.buffer.as_ref().len();
         if len < field::HEADER_END {
@@ -239,9 +98,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Return the identifier field (for echo request and reply packets).
-    ///
-    /// # Panics
-    /// This function may panic if this packet is not an echo request or reply packet.
     #[inline]
     pub fn echo_ident(&self) -> u16 {
         let data = self.buffer.as_ref();
@@ -249,9 +105,6 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Return the sequence number field (for echo request and reply packets).
-    ///
-    /// # Panics
-    /// This function may panic if this packet is not an echo request or reply packet.
     #[inline]
     pub fn echo_seq_no(&self) -> u16 {
         let data = self.buffer.as_ref();
@@ -259,14 +112,8 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Return the header length.
-    /// The result depends on the value of the message type field.
     pub fn header_len(&self) -> usize {
-        match self.msg_type() {
-            Message::EchoRequest => field::ECHO_SEQNO.end,
-            Message::EchoReply => field::ECHO_SEQNO.end,
-            Message::DstUnreachable => field::UNUSED.end,
-            _ => field::UNUSED.end, // make a conservative assumption
-        }
+        field::HEADER_END
     }
 
     /// Validate the header checksum.
@@ -308,9 +155,6 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     }
 
     /// Set the identifier field (for echo request and reply packets).
-    ///
-    /// # Panics
-    /// This function may panic if this packet is not an echo request or reply packet.
     #[inline]
     pub fn set_echo_ident(&mut self, value: u16) {
         let data = self.buffer.as_mut();
@@ -318,23 +162,10 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     }
 
     /// Set the sequence number field (for echo request and reply packets).
-    ///
-    /// # Panics
-    /// This function may panic if this packet is not an echo request or reply packet.
     #[inline]
     pub fn set_echo_seq_no(&mut self, value: u16) {
         let data = self.buffer.as_mut();
         NetworkEndian::write_u16(&mut data[field::ECHO_SEQNO], value)
-    }
-
-    /// Set the unused field (bytes 4..8) for Destination Unreachable and Time Exceeded packets.
-    ///
-    /// RFC 792 requires these bytes be zero on the wire; this does not assume the
-    /// underlying buffer was already zeroed.
-    #[inline]
-    pub fn set_unused(&mut self, value: u32) {
-        let data = self.buffer.as_mut();
-        NetworkEndian::write_u32(&mut data[field::UNUSED], value)
     }
 
     /// Compute and fill in the header checksum.
@@ -378,16 +209,6 @@ pub enum Repr<'a> {
         seq_no: u16,
         data: &'a [u8],
     },
-    DstUnreachable {
-        reason: DstUnreachable,
-        header: Ipv4Repr,
-        data: &'a [u8],
-    },
-    TimeExceeded {
-        reason: TimeExceeded,
-        header: Ipv4Repr,
-        data: &'a [u8],
-    },
 }
 
 impl<'a> Repr<'a> {
@@ -420,52 +241,6 @@ impl<'a> Repr<'a> {
                 data: packet.data(),
             }),
 
-            (Message::DstUnreachable, code) => {
-                let ip_packet = Ipv4Packet::new_checked(packet.data())?;
-
-                let payload = &packet.data()[ip_packet.header_len() as usize..];
-                // RFC 792 requires exactly eight bytes to be returned.
-                // We allow more, since there isn't a reason not to, but require at least eight.
-                if payload.len() < 8 {
-                    return Err(Error);
-                }
-
-                Ok(Repr::DstUnreachable {
-                    reason: DstUnreachable::from(code),
-                    header: Ipv4Repr {
-                        src_addr: ip_packet.src_addr(),
-                        dst_addr: ip_packet.dst_addr(),
-                        next_header: ip_packet.next_header(),
-                        payload_len: payload.len(),
-                        hop_limit: ip_packet.hop_limit(),
-                    },
-                    data: payload,
-                })
-            }
-
-            (Message::TimeExceeded, code) => {
-                let ip_packet = Ipv4Packet::new_checked(packet.data())?;
-
-                let payload = &packet.data()[ip_packet.header_len() as usize..];
-                // RFC 792 requires exactly eight bytes to be returned.
-                // We allow more, since there isn't a reason not to, but require at least eight.
-                if payload.len() < 8 {
-                    return Err(Error);
-                }
-
-                Ok(Repr::TimeExceeded {
-                    reason: TimeExceeded::from(code),
-                    header: Ipv4Repr {
-                        src_addr: ip_packet.src_addr(),
-                        dst_addr: ip_packet.dst_addr(),
-                        next_header: ip_packet.next_header(),
-                        payload_len: payload.len(),
-                        hop_limit: ip_packet.hop_limit(),
-                    },
-                    data: payload,
-                })
-            }
-
             _ => Err(Error),
         }
     }
@@ -476,10 +251,6 @@ impl<'a> Repr<'a> {
             &Repr::EchoRequest { data, .. } | &Repr::EchoReply { data, .. } => {
                 field::ECHO_SEQNO.end + data.len()
             }
-            &Repr::DstUnreachable { header, data, .. }
-            | &Repr::TimeExceeded { header, data, .. } => {
-                field::UNUSED.end + header.buffer_len() + data.len()
-            }
         }
     }
 
@@ -489,64 +260,24 @@ impl<'a> Repr<'a> {
     where
         T: AsRef<[u8]> + AsMut<[u8]> + ?Sized,
     {
-        packet.set_msg_code(0);
-        match *self {
+        let (msg_type, ident, seq_no, data) = match *self {
             Repr::EchoRequest {
                 ident,
                 seq_no,
                 data,
-            } => {
-                packet.set_msg_type(Message::EchoRequest);
-                packet.set_msg_code(0);
-                packet.set_echo_ident(ident);
-                packet.set_echo_seq_no(seq_no);
-                let data_len = cmp::min(packet.data_mut().len(), data.len());
-                packet.data_mut()[..data_len].copy_from_slice(&data[..data_len])
-            }
-
+            } => (Message::EchoRequest, ident, seq_no, data),
             Repr::EchoReply {
                 ident,
                 seq_no,
                 data,
-            } => {
-                packet.set_msg_type(Message::EchoReply);
-                packet.set_msg_code(0);
-                packet.set_echo_ident(ident);
-                packet.set_echo_seq_no(seq_no);
-                let data_len = cmp::min(packet.data_mut().len(), data.len());
-                packet.data_mut()[..data_len].copy_from_slice(&data[..data_len])
-            }
-
-            Repr::DstUnreachable {
-                reason,
-                header,
-                data,
-            } => {
-                packet.set_msg_type(Message::DstUnreachable);
-                packet.set_msg_code(reason.into());
-                packet.set_unused(0);
-
-                let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
-                header.emit(&mut ip_packet, checksum_caps);
-                let payload = &mut ip_packet.into_inner()[header.buffer_len()..];
-                payload.copy_from_slice(data)
-            }
-
-            Repr::TimeExceeded {
-                reason,
-                header,
-                data,
-            } => {
-                packet.set_msg_type(Message::TimeExceeded);
-                packet.set_msg_code(reason.into());
-                packet.set_unused(0);
-
-                let mut ip_packet = Ipv4Packet::new_unchecked(packet.data_mut());
-                header.emit(&mut ip_packet, checksum_caps);
-                let payload = &mut ip_packet.into_inner()[header.buffer_len()..];
-                payload.copy_from_slice(data)
-            }
-        }
+            } => (Message::EchoReply, ident, seq_no, data),
+        };
+        packet.set_msg_type(msg_type);
+        packet.set_msg_code(0);
+        packet.set_echo_ident(ident);
+        packet.set_echo_seq_no(seq_no);
+        let data_len = cmp::min(packet.data_mut().len(), data.len());
+        packet.data_mut()[..data_len].copy_from_slice(&data[..data_len]);
 
         if checksum_caps.icmpv4.tx() {
             packet.fill_checksum()
@@ -563,17 +294,7 @@ impl<T: AsRef<[u8]> + ?Sized> fmt::Display for Packet<&T> {
         match Repr::parse(self, &ChecksumCapabilities::default()) {
             Ok(repr) => write!(f, "{repr}"),
             Err(err) => {
-                write!(f, "ICMPv4 ({err})")?;
-                write!(f, " type={:?}", self.msg_type())?;
-                match self.msg_type() {
-                    Message::DstUnreachable => {
-                        write!(f, " code={:?}", DstUnreachable::from(self.msg_code()))
-                    }
-                    Message::TimeExceeded => {
-                        write!(f, " code={:?}", TimeExceeded::from(self.msg_code()))
-                    }
-                    _ => write!(f, " code={}", self.msg_code()),
-                }
+                write!(f, "ICMPv4 ({err}) type={:?} code={}", self.msg_type(), self.msg_code())
             }
         }
     }
@@ -604,12 +325,6 @@ impl<'a> fmt::Display for Repr<'a> {
                 seq_no,
                 data.len()
             ),
-            Repr::DstUnreachable { reason, .. } => {
-                write!(f, "ICMPv4 destination unreachable ({reason})")
-            }
-            Repr::TimeExceeded { reason, .. } => {
-                write!(f, "ICMPv4 time exceeded ({reason})")
-            }
         }
     }
 }
@@ -661,34 +376,8 @@ mod test {
     }
 
     #[test]
-    fn test_dst_unreachable_emit_zeroes_unused() {
-        use crate::wire::{IpProtocol, Ipv4Address};
-
-        let payload = [0xaa; 8];
-        let header = Ipv4Repr {
-            src_addr: Ipv4Address::new(192, 168, 1, 1),
-            dst_addr: Ipv4Address::new(192, 168, 1, 2),
-            next_header: IpProtocol::Udp,
-            payload_len: payload.len(),
-            hop_limit: 64,
-        };
-        let repr = Repr::DstUnreachable {
-            reason: DstUnreachable::PortUnreachable,
-            header,
-            data: &payload,
-        };
-
-        // Pre-fill the buffer with 0xaa, as an un-zeroed TX mbuf would be.
-        let mut bytes = vec![0xaa; repr.buffer_len()];
-        let mut packet = Packet::new_unchecked(&mut bytes);
-        repr.emit(&mut packet, &ChecksumCapabilities::default());
-
-        assert_eq!(&packet.into_inner()[4..8], &[0, 0, 0, 0]);
-    }
-
-    #[test]
     fn test_check_len() {
-        let bytes = [0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let bytes = [0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(Packet::new_checked(&[]), Err(Error));
         assert_eq!(Packet::new_checked(&bytes[..4]), Err(Error));
         assert!(Packet::new_checked(&bytes[..]).is_ok());

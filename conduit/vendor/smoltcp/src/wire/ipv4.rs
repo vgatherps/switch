@@ -45,27 +45,13 @@ impl AddressExt for Address {
     }
 
     fn prefix_len(&self) -> Option<u8> {
-        let mut ones = true;
-        let mut prefix_len = 0;
-        for byte in self.octets() {
-            let mut mask = 0x80;
-            for _ in 0..8 {
-                let one = byte & mask != 0;
-                if ones {
-                    // Expect 1s until first 0
-                    if one {
-                        prefix_len += 1;
-                    } else {
-                        ones = false;
-                    }
-                } else if one {
-                    // 1 where 0 was expected
-                    return None;
-                }
-                mask >>= 1;
-            }
+        let bits = self.to_bits();
+        let ones = bits.leading_ones();
+        if ones + bits.trailing_zeros() == 32 {
+            Some(ones as u8)
+        } else {
+            None
         }
-        Some(prefix_len)
     }
 }
 
@@ -161,6 +147,24 @@ impl Cidr {
 impl fmt::Display for Cidr {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}/{}", self.address, self.prefix_len)
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = ();
+
+    /// Parse a string representation of an IPv4 CIDR.
+    fn from_str(s: &str) -> core::result::Result<Self, ()> {
+        let (addr, prefix) = s.split_once('/').ok_or(())?;
+        let ip: Address = addr.parse().map_err(|_| ())?;
+        if prefix.is_empty() || prefix.len() > 2 || !prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let prefix_len: u8 = prefix.parse().map_err(|_| ())?;
+        if prefix_len > 32 {
+            return Err(());
+        }
+        Ok(Cidr::new(ip, prefix_len))
     }
 }
 

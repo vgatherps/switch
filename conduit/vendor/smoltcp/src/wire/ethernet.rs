@@ -78,6 +78,28 @@ impl fmt::Display for Address {
     }
 }
 
+impl std::str::FromStr for Address {
+    type Err = ();
+
+    /// Parse a string representation of an Ethernet address.
+    fn from_str(s: &str) -> core::result::Result<Self, ()> {
+        let sep = if s.contains(':') { ':' } else { '-' };
+        let mut octets = [0u8; 6];
+        let mut parts = s.split(sep);
+        for octet in &mut octets {
+            let part = parts.next().ok_or(())?;
+            if part.is_empty() || part.len() > 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(());
+            }
+            *octet = u8::from_str_radix(part, 16).map_err(|_| ())?;
+        }
+        if parts.next().is_some() {
+            return Err(());
+        }
+        Ok(Address(octets))
+    }
+}
+
 /// A read/write wrapper around an Ethernet II frame buffer.
 #[derive(Debug, Clone)]
 pub struct Frame<T: AsRef<[u8]>> {

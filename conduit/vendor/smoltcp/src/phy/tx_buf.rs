@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use alloc::rc::Rc;
+use std::rc::Rc;
 use core::{ptr::NonNull, slice};
 use switch_frame::{ImmutableFrame, OwnedFrame, RawParts};
 
@@ -189,7 +189,7 @@ mod owner {
 #[cfg(not(feature = "dpdk"))]
 mod owner {
     use super::*;
-    use alloc::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
+    use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
     use core::{cell::Cell, mem::{offset_of, size_of}};
 
     #[derive(Default)]

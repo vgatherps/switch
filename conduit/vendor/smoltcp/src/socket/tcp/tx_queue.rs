@@ -1,6 +1,6 @@
 #![cfg_attr(test, allow(unsafe_code))]
 
-use alloc::{collections::VecDeque, vec::Vec};
+use std::{collections::VecDeque, vec::Vec};
 use core::cell::Cell;
 
 use crate::phy::{ImmutableFrame, TxSource, OwnedFrame};
@@ -317,7 +317,7 @@ impl TxQueue {
 mod tests {
     use super::*;
     use crate::phy::TxPool;
-    use alloc::rc::Rc;
+    use std::rc::Rc;
 
     fn queue(byte_cap: usize, room: usize) -> (TxQueue, Rc<TxPool>) {
         let alloc = TxPool::new(room);
