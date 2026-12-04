@@ -91,6 +91,7 @@ impl TcpSlot {
     ) -> Result<(), String> {
         let mut malformed = false;
         let mut error = None;
+        let mut send_error = None;
         while stack.tcp(&self.handle).can_recv() {
             let frame = stack
                 .tcp_mut(&self.handle)
@@ -106,13 +107,32 @@ impl TcpSlot {
             let result = self.framer.push(frame.payload(), |message| {
                 counts.received += 1;
                 if reply(message) {
-                    self.output.extend_from_slice(message);
                     counts.replies += 1;
+                    if self.output.is_empty()
+                        && send_error.is_none()
+                        && stack.tcp(&self.handle).can_send()
+                    {
+                        match stack.tcp_mut(&self.handle).send_slice(message) {
+                            Ok(n) if n == message.len() => return,
+                            Ok(n) => {
+                                self.output.extend_from_slice(&message[n..]);
+                                return;
+                            }
+                            Err(e) => {
+                                send_error = Some(format!("TCP send: {e:?}"));
+                                return;
+                            }
+                        }
+                    }
+                    self.output.extend_from_slice(message);
                 }
             });
             malformed = result.is_err();
         }
         if let Some(error) = error {
+            return Err(error);
+        }
+        if let Some(error) = send_error {
             return Err(error);
         }
         if malformed {
@@ -235,6 +255,27 @@ fn report(
     nic::print_eth_stats(port)
 }
 
+fn udp_send_or_flush(
+    stack: &mut Stack,
+    handle: &UdpHandle,
+    datagram: &UdpDatagram,
+    turns: &mut Turns,
+) -> Result<Result<(), UdpSendError>, String> {
+    match stack.udp_send(handle, Some(datagram.src()), datagram.payload()) {
+        Ok(()) => Ok(Ok(())),
+        Err(UdpSendError::WouldBlock) => {
+            turns.flush(stack)?;
+            match stack.udp_send(handle, Some(datagram.src()), datagram.payload()) {
+                Ok(()) => Ok(Ok(())),
+                Err(e @ (UdpSendError::WouldBlock | UdpSendError::NeighborPending)) => Ok(Err(e)),
+                Err(e) => Err(format!("UDP reply: {e:?}")),
+            }
+        }
+        Err(e @ UdpSendError::NeighborPending) => Ok(Err(e)),
+        Err(e) => Err(format!("UDP reply: {e:?}")),
+    }
+}
+
 fn udp_visit(
     stack: &mut Stack,
     slot: &mut UdpSlot,
@@ -243,18 +284,16 @@ fn udp_visit(
     turns: &mut Turns,
 ) -> Result<(), String> {
     if let Some(datagram) = &slot.pending {
-        match stack.udp_send(&slot.handle, Some(datagram.src()), datagram.payload()) {
+        match udp_send_or_flush(stack, &slot.handle, datagram, turns)? {
             Ok(()) => {
                 counts.replies += 1;
                 slot.pending = None;
                 slot.pending_error = None;
-                turns.flush(stack)?;
             }
-            Err(e @ (UdpSendError::WouldBlock | UdpSendError::NeighborPending)) => {
+            Err(e) => {
                 slot.pending_error = Some(e);
                 return Ok(());
             }
-            Err(e) => return Err(format!("UDP reply: {e:?}")),
         }
     }
     while let Some(mut datagram) = stack.udp_mut(&slot.handle).recv() {
@@ -269,17 +308,14 @@ fn udp_visit(
         if !reply(datagram.payload_mut()) {
             continue;
         }
-        match stack.udp_send(&slot.handle, Some(datagram.src()), datagram.payload()) {
-            Ok(()) => {}
-            Err(e @ (UdpSendError::WouldBlock | UdpSendError::NeighborPending)) => {
+        match udp_send_or_flush(stack, &slot.handle, &datagram, turns)? {
+            Ok(()) => counts.replies += 1,
+            Err(e) => {
                 slot.pending = Some(datagram);
                 slot.pending_error = Some(e);
                 return Ok(());
             }
-            Err(e) => return Err(format!("UDP reply: {e:?}")),
         }
-        counts.replies += 1;
-        turns.flush(stack)?;
     }
     Ok(())
 }
@@ -297,8 +333,8 @@ pub fn run(
     let mut tcp = Vec::new();
     let mut u = Counts::default();
     let mut t = Counts::default();
-    let stop =
-        || stopped() || (args.seconds != 0 && start.elapsed() >= Duration::from_secs(args.seconds));
+    let stop_at = (args.seconds != 0).then(|| start + Duration::from_secs(args.seconds));
+    let report_every = Duration::from_secs(args.report_seconds);
     let served = (|| {
         for &port in &args.udp_ports {
             let handle = stack
@@ -339,9 +375,13 @@ pub fn run(
             );
         }
         line("server", "ready");
-        let mut last_report = Instant::now();
-        while !stop() {
-            turns.turn(stack, clock)?;
+        let mut next_report = Instant::now() + report_every;
+        loop {
+            let now = Instant::now();
+            if stopped() || stop_at.is_some_and(|at| now >= at) {
+                break;
+            }
+            turns.receive(stack, clock)?;
             for slot in &mut udp {
                 udp_visit(stack, slot, &mut u, stamps, turns)?;
             }
@@ -349,9 +389,9 @@ pub fn run(
                 slot.visit(stack, &mut t, args.tcp_port.unwrap(), stamps)?;
             }
             turns.send(stack)?;
-            if last_report.elapsed() >= Duration::from_secs(args.report_seconds) {
+            if now >= next_report {
                 report(stack, turns, &udp, &tcp, &u, &t, port, stamps, false)?;
-                last_report = Instant::now();
+                next_report = now + report_every;
             }
         }
         Ok(())

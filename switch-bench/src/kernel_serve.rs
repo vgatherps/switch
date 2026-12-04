@@ -162,7 +162,7 @@ impl StreamEcho {
         self.fds.clear();
         self.fds.push(descriptor(self.listener.as_raw_fd(), if self.conns.len() < MAX_CONNS { libc::POLLIN } else { 0 }));
         for conn in &self.conns {
-            self.fds.push(descriptor(conn.fd(), libc::POLLIN | libc::POLLOUT));
+            self.fds.push(descriptor(conn.fd(), conn.poll_events()));
         }
         poll(&mut self.fds)?;
         // Reverse removal leaves the readiness indices of unvisited connections unchanged.
@@ -205,6 +205,27 @@ impl Connection {
             },
         }
     }
+    fn poll_events(&self) -> i16 {
+        match self {
+            Self::Tcp(tcp) => {
+                if tcp.next < tcp.end {
+                    libc::POLLOUT
+                } else {
+                    libc::POLLIN
+                }
+            }
+            Self::Ws(ws) => match ws.state.as_ref().expect("live websocket state") {
+                WsState::Start(_) | WsState::Handshake(_) => libc::POLLIN | libc::POLLOUT,
+                WsState::Open(_) => {
+                    if ws.flushing {
+                        libc::POLLOUT
+                    } else {
+                        libc::POLLIN
+                    }
+                }
+            },
+        }
+    }
     fn tick(&mut self, ready: i16) -> bool {
         match self {
             Self::Tcp(tcp) => tcp.tick(ready),
@@ -216,15 +237,22 @@ impl Connection {
 struct TcpEcho { stream: TcpStream, buffer: Box<[u8]>, next: usize, end: usize }
 impl TcpEcho {
     fn tick(&mut self, ready: i16) -> bool {
+        let mut just_read = false;
         if self.next == self.end && ready & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             match self.stream.read(&mut self.buffer) {
                 Ok(0) => return false,
-                Ok(n) => { self.next = 0; self.end = n; }
+                Ok(n) => {
+                    self.next = 0;
+                    self.end = n;
+                    just_read = true;
+                }
                 Err(e) if blocked(&e) => {},
                 Err(_) => return false,
             }
         }
-        if self.next < self.end && ready & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0 {
+        if self.next < self.end
+            && (just_read || ready & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0)
+        {
             match self.stream.write(&self.buffer[self.next..self.end]) {
                 Ok(0) => return false,
                 Ok(n) => self.next += n,
@@ -460,5 +488,24 @@ mod tests {
             assert_eq!(&payload[..8], &(n as u64).to_be_bytes());
             assert!(payload[8..].iter().all(|&byte| byte == n as u8));
         }
+    }
+
+    #[test]
+    fn idle_tcp_connection_polls_only_pollin() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _client = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let mut conn = Connection::Tcp(TcpEcho {
+            stream,
+            buffer: vec![0; 64].into_boxed_slice(),
+            next: 0,
+            end: 0,
+        });
+        assert_eq!(conn.poll_events(), libc::POLLIN);
+        if let Connection::Tcp(tcp) = &mut conn {
+            tcp.end = 10;
+        }
+        assert_eq!(conn.poll_events(), libc::POLLOUT);
     }
 }
