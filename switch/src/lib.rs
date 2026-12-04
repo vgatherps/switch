@@ -30,6 +30,35 @@ pub mod nic {
     pub use dpdk_smoltcp::{DEFAULT_NEIGHBOR_CAPACITY, Eal, Port, PortError};
     pub use switch_netconf::{Config, ConfigError, Device, EalConfig, Offloads, PathRule, PciDevice};
     pub use switch_open::{Link, OpenError, OpenReport, Opened, Sizing, offloads, open};
+
+    /// Sensible [`Sizing`] preset for a TCP-only workload of `max_sockets` sockets using
+    /// `socket` capacities on a card with `mtu`.
+    ///
+    /// Sets `rx_staging = 32`, `tx_pending = 32`, `neighbor_capacity = DEFAULT_NEIGHBOR_CAPACITY`,
+    /// and `frame_share = max_sockets * tcp::tx_mbuf_budget(socket, mtu)`.
+    pub fn tcp_sizing(max_sockets: usize, socket: &switch_net::tcp::Config, mtu: u16) -> Sizing {
+        Sizing {
+            frame_share: max_sockets.saturating_mul(switch_net::tcp::tx_mbuf_budget(socket, usize::from(mtu))),
+            max_sockets,
+            max_udp_sockets: 0,
+            rx_staging: 32,
+            tx_pending: 32,
+            neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
+        }
+    }
+
+    /// Sensible [`Sizing`] preset for a UDP workload of `max_udp_sockets` sockets with
+    /// `frame_share` TX buffers (and 1 TCP slot as required by `open`).
+    pub fn udp_sizing(max_udp_sockets: usize, frame_share: usize) -> Sizing {
+        Sizing {
+            frame_share,
+            max_sockets: 1,
+            max_udp_sockets,
+            rx_staging: 32,
+            tx_pending: 32,
+            neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
+        }
+    }
 }
 
 #[cfg(feature = "tls")]

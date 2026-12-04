@@ -2,9 +2,9 @@ TCP and UDP sockets for tasks, and the loop that moves their packets.
 
 The loop owns a [`Net`] and calls [`round`] on it to receive packets, run tasks and send what they queued. Tasks hold a [`NetHandle`], which opens sockets and hands out the frames they send.
 
-- [`Net`]: the network as the loop sees it. Made with [`Net::new`] from an opened card, or [`Net::remote`] from a session with the sharing daemon.
+- [`Net`]: the network as the loop sees it. Made with [`Net::new`] (using [`NetConfig::default`]) from an opened card, or [`Net::remote`] (using [`RemoteConfig::default`] or [`RemoteConfig::for_tcp`]) from a session with the sharing daemon; tear either down with [`Net::close`].
 - [`round`] and [`Clock`]: one trip through the loop, and the monotonic clock that produces matching stack `Instant`s and nanosecond ticks.
-- [`NetHandle`]: `tcp_connect`, `tcp_listen`, `udp_bind` and `tx_frame`, for tasks.
+- [`NetHandle`]: `tcp_connect` (`local.port == 0` picks an unused ephemeral port automatically), `tcp_listen`, `udp_bind`, `tx_frame`, and non-blocking `try_tx_frame`, for tasks.
 - [`TcpListener`]: a listening TCP port; `accept` returns its connections.
 - [`TcpStream`], with its halves [`TcpRx`] and [`TcpTx`]: an open TCP connection.
 - [`UdpSocket`], with [`UdpRx`] and [`UdpTx`]: a bound UDP port.

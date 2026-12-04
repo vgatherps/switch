@@ -20,24 +20,94 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
+use std::time::Duration;
+
 pub use dpdk_smoltcp::smoltcp::phy::{ImmutableFrame, OwnedFrame};
 /// TCP socket configuration and protocol types. See [`TcpStream`] for TCP timer behavior.
 pub use dpdk_smoltcp::smoltcp::socket::tcp;
 pub use dpdk_smoltcp::smoltcp::time::Instant;
 pub use dpdk_smoltcp::smoltcp::wire::{IpEndpoint, IpListenEndpoint, Ipv4Address};
-pub use dpdk_smoltcp::{Sent, Stack, StackError, Turn, UdpConfig, UdpSocketStats};
+pub use dpdk_smoltcp::{PortError, Sent, Stack, StackError, Turn, UdpConfig, UdpSocketStats};
 use dpdk_smoltcp::{AddTcpError, AddUdpError, ReadySide, TcpHandle, TcpReadyKey, UdpHandle, UdpReadyKey, UdpSendError, UdpSendFrameError};
 use switch_runtime::StoredWaker;
 use remote::Remote;
+
+/// Default [`NetConfig::ingress_budget`].
+pub const DEFAULT_INGRESS_BUDGET: usize = 32;
+/// Default [`RemoteConfig::tx_frames`].
+pub const DEFAULT_TX_FRAMES: usize = 64;
+
+/// RFC 6335 dynamic/private ephemeral port range (`49152..=65535`).
+pub(crate) const EPHEMERAL_START: u16 = 49152;
+pub(crate) const EPHEMERAL_COUNT: usize = 16384;
 
 /// Settings for [`Net::remote`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteConfig {
     /// Number of buffers in the Net's own pool for [`NetHandle::tx_frame`], each
-    /// [`Session::frame_capacity`](switch_junction::session::Session::frame_capacity) bytes. There
-    /// is no default. A sent frame returns to the pool as soon as `try_send` or `UdpTx::send`
-    /// copies it, so the pool only needs to cover frames tasks hold at once.
+    /// [`Session::frame_capacity`](switch_junction::session::Session::frame_capacity) bytes.
+    /// Defaults to [`DEFAULT_TX_FRAMES`] (64); use [`RemoteConfig::for_tcp`] to size for a TCP
+    /// socket configuration. A sent frame returns to the pool as soon as `try_send` or
+    /// `UdpTx::send` copies it, so the pool only needs to cover frames tasks hold at once.
     pub tx_frames: usize,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self { tx_frames: DEFAULT_TX_FRAMES }
+    }
+}
+
+impl RemoteConfig {
+    /// Sizes the remote TX frame pool for one TCP socket configuration at `mtu`.
+    pub fn for_tcp(socket: &tcp::Config, mtu: usize) -> Self {
+        Self { tx_frames: tcp::tx_mbuf_budget(socket, mtu) }
+    }
+}
+
+/// Error from [`Net::close`].
+pub enum CloseError {
+    /// A [`NetHandle`], socket half, or unfinished opening future is still alive; the `Net`
+    /// comes back untouched.
+    InUse(Net),
+    /// Owning the card: closing the DPDK port failed.
+    Port(PortError),
+    /// Sharing a card: polling the daemon session failed before close completed.
+    HostLost(switch_junction::session::Lost),
+    /// Sharing a card: the daemon did not confirm session close within the timeout.
+    Timeout,
+}
+
+impl std::fmt::Debug for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse(_) => f.write_str("InUse(Net)"),
+            Self::Port(error) => f.debug_tuple("Port").field(error).finish(),
+            Self::HostLost(error) => f.debug_tuple("HostLost").field(error).finish(),
+            Self::Timeout => f.write_str("Timeout"),
+        }
+    }
+}
+
+impl std::fmt::Display for CloseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse(_) => f.write_str("a socket or handle outlived the tasks"),
+            Self::Port(error) => write!(f, "port close: {error}"),
+            Self::HostLost(error) => write!(f, "finish session: {error}"),
+            Self::Timeout => f.write_str("session finish timed out"),
+        }
+    }
+}
+
+impl std::error::Error for CloseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Port(error) => Some(error),
+            Self::HostLost(error) => Some(error),
+            Self::InUse(_) | Self::Timeout => None,
+        }
+    }
 }
 
 /// Error from [`Net::receive`] and [`Net::send`]. `Display` prints the inner error; `source`
@@ -77,9 +147,15 @@ impl std::error::Error for TurnError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetConfig {
     /// The most received packets one [`Net::receive`] processes ([`Stack::receive`]'s
-    /// `ingress_budget`). Packets left over are reported in `Turn::rx_staged`. There is no
-    /// default.
+    /// `ingress_budget`). Packets left over are reported in `Turn::rx_staged`. Defaults to
+    /// [`DEFAULT_INGRESS_BUDGET`] (32).
     pub ingress_budget: usize,
+}
+
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self { ingress_budget: DEFAULT_INGRESS_BUDGET }
+    }
 }
 
 type Shared = Rc<RefCell<Inner>>;
@@ -142,6 +218,8 @@ struct Local {
     tx_handed: usize,
     /// `Stack::tx_burst`: from this many `tx_handed` on, each handed frame requests a turn.
     tx_burst: usize,
+    /// Rotating cursor in `49152..=65535` for `local.port == 0` in `tcp_connect`.
+    next_ephemeral: u16,
 }
 
 impl Local {
@@ -154,6 +232,43 @@ impl Local {
         if self.tx_handed >= self.tx_burst {
             switch_runtime::request_turn();
         }
+    }
+
+    fn alloc_ephemeral(&mut self) -> u16 {
+        let port = self.next_ephemeral;
+        self.next_ephemeral = if port == u16::MAX { EPHEMERAL_START } else { port + 1 };
+        port
+    }
+
+    fn open_tcp(
+        &mut self,
+        config: tcp::Config,
+        start: impl FnOnce(&mut Self, &TcpHandle) -> Result<(), Error>,
+    ) -> Result<u32, Error> {
+        let handle = self.stack.add_tcp(config).map_err(Error::from)?;
+        if let Err(error) = start(self, &handle) {
+            self.stack.remove_tcp(handle);
+            return Err(error);
+        }
+        let key = self.stack.tcp_ready_key(&handle);
+        Ok(self.insert(Socket::Tcp(handle, key)))
+    }
+
+    fn connect_tcp(&mut self, config: tcp::Config, remote: IpEndpoint, local: IpListenEndpoint) -> Result<u32, Error> {
+        self.open_tcp(config, |this, handle| {
+            if local.port != 0 {
+                return this.stack.connect(handle, remote, local).map_err(Error::from);
+            }
+            for _ in 0..EPHEMERAL_COUNT {
+                let port = this.alloc_ephemeral();
+                match this.stack.connect(handle, remote, IpListenEndpoint { addr: local.addr, port }) {
+                    Ok(()) => return Ok(()),
+                    Err(tcp::ConnectError::AddressInUse) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(Error::PortInUse)
+        })
     }
 
     fn insert(&mut self, socket: Socket) -> u32 {
@@ -320,6 +435,55 @@ impl Inner {
                 stack.abort(handle);
             }
             Self::Remote(remote) => remote.abort(index),
+        }
+    }
+
+    fn tcp_recv(&mut self, index: u32) -> Option<Result<TcpFrame, Error>> {
+        match self {
+            Self::Remote(remote) => remote.recv(index),
+            Self::Local(local) => {
+                let (stack, handle) = local.tcp(index);
+                // `tcp_mut` marks the socket for egress; take it only to pop.
+                if !tcp_recv_ready(stack.tcp(handle)) {
+                    return None;
+                }
+                let socket = stack.tcp_mut(handle);
+                match socket.recv() {
+                    Ok(None) => None,
+                    Ok(Some(frame)) => Some(Ok(TcpFrame::local(frame))),
+                    // a FIN followed by the peer's reset ends in the reset: every caller sees the
+                    // connection's death, not a clean end of the stream
+                    Err(tcp::RecvError::Finished) if socket.reset_by_peer() => Some(Err(Error::InvalidState)),
+                    Err(error) => Some(Err(error.into())),
+                }
+            }
+        }
+    }
+
+    fn tcp_room(&mut self, index: u32, len: usize) -> Option<Result<(), Error>> {
+        match self {
+            Self::Remote(remote) => remote.room(index, len),
+            Self::Local(local) => {
+                let (stack, handle) = local.tcp(index);
+                let socket = stack.tcp(handle);
+                if len > socket.send_capacity() {
+                    Some(Err(Error::TooLarge))
+                } else if !socket.may_send() {
+                    Some(Err(Error::InvalidState))
+                } else {
+                    tcp_room_ready(socket, len).then_some(Ok(()))
+                }
+            }
+        }
+    }
+
+    fn tcp_delivered(&mut self, index: u32) -> Option<()> {
+        match self {
+            Self::Remote(remote) => remote.delivered(index),
+            Self::Local(local) => {
+                let (stack, handle) = local.tcp(index);
+                delivered(stack.tcp(handle).state()).then_some(())
+            }
         }
     }
 }
@@ -490,6 +654,7 @@ impl Net {
             ingress_budget: config.ingress_budget,
             tx_handed: 0,
             tx_burst,
+            next_ephemeral: EPHEMERAL_START,
         };
         Net { shared: Rc::new(RefCell::new(Inner::Local(inner))) }
     }
@@ -508,8 +673,8 @@ impl Net {
         Net { shared: Rc::new(RefCell::new(Inner::Remote(Remote::new(session, config)))) }
     }
 
-    /// A new handle for tasks. A live handle keeps [`Net::into_stack`] and
-    /// [`Net::into_session`] from succeeding.
+    /// A new handle for tasks. A live handle keeps [`Net::into_stack`],
+    /// [`Net::into_session`], and [`Net::close`] from succeeding.
     pub fn handle(&self) -> NetHandle {
         NetHandle { shared: self.shared.clone() }
     }
@@ -539,19 +704,19 @@ impl Net {
     /// If a panic unwinds out of `receive`, drop the `Net`.
     #[inline]
     pub fn receive(&mut self, now: Instant) -> Result<Turn, TurnError> {
-        let mut inner = self.shared.borrow_mut();
-        let Inner::Local(Local { stack, entries, frame_waiters, ingress_budget, .. }) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.receive().map_err(TurnError::HostLost);
-        };
-        let turn = stack.receive(now, *ingress_budget);
-        if let Some(token) = stack.pop_fired() {
-            wake_fired(stack, entries, token);
+        match &mut *self.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.receive().map_err(TurnError::HostLost),
+            Inner::Local(Local { stack, entries, frame_waiters, ingress_budget, .. }) => {
+                let turn = stack.receive(now, *ingress_budget);
+                if let Some(token) = stack.pop_fired() {
+                    wake_fired(stack, entries, token);
+                }
+                if !frame_waiters.is_empty() {
+                    wake_frame_waiters(stack, frame_waiters);
+                }
+                turn.map_err(TurnError::Stack)
+            }
         }
-        if !frame_waiters.is_empty() {
-            wake_frame_waiters(stack, frame_waiters);
-        }
-        turn.map_err(TurnError::Stack)
     }
 
     /// The send step: attempts to transmit queued data and flush pending packets.
@@ -619,6 +784,42 @@ impl Net {
                 inner => Err(Net { shared: Rc::new(RefCell::new(inner)) }),
             },
             Err(shared) => Err(Net { shared }),
+        }
+    }
+
+    /// Gracefully tears down the `Net` for either backend once every task, handle, and socket
+    /// has been dropped (`runtime.shutdown()`).
+    ///
+    /// - **Owning the card:** flushes queued TX packets and closes the DPDK port via
+    ///   [`Port::try_close`](dpdk_smoltcp::Port::try_close).
+    /// - **Sharing a card:** drives [`Session::finish`](switch_junction::session::Session::finish)
+    ///   and [`Session::poll`](switch_junction::session::Session::poll) until the daemon confirms
+    ///   session close or `timeout` elapses.
+    ///
+    /// Returns [`CloseError::InUse`] with this `Net` untouched if any [`NetHandle`], socket half,
+    /// or opening future is still alive.
+    pub fn close(self, timeout: Duration) -> Result<(), CloseError> {
+        let cell = Rc::try_unwrap(self.shared).map_err(|shared| CloseError::InUse(Net { shared }))?;
+        match cell.into_inner() {
+            Inner::Local(mut local) => {
+                let _ = local.stack.send();
+                local.stack.into_port().try_close().map_err(|(_, error)| CloseError::Port(error))
+            }
+            Inner::Remote(mut remote) => {
+                let deadline = std::time::Instant::now() + timeout;
+                while !remote.session.closed() {
+                    let _ = remote.session.finish();
+                    remote.session.poll(|_, _| {}, |_, _, _| {}).map_err(CloseError::HostLost)?;
+                    if remote.session.closed() {
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CloseError::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -848,9 +1049,9 @@ impl NetHandle {
     /// another way. Other errors: `SocketsFull`, `PortInUse`, `Unaddressable`, `InvalidState`,
     /// and when sharing a card `InvalidConfig` and `HostLost`.
     ///
-    /// `local.port` must be nonzero: there is no ephemeral port allocator. `local.addr: None`
-    /// uses any of the Net's addresses. A port of 0 on either side, an unspecified remote
-    /// address or a local address the Net does not own gives `Unaddressable`.
+    /// `local.port == 0` picks an unused ephemeral port automatically from `49152..=65535`.
+    /// `local.addr: None` uses any of the Net's addresses. A remote port of 0, an unspecified
+    /// remote address, or a local address the Net does not own gives `Unaddressable`.
     ///
     /// # Panics
     ///
@@ -862,22 +1063,11 @@ impl NetHandle {
         remote: IpEndpoint,
         local: IpListenEndpoint,
     ) -> Connecting {
-        let index = {
-            let mut inner = self.shared.borrow_mut();
-            match &mut *inner {
-                Inner::Remote(backend) => Some(backend.connect(config, remote, local)),
-                Inner::Local(_) => None,
-            }
+        let index = match &mut *self.shared.borrow_mut() {
+            Inner::Remote(backend) => backend.connect(config, remote, local),
+            Inner::Local(local_net) => local_net.connect_tcp(config, remote, local),
         };
-        if let Some(index) = index {
-            return Connecting { opening: Some(index.map(|index| self.opening(index))), parked: false };
-        }
-        Connecting {
-            opening: Some(self.open_tcp(config, |stack, handle| {
-                stack.connect(handle, remote, local).map_err(Error::from)
-            })),
-            parked: false,
-        }
+        Connecting { opening: Some(index.map(|index| self.opening(index))), parked: false }
     }
 
     /// Opens `backlog` TCP sockets listening on `local`, whose connections
@@ -917,33 +1107,12 @@ impl NetHandle {
 
     /// One TCP socket listening on `local`.
     fn open_listening(&self, config: tcp::Config, local: IpListenEndpoint) -> Result<Opening, Error> {
-        let index = {
-            let mut inner = self.shared.borrow_mut();
-            match &mut *inner {
-                Inner::Remote(remote) => Some(remote.accept(config, local)),
-                Inner::Local(_) => None,
+        let index = match &mut *self.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.accept(config, local),
+            Inner::Local(local_net) => {
+                local_net.open_tcp(config, |this, handle| this.stack.listen(handle, local).map_err(Error::from))
             }
-        };
-        if let Some(index) = index {
-            return index.map(|index| self.opening(index));
-        }
-        self.open_tcp(config, |stack, handle| stack.listen(handle, local).map_err(Error::from))
-    }
-
-    fn open_tcp(
-        &self,
-        config: tcp::Config,
-        start: impl FnOnce(&mut Stack, &TcpHandle) -> Result<(), Error>,
-    ) -> Result<Opening, Error> {
-        let mut inner = self.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else { unreachable!() };
-        let handle = inner.stack.add_tcp(config).map_err(Error::from)?;
-        if let Err(error) = start(&mut inner.stack, &handle) {
-            inner.stack.remove_tcp(handle);
-            return Err(error);
-        }
-        let key = inner.stack.tcp_ready_key(&handle);
-        let index = inner.insert(Socket::Tcp(handle, key));
+        }?;
         Ok(self.opening(index))
     }
 
@@ -989,6 +1158,12 @@ impl NetHandle {
             Inner::Local(local) => local.frame_capacity,
             Inner::Remote(remote) => remote.frame_capacity(),
         }
+    }
+
+    /// Non-blocking [`tx_frame`](Self::tx_frame): returns an empty frame immediately if one is
+    /// free in the pool, or `None` if the pool is empty.
+    pub fn try_tx_frame(&self) -> Option<OwnedFrame> {
+        self.shared.borrow_mut().try_tx_frame()
     }
 
     /// Waits for an empty frame to fill and send: write through `as_mut()`, `truncate` to the
@@ -1120,18 +1295,19 @@ impl Future for Connecting {
         let half = &opening.rx.0;
         let index = half.index;
         let state = poll_op(&half.shared, index, Interest::Connect, &mut this.parked, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.opened(index, false);
-            };
-            let (stack, handle) = inner.tcp(index);
-            let socket = stack.tcp(handle);
-            match socket.state() {
-                state if connecting(state) => None,
-                tcp::State::Closed => {
-                    Some(Err(if socket.reset_by_peer() { Error::Refused } else { Error::Closed }))
+            match inner {
+                Inner::Remote(remote) => remote.opened(index, false),
+                Inner::Local(local) => {
+                    let (stack, handle) = local.tcp(index);
+                    let socket = stack.tcp(handle);
+                    match socket.state() {
+                        state if connecting(state) => None,
+                        tcp::State::Closed => {
+                            Some(Err(if socket.reset_by_peer() { Error::Refused } else { Error::Closed }))
+                        }
+                        _ => Some(Ok(socket.max_segment_payload())),
+                    }
                 }
-                _ => Some(Ok(socket.max_segment_payload())),
             }
         });
         state.map(|result| {
@@ -1352,6 +1528,11 @@ impl TcpStream {
     pub fn recv(&mut self) -> Recv<'_> {
         self.rx.recv()
     }
+
+    /// [`TcpRx::try_recv`].
+    pub fn try_recv(&mut self) -> Result<Option<TcpFrame>, Error> {
+        self.rx.try_recv()
+    }
 }
 
 /// The receive half of a TCP stream.
@@ -1370,6 +1551,17 @@ impl TcpRx {
     pub fn recv(&mut self) -> Recv<'_> {
         Recv { rx: self, parked: false }
     }
+
+    /// Non-blocking [`recv`](Self::recv): pops the next in-order [`TcpFrame`] if already queued,
+    /// returning `Ok(None)` if no data or end-of-stream is ready yet. Returns `Err(Error::Finished)`
+    /// or `Err(Error::InvalidState)` under the same conditions as `recv`.
+    pub fn try_recv(&mut self) -> Result<Option<TcpFrame>, Error> {
+        match self.0.shared.borrow_mut().tcp_recv(self.0.index) {
+            Some(Ok(frame)) => Ok(Some(frame)),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Future from [`TcpRx::recv`]; resolves to `Result<TcpFrame, Error>`.
@@ -1386,24 +1578,7 @@ impl Future for Recv<'_> {
         let half = &this.rx.0;
         let index = half.index;
         poll_op(&half.shared, index, Interest::TcpRecv, &mut this.parked, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.recv(index);
-            };
-            let (stack, handle) = inner.tcp(index);
-            // `tcp_mut` marks the socket for egress; take it only to pop.
-            if !tcp_recv_ready(stack.tcp(handle)) {
-                return None;
-            }
-            let socket = stack.tcp_mut(handle);
-            match socket.recv() {
-                Ok(None) => None,
-                Ok(Some(frame)) => Some(Ok(TcpFrame::local(frame))),
-                // a FIN followed by the peer's reset ends in the reset: every caller sees the
-                // connection's death, not a clean end of the stream
-                Err(tcp::RecvError::Finished) if socket.reset_by_peer() => Some(Err(Error::InvalidState)),
-                Err(error) => Some(Err(error.into())),
-            }
+            inner.tcp_recv(index)
         })
     }
 }
@@ -1437,6 +1612,19 @@ impl TcpTx {
         Room { tx: self, len, parked: false }
     }
 
+    /// Non-blocking [`room`](Self::room): returns `Poll::Ready(Ok(()))` if a frame of `len` bytes
+    /// fits right now, `Poll::Ready(Err(_))` on `TooLarge`/`InvalidState`, or `Poll::Pending` if
+    /// sending would currently wait for capacity.
+    pub fn try_room(&self, len: usize) -> Poll<Result<(), Error>> {
+        if u32::try_from(len).is_err() {
+            return Poll::Ready(Err(Error::TooLarge));
+        }
+        match self.0.shared.borrow_mut().tcp_room(self.0.index, len) {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        }
+    }
+
     /// Queues `frame` without waiting; [`Net::send`] attempts to transmit queued data.
     ///
     /// Errors, checked in this order, each returning the same frame: `Foreign` (not from this
@@ -1455,15 +1643,15 @@ impl TcpTx {
     /// When sharing a card, bytes are copied into the send ring and the frame returns to its
     /// pool at once. The daemon copies them into its frame pool, possibly through its backlog first.
     pub fn try_send(&mut self, frame: ImmutableFrame) -> Result<(), (ImmutableFrame, Error)> {
-        let mut inner = self.0.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.send_tcp(self.0.index, frame);
-        };
-        let (stack, handle) = inner.tcp(self.0.index);
-        stack.tcp_send_frame(handle, frame).map_err(|(frame, error)| (frame, error.into()))?;
-        inner.handed_over();
-        Ok(())
+        match &mut *self.0.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.send_tcp(self.0.index, frame),
+            Inner::Local(local) => {
+                let (stack, handle) = local.tcp(self.0.index);
+                stack.tcp_send_frame(handle, frame).map_err(|(frame, error)| (frame, error.into()))?;
+                local.handed_over();
+                Ok(())
+            }
+        }
     }
 
     /// Queues `frame`, awaiting [`room`](Self::room) and retrying whenever [`try_send`](Self::try_send)
@@ -1488,13 +1676,13 @@ impl TcpTx {
     /// The largest `len` [`room`](TcpTx::room) accepts. When owning the card: the socket's
     /// `tcp::Config::tx_capacity`. When sharing a card: the session's largest record minus 16 bytes.
     pub fn send_capacity(&self) -> usize {
-        let mut inner = self.0.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.send_capacity();
-        };
-        let (stack, handle) = inner.tcp(self.0.index);
-        stack.tcp(handle).send_capacity()
+        match &mut *self.0.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.send_capacity(),
+            Inner::Local(local) => {
+                let (stack, handle) = local.tcp(self.0.index);
+                stack.tcp(handle).send_capacity()
+            }
+        }
     }
 
     /// The connection's maximum segment payload, read when the stream was handed to the task.
@@ -1515,14 +1703,13 @@ impl TcpTx {
     /// [`try_send`](TcpTx::try_send) return `InvalidState` from now on. Calling it again does
     /// nothing.
     pub fn shutdown(&mut self) {
-        let mut inner = self.0.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            remote.shutdown(self.0.index);
-            return;
-        };
-        let (stack, handle) = inner.tcp(self.0.index);
-        stack.close(handle);
+        match &mut *self.0.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.shutdown(self.0.index),
+            Inner::Local(local) => {
+                let (stack, handle) = local.tcp(self.0.index);
+                stack.close(handle);
+            }
+        }
     }
 
     /// Waits until the peer has acknowledged every byte and the FIN after
@@ -1531,6 +1718,12 @@ impl TcpTx {
     /// unsent: tearing down an owned network stack earlier loses them.
     pub fn delivered(&mut self) -> Delivered<'_> {
         Delivered { tx: self, parked: false }
+    }
+
+    /// Non-blocking [`delivered`](Self::delivered): returns `true` if every byte and FIN has been
+    /// acknowledged or the connection closed.
+    pub fn is_delivered(&self) -> bool {
+        self.0.shared.borrow_mut().tcp_delivered(self.0.index).is_some()
     }
 }
 
@@ -1548,12 +1741,7 @@ impl Future for Delivered<'_> {
         let half = &this.tx.0;
         let index = half.index;
         poll_op(&half.shared, index, Interest::TcpDelivered, &mut this.parked, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.delivered(index);
-            };
-            let (stack, handle) = inner.tcp(index);
-            delivered(stack.tcp(handle).state()).then_some(())
+            inner.tcp_delivered(index)
         })
     }
 }
@@ -1584,20 +1772,7 @@ impl Future for Room<'_> {
             return Poll::Ready(Err(Error::TooLarge));
         };
         poll_op(&half.shared, index, Interest::TcpRoom(interest), &mut this.parked, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.room(index, len);
-            };
-            let (stack, handle) = inner.tcp(index);
-            let socket = stack.tcp(handle);
-            let capacity = socket.send_capacity();
-            if len > capacity {
-                Some(Err(Error::TooLarge))
-            } else if !socket.may_send() {
-                Some(Err(Error::InvalidState))
-            } else {
-                tcp_room_ready(socket, len).then_some(Ok(()))
-            }
+            inner.tcp_room(index, len)
         })
     }
 }
@@ -1730,15 +1905,15 @@ impl UdpTx {
     /// into the daemon's frame pool. The daemon drops a datagram it cannot route, resolve or
     /// address without reporting it.
     pub fn send(&mut self, to: Option<IpEndpoint>, frame: ImmutableFrame) -> Result<(), (ImmutableFrame, Error)> {
-        let mut inner = self.0.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.send_udp(self.0.index, to, frame);
-        };
-        let (stack, handle) = inner.udp(self.0.index);
-        stack.udp_send_frame(handle, to, frame).map_err(|(frame, error)| (frame, error.into()))?;
-        inner.handed_over();
-        Ok(())
+        match &mut *self.0.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.send_udp(self.0.index, to, frame),
+            Inner::Local(local) => {
+                let (stack, handle) = local.udp(self.0.index);
+                stack.udp_send_frame(handle, to, frame).map_err(|(frame, error)| (frame, error.into()))?;
+                local.handed_over();
+                Ok(())
+            }
+        }
     }
 
     /// The socket's receive drop counters; `rx_dropped_full` counts datagrams dropped because
@@ -1747,13 +1922,13 @@ impl UdpTx {
     /// `rx_queue` itself and this always returns zeros. Borrows the whole `Net`: keep it off a
     /// hot path.
     pub fn stats(&self) -> UdpSocketStats {
-        let mut inner = self.0.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.stats(self.0.index);
-        };
-        let (stack, handle) = inner.udp(self.0.index);
-        stack.udp(handle).stats()
+        match &mut *self.0.shared.borrow_mut() {
+            Inner::Remote(remote) => remote.stats(self.0.index),
+            Inner::Local(local) => {
+                let (stack, handle) = local.udp(self.0.index);
+                stack.udp(handle).stats()
+            }
+        }
     }
 }
 
@@ -1771,12 +1946,13 @@ impl Future for UdpRecv<'_> {
         let half = &this.rx.0;
         let index = half.index;
         poll_op(&half.shared, index, Interest::UdpRecv, &mut this.parked, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.recv_udp(index);
-            };
-            let (stack, handle) = inner.udp(index);
-            stack.udp_mut(handle).recv().map(Datagram::local)
+            match inner {
+                Inner::Remote(remote) => remote.recv_udp(index),
+                Inner::Local(local) => {
+                    let (stack, handle) = local.udp(index);
+                    stack.udp_mut(handle).recv().map(Datagram::local)
+                }
+            }
         })
     }
 }

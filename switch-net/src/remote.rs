@@ -65,12 +65,14 @@ pub(super) struct Remote {
     lost: bool,
     full: bool,
     sent: usize,
+    next_ephemeral: u16,
 }
 
 impl Remote {
     pub fn new(session: Session, config: RemoteConfig) -> Self {
         let slots = session.max_sockets();
         let pool = FramePool::new(config.tx_frames, session.frame_capacity());
+        let seed = (std::process::id() as u16).wrapping_mul(251) % (crate::EPHEMERAL_COUNT as u16);
         Self {
             session,
             entries: (0..slots).map(|_| Entry::new(SocketId { slot: 0, generation: 0 })).collect(),
@@ -84,7 +86,14 @@ impl Remote {
             lost: false,
             full: false,
             sent: 0,
+            next_ephemeral: crate::EPHEMERAL_START + seed,
         }
+    }
+
+    fn alloc_ephemeral(&mut self) -> u16 {
+        let port = self.next_ephemeral;
+        self.next_ephemeral = if port == u16::MAX { crate::EPHEMERAL_START } else { port + 1 };
+        port
     }
 
     pub fn frame_capacity(&self) -> usize {
@@ -117,8 +126,11 @@ impl Remote {
         &mut self.entries[index as usize]
     }
 
-    pub fn connect(&mut self, config: tcp::Config, remote: IpEndpoint, local: IpListenEndpoint) -> Result<u32, Error> {
+    pub fn connect(&mut self, config: tcp::Config, remote: IpEndpoint, mut local: IpListenEndpoint) -> Result<u32, Error> {
         if self.lost { return Err(Error::HostLost); }
+        if local.port == 0 {
+            local.port = self.alloc_ephemeral();
+        }
         let id = self.session.connect_tcp(tcp_config(config)?, endpoint(remote), listen(local)).map_err(open_error)?;
         Ok(self.insert(id))
     }

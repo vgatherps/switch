@@ -15,7 +15,7 @@
 
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::Duration;
 
 use switch::Runtime;
 use switch::junction::session::Session;
@@ -26,13 +26,11 @@ const IDLE_SLEEP: Duration = Duration::from_millis(1);
 const LIMIT: Duration = Duration::from_secs(30);
 /// Socket slots this session asks the daemon for.
 const MAX_SOCKETS: u16 = 1;
-/// There is no ephemeral port allocator; the local port must be nonzero.
-const LOCAL_PORT: u16 = 40000;
 
 /// Runs the conversation and returns its result through the task's `JoinHandle`.
 #[switch::task]
 async fn talk(handle: NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
-    let local = IpListenEndpoint { addr: None, port: LOCAL_PORT };
+    let local = IpListenEndpoint { addr: None, port: 0 };
     let stream = handle.tcp_connect(socket, server, local).await?;
     let (mut rx, mut tx) = stream.split();
 
@@ -80,7 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("connect {control}: {error}"))?;
     // The daemon's MTU: its frame capacity plus 28 bytes of IP and UDP headers.
     let mtu = session.frame_capacity() as usize + 28;
-    let mut net = Net::remote(session, RemoteConfig { tx_frames: tcp::tx_mbuf_budget(&socket, mtu) });
+    let mut net = Net::remote(session, RemoteConfig::for_tcp(&socket, mtu));
 
     let clock = Clock::new();
     let mut rt = Runtime::new(clock.ns());
@@ -105,19 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     rt.shutdown();
-    let mut session = net.into_session().map_err(|_net| "a socket or handle outlived the task")?;
-    let deadline = WallInstant::now() + Duration::from_secs(10);
-    while !session.closed() {
-        // Until the end of the session can be sent, `finish` fails: poll and try again.
-        let _ = session.finish();
-        if let Err(error) = session.poll(|_, _| {}, |_, _, _| {}) {
-            return result.and(Err(format!("finish session: {error}").into()));
-        }
-        if WallInstant::now() >= deadline {
-            return result.and(Err("session finish timed out".into()));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    net.close(Duration::from_secs(10))?;
     println!("session finished");
     result
 }

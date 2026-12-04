@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use switch::net::{Clock, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, tcp, within};
-use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
+use switch::nic::{Config, open, tcp_sizing};
 use switch::tls::rustls::pki_types::{CertificateDer, pem::PemObject};
 use switch::tls::rustls::{ClientConfig, RootCertStore};
 use switch::tls::tls13_config;
@@ -52,7 +52,7 @@ async fn read_feed(
     feed: Feed,
 ) -> Result<(), String> {
     let connecting = async {
-        let local = IpListenEndpoint { addr: None, port: 40000 };
+        let local = IpListenEndpoint { addr: None, port: 0 };
         let stream = handle
             .tcp_connect(socket, server, local)
             .await
@@ -133,20 +133,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_capacity: BUFFER,
         mss_cap: Some(config.path_mtu(*server.ip()) - 40),
     };
-    let sizing = Sizing {
-        frame_share: tcp::tx_mbuf_budget(&socket, usize::from(config.mtu)),
-        max_sockets: 1,
-        max_udp_sockets: 0,
-        rx_staging: 32,
-        tx_pending: 32,
-        neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
-    };
+    let sizing = tcp_sizing(1, &socket, config.mtu);
     let clock = Clock::new();
     // SAFETY: this thread alone uses the card, and `_eal` lives until it is closed.
     let opened = unsafe { open(&config, &sizing, None, &mut || clock.now()) }?;
     println!("{}", opened.report);
     let _eal = opened.eal;
-    let mut net = Net::new(opened.stack, NetConfig { ingress_budget: 32 });
+    let mut net = Net::new(opened.stack, NetConfig::default());
     let mut runtime = Runtime::new(clock.ns());
     let spawner = runtime.spawner();
     let mut job = spawner.spawn_join(read_feed(
@@ -170,13 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     runtime.shutdown();
-    let stack = net
-        .into_stack()
-        .map_err(|_| "a task still owns a socket or handle")?;
-    stack
-        .into_port()
-        .try_close()
-        .map_err(|(_, error)| format!("port close: {error}"))?;
+    net.close(WAIT)?;
     result
 }
 ```
@@ -186,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Limits and timeouts:** `WAIT` caps every phase that depends on the server (TCP connect + TLS handshake + upgrade, each update, and the close handshake) via [`within`](crate::guide::timeouts). `LIMITS` accepts messages up to 64 KiB where `Limits::default()` allows 64 MiB. During close, the feed keeps sending updates until it sees our close frame, and the `while ws.recv().await?.is_some() {}` loop drains past them ([WebSocket](crate::guide::websocket)).
 - **Blocking setup before `open`:** DNS resolution (`to_socket_addrs`) and loading PEM trust roots into [`tls13_config`](crate::tls::tls13_config) both use the kernel and run before the card is opened ([Your first network program](crate::guide::first_connection)).
 - **Opening the card:** The server is on the internet, so the config file must name a `gateway`; [`open`](crate::nic::open) fails if the gateway does not answer ARP within three seconds.
-- **Clock, loop, and shutdown:** One [`Clock`](crate::net::Clock) feeds `open`, `Runtime::new(clock.ns())`, and every [`round`](crate::net::round). The [loop](crate::guide::drive_loop) sleeps 1 ms after an idle round (without the sleep it busy-polls) and polls the task's result with [`JoinHandle::try_take`](crate::JoinHandle::try_take). It needs no outer time limit because every wait in `read_feed` is bounded by `within`. When the task ends or a round fails, the program [shuts down](crate::guide::shutdown) in order: `runtime.shutdown()`, `net.into_stack()`, and `try_close()`.
+- **Clock, loop, and shutdown:** One [`Clock`](crate::net::Clock) feeds `open`, `Runtime::new(clock.ns())`, and every [`round`](crate::net::round). The [loop](crate::guide::drive_loop) sleeps 1 ms after an idle round (without the sleep it busy-polls) and polls the task's result with [`JoinHandle::try_take`](crate::JoinHandle::try_take). It needs no outer time limit because every wait in `read_feed` is bounded by `within`. When the task ends or a round fails, the program [shuts down](crate::guide::shutdown) in order: `runtime.shutdown()`, then `net.close(WAIT)`.
 
 ## Running it
 
