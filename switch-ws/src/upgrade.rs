@@ -87,8 +87,8 @@ pub(crate) fn request(host: &str, port: u16, default_port: u16, path: &str, key:
 }
 
 /// Like [`request`], appending caller-supplied HTTP headers (such as `Authorization`, `Origin`,
-/// or API keys). Rejects header names that are not valid HTTP tokens, values containing CR/LF/NUL,
-/// or headers reserved by the WebSocket handshake itself.
+/// or API keys). Rejects header names that are not valid HTTP tokens, values containing RFC 9110
+/// §5.5 CTLs, or headers reserved by the WebSocket handshake itself.
 pub(crate) fn request_with_headers(
     host: &str,
     port: u16,
@@ -103,7 +103,7 @@ pub(crate) fn request_with_headers(
         if name.is_empty() || !name.bytes().all(is_tchar) {
             return Err(UpgradeError::Malformed(format!("invalid header name: {name:?}")));
         }
-        if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+        if value.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t')) {
             return Err(UpgradeError::Malformed(format!("invalid value for header {name}")));
         }
         if is_reserved_upgrade_header(name) {
@@ -147,17 +147,13 @@ fn is_tchar(b: u8) -> bool {
 }
 
 fn is_reserved_upgrade_header(name: &str) -> bool {
-    [
-        "host",
-        "upgrade",
-        "connection",
-        "sec-websocket-key",
-        "sec-websocket-version",
-        "sec-websocket-extensions",
-        "sec-websocket-protocol",
-    ]
-    .iter()
-    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("connection")
+        || name
+            .as_bytes()
+            .get(..14)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-websocket-"))
 }
 
 /// Moves the bytes of `run` that belong to the head into `head`: how many it took,
@@ -536,8 +532,11 @@ mod tests {
             ("X-Test", "ok\r\nInjected: yes"),
             ("X-Test", "ok\nInjected: yes"),
             ("X-Test", "ok\0nul"),
+            ("X-Test", "ok\x01ctl"),
+            ("X-Test", "ok\x7fdel"),
             ("Host", "evil.example"),
             ("Sec-WebSocket-Key", "AAAAAAAAAAAAAAAAAAAAAA=="),
+            ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
             ("sec-websocket-extensions", "permessage-deflate"),
             ("Sec-WebSocket-Protocol", "chat"),
         ] {

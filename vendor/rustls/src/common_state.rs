@@ -307,15 +307,32 @@ impl CommonState {
             return Ok(0);
         }
 
-        if plain_len > self.message_fragmenter.max_frag() {
-            let min_needed = self.sendable_tls.len() + 5 + plain_len;
-            if outgoing_tls.len() < min_needed {
-                return Err(EncryptError::InsufficientSize(InsufficientSizeError {
-                    required_size: min_needed,
-                }));
+        let max_frag = self.message_fragmenter.max_frag();
+        if plain_len > max_frag {
+            let input_end = 5usize.saturating_add(plain_len);
+            if outgoing_tls.len() >= input_end {
+                let copy = outgoing_tls[5..input_end].to_vec();
+                return self.write_plaintext(copy.as_slice().into(), outgoing_tls);
             }
-            let copy = outgoing_tls[5..5 + plain_len].to_vec();
-            return self.write_plaintext(copy.as_slice().into(), outgoing_tls);
+            let full_frags = plain_len / max_frag;
+            let rem = plain_len % max_frag;
+            let full_record_len = 5usize.saturating_add(self.record_layer.encrypted_len(max_frag));
+            let mut required_size = self
+                .sendable_tls
+                .len()
+                .saturating_add(
+                    self.queued_key_update_message
+                        .as_ref()
+                        .map_or(0, |m| m.len()),
+                )
+                .saturating_add(full_frags.saturating_mul(full_record_len));
+            if rem > 0 {
+                required_size = required_size
+                    .saturating_add(5usize.saturating_add(self.record_layer.encrypted_len(rem)));
+            }
+            return Err(EncryptError::InsufficientSize(InsufficientSizeError {
+                required_size,
+            }));
         }
 
         match self.record_layer.pre_encrypt_action(0) {
