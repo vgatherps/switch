@@ -58,8 +58,7 @@ fn split_record(mut tcp_frame: TcpFrame, header_len: usize) -> (ImmutableFrame, 
     let mut shared = tcp_frame.into_frame().freeze();
     assert!(shared.is_unique());
     let head = shared.split_to(header_len);
-    let tail = shared.clone().slice(..);
-    (head, tail)
+    (head, shared)
 }
 ```
 

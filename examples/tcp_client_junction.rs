@@ -110,9 +110,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while !session.closed() {
         // Until the end of the session can be sent, `finish` fails: poll and try again.
         let _ = session.finish();
-        session.poll(|_, _| {}, |_, _, _| {}).map_err(|error| format!("finish session: {error}"))?;
+        if let Err(error) = session.poll(|_, _| {}, |_, _, _| {}) {
+            return result.and(Err(format!("finish session: {error}").into()));
+        }
         if WallInstant::now() >= deadline {
-            return Err("session finish timed out".into());
+            return result.and(Err("session finish timed out".into()));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
