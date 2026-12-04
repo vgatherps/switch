@@ -23,7 +23,7 @@ impl Fixture {
     fn register(&mut self, task: usize, tick: u64) -> Token {
         unsafe { self.store.register(self.tasks[task], tick).unwrap() }
     }
-    fn refresh(&mut self, token: Token, task: usize) -> bool {
+    fn refresh(&mut self, token: &Token, task: usize) -> bool {
         unsafe { self.store.refresh(token, self.tasks[task]) }
     }
     fn cancel(&mut self, token: Token) -> bool {
@@ -43,10 +43,10 @@ fn cancelled_slot_is_reused_by_next_registration() {
     let old = f.register(0, 10);
     assert!(f.cancel(old));
     assert!(!f.cancel(old));
-    assert!(!f.store.valid(old));
+    assert!(!f.store.valid(&old));
     let replacement = f.register(1, 20);
     assert_eq!(old.index(), replacement.index());
-    assert!(f.store.valid(replacement));
+    assert!(f.store.valid(&replacement));
     assert!(f.cancel(replacement));
 }
 
@@ -67,12 +67,12 @@ fn checked_index_rejects_sentinel_and_overflow() {
 fn refresh_moves_the_woken_task_and_keeps_the_deadline() {
     let mut f = Fixture::new();
     let token = f.register(0, 10);
-    assert!(f.refresh(token, 1));
+    assert!(f.refresh(&token, 1));
     assert_eq!(f.store.entries[token.index() as usize].deadline, 10);
     f.store.advance_to(10);
     assert_eq!(f.expired(), [f.task(1)]);
     assert!(f.cancel(token));
-    assert!(!f.refresh(token, 2));
+    assert!(!f.refresh(&token, 2));
 }
 
 #[test]
@@ -85,11 +85,11 @@ fn expired_stays_valid_until_cancel() {
     for t in [a, b] {
         assert_eq!(f.store.entries[t.index() as usize].state, State::Expired);
     }
-    assert!(f.refresh(a, 1));
+    assert!(f.refresh(&a, 1));
     assert_eq!(f.store.entries[a.index() as usize].state, State::Expired);
     assert!(f.cancel(a));
-    assert!(!f.store.valid(a));
-    assert!(f.store.valid(b));
+    assert!(!f.store.valid(&a));
+    assert!(f.store.valid(&b));
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn staged_handoff_blocks_reuse_before_any_mutation() {
     let entry_len = f.store.entries.len();
     assert!(catch_unwind(AssertUnwindSafe(|| f.cancel(token))).is_err());
     assert!(catch_unwind(AssertUnwindSafe(|| f.register(1, 20))).is_err());
-    assert!(catch_unwind(AssertUnwindSafe(|| f.refresh(token, 1))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| f.refresh(&token, 1))).is_err());
     assert_eq!(f.store.entries.len(), entry_len);
     assert_eq!(f.expired(), [f.task(0)]);
     assert!(f.cancel(token));
@@ -116,8 +116,8 @@ fn full_range_and_equal_time_preserve_identity() {
     assert!(f.store.expired.is_empty());
     f.store.advance_to(1);
     assert_eq!(f.expired(), [f.task(0)]);
-    assert!(f.store.valid(first));
-    assert!(f.store.valid(last));
+    assert!(f.store.valid(&first));
+    assert!(f.store.valid(&last));
     f.store.advance_to(u64::MAX);
     assert_eq!(f.expired(), [f.task(1)]);
     f.store.advance_to(u64::MAX);
