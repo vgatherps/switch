@@ -209,17 +209,16 @@ pub enum Push {
 /// | 40 | end of the critical section, right after the tag store |
 /// | 50 | cached-head committed-record check |
 /// | 51 | cached-head walk exit |
-/// | 52 | payload-copy join and commit |
-/// | 53 | 32-byte SIMD copy loop |
-/// | 54 | optional 16-byte remainder |
-/// | 55 | trailing overlapping 16-byte copy |
-/// | 56 | payload copy path split (x86_64 `< 16` scalar tail; aarch64 `>= 16` setup) |
+/// | 52 | aarch64 payload-copy join |
+/// | 53 | aarch64 32-byte payload loop |
+/// | 54 | aarch64 optional 16-byte remainder |
+/// | 55 | aarch64 trailing overlapping copy |
+/// | 56 | aarch64 setup for payloads of at least 16 bytes |
 /// | 57 | header-word copy loop |
 /// | 58 | header copy done |
 /// | 59 | room is available |
 /// | 60 | abort handler: result `-2`, `Aborted` |
 /// | 70 | ring full: result `-1`, `Full` |
-/// | 80..82 | x86_64 scalar tail (4, 2, 1 byte chunks) |
 /// | 90 | common exit; success leaves non-negative committed `cpu_id` |
 ///
 /// # Safety
@@ -246,13 +245,11 @@ pub unsafe fn push_record(
 
     // SAFETY: the caller provides the memory and per-CPU writer guarantees documented above.
     unsafe {
-        // x86_64. Uses only System V caller-saved registers (rdi, rsi, rdx, rcx, rax, r8-r11,
-        // xmm0-xmm2) so the function spills zero callee-saved registers.
-        //   Input ABI:  rdi = area.ptr, rsi = rings, rdx = record
-        //   After ring load: r9 = base, rax = private, r10 = mask, r8 = shared_tail, xmm2 = cpu_id
-        //   During copy: r8 = tag_ptr, rcx = next_tag_ptr, r11 = cur, rdi = dst, r10 = src,
-        //                rsi = payload_len, rax/rdx/r9/xmm0/xmm1 = scratch
-        //   Output ABI: rax = cpu_id (>= 0) on commit, -1 on Full, -2 on Aborted
+        // x86_64. `rep movsb` copies rcx bytes from rsi to rdi, so those three registers are fixed
+        // (Rust does not allow names on fixed registers):
+        //   rdi: the record address, then the destination cursor
+        //   rsi: the source cursor
+        //   rcx: bytes left to copy
         #[cfg(target_arch = "x86_64")]
         asm!(
             // Emit descriptor = { version 0, flags 0, start, length, abort handler }.
@@ -263,170 +260,116 @@ pub unsafe fn push_record(
             ".quad 30f, 40f - 30f, 60f",
             ".popsection",
             // Arm rseq->rseq_cs immediately before the start label.
-            "leaq 20b(%rip), %rax",
-            "movq %rax, 8(%rdi)",
+            "leaq 20b(%rip), {desc}",
+            "movq {desc}, 8({rseq})",
             "30:",
             // Select this CPU's 32-byte RingArgs. A negative cpu_id means registration failed.
-            "movslq 4(%rdi), %r8",
-            "movd %r8d, %xmm2",
-            "shlq $5, %r8",
+            "movslq 4({rseq}), {ring}",
+            "movd {ring:e}, {cpu_save}",
+            "shlq $5, {ring}",
             "js 60f",
-            "addq %rsi, %r8",
-            "movq (%r8), %r9",
-            "movq 8(%r8), %rax",
-            "movq 16(%r8), %r10",
-            "movq 24(%r8), %r8",
+            "addq {rings}, {ring}",
+            "movq 8({ring}), {private}",
+            "movq 16({ring}), {mask}",
+            "movq 24({ring}), {desc}",
+            "movq ({ring}), {base}",
             // Start at the cached head.
-            "movq (%rax), %r11",
+            "movq ({private}), {cur}",
             // A commit leaves head at that record's start, while an abort leaves it at an
             // uncommitted start, so at most one committed record is past the cached head.
             "50:",
-            "movq %r11, %rdi",
-            "andq %r10, %rdi",
-            "addq %r9, %rdi",
-            "leaq 1(%r11), %rcx",
-            "cmpq %rcx, (%rdi)",
+            "movq {cur}, %rdi",
+            "andq {mask}, %rdi",
+            "addq {base}, %rdi",
+            "leaq 1({cur}), {calc}",
+            "cmpq {calc}, (%rdi)",
             "jne 51f",
-            "movq 8(%rdi), %rcx",
-            "leaq 39(%r11,%rcx), %r11",
-            "andq $-8, %r11",
+            "movq 8(%rdi), {calc}",
+            "leaq 39({cur},{calc}), {cur}",
+            "andq $-8, {cur}",
             "51:",
             // Full unless the record and next tag word fit under the cached tail. Refresh the
             // tail with Acquire only after that check fails, then check once more.
-            "movq (%rdx), %rsi",
-            "leaq 47(%r11,%rsi), %rcx",
-            "andq $-8, %rcx",
-            "movq 8(%rax), %rdi",
-            "leaq 1(%rdi,%r10), %rdi",
-            "cmpq %rdi, %rcx",
+            "movq ({record}), %rcx",
+            "leaq 47({cur},%rcx), {calc}",
+            "andq $-8, {calc}",
+            "movq 8({private}), %rdi",
+            "leaq 1(%rdi,{mask}), %rdi",
+            "cmpq %rdi, {calc}",
             "jbe 59f",
-            "movq (%r8), %rdi",
-            "movq %rdi, 8(%rax)",
-            "leaq 1(%rdi,%r10), %rdi",
-            "cmpq %rdi, %rcx",
+            "movq ({desc}), %rdi",
+            "movq %rdi, 8({private})",
+            "leaq 1(%rdi,{mask}), %rdi",
+            "cmpq %rdi, {calc}",
             "ja 70f",
             "59:",
             // Cache this record's base before writing it.
-            "movq %r11, (%rax)",
-            // Compute record start (tag_ptr in r8) and next record's tag pointer (in rcx),
-            // releasing base (r9) and mask (r10) for the header and payload copy.
-            "movq %r11, %rdi",
-            "andq %r10, %rdi",
-            "addq %r9, %rdi",
-            "movq %rdi, %r8",
-            "leaq -8(%rcx), %rcx",
-            "andq %r10, %rcx",
-            "addq %r9, %rcx",
-            // Copy ring header bytes 8..32 from RecordArgs.
-            "movdqu (%rdx), %xmm0",
-            "movdqu %xmm0, 8(%rdi)",
-            "movq 16(%rdx), %rax",
-            "movq %rax, 24(%rdi)",
+            "movq {cur}, ({private})",
+            // Find the record and copy header bytes 8..32 from RecordArgs.
+            "movq {cur}, %rdi",
+            "andq {mask}, %rdi",
+            "addq {base}, %rdi",
+            "movq %rdi, {ring}",
+            "movups ({record}), {header}",
+            "movups {header}, 8(%rdi)",
+            "movq 16({record}), {desc}",
+            "movq {desc}, 24(%rdi)",
             "addq $32, %rdi",
             // Copy only the supplied header words, with 8-byte stores.
-            "movq 32(%rdx), %r9",
-            "subq %r9, %rsi",
-            "movq 24(%rdx), %r10",
-            "testq %r9, %r9",
+            "movq 32({record}), %rcx",
+            "leaq 40({record}), %rsi",
+            "testq %rcx, %rcx",
             "jz 58f",
-            "leaq 40(%rdx), %rdx",
             "57:",
-            "movq (%rdx), %rax",
-            "movq %rax, (%rdi)",
-            "addq $8, %rdx",
+            "movq (%rsi), {desc}",
+            "movq {desc}, (%rdi)",
+            "addq $8, %rsi",
             "addq $8, %rdi",
-            "subq $8, %r9",
+            "subq $8, %rcx",
             "jnz 57b",
             "58:",
-            // Copy payload with SSE2 movdqu (>= 16 B) or exact scalar tail (1..15 B).
-            // All stores are interruptible and TSO-ordered before the final tag store.
-            "testq %rsi, %rsi",
-            "jz 52f",
-            "cmpq $16, %rsi",
-            "jb 56f",
-            "leaq (%r10,%rsi), %rax",
-            "leaq (%rdi,%rsi), %rdx",
-            "cmpq $32, %rsi",
-            "jb 54f",
-            "53:",
-            "movdqu (%r10), %xmm0",
-            "movdqu 16(%r10), %xmm1",
-            "movdqu %xmm0, (%rdi)",
-            "movdqu %xmm1, 16(%rdi)",
-            "addq $32, %r10",
-            "addq $32, %rdi",
-            "subq $32, %rsi",
-            "cmpq $32, %rsi",
-            "jae 53b",
-            "54:",
-            "cmpq $16, %rsi",
-            "jb 55f",
-            "movdqu (%r10), %xmm0",
-            "movdqu %xmm0, (%rdi)",
-            "subq $16, %rsi",
-            "55:",
-            "testq %rsi, %rsi",
-            "jz 52f",
-            "movdqu -16(%rax), %xmm0",
-            "movdqu %xmm0, -16(%rdx)",
-            "jmp 52f",
-            "56:",
-            "testb $8, %sil",
-            "jz 80f",
-            "movq (%r10), %rax",
-            "movq %rax, (%rdi)",
-            "addq $8, %r10",
-            "addq $8, %rdi",
-            "80:",
-            "testb $4, %sil",
-            "jz 81f",
-            "movl (%r10), %eax",
-            "movl %eax, (%rdi)",
-            "addq $4, %r10",
-            "addq $4, %rdi",
-            "81:",
-            "testb $2, %sil",
-            "jz 82f",
-            "movzwl (%r10), %eax",
-            "movw %ax, (%rdi)",
-            "addq $2, %r10",
-            "addq $2, %rdi",
-            "82:",
-            "testb $1, %sil",
-            "jz 52f",
-            "movzbl (%r10), %eax",
-            "movb %al, (%rdi)",
-            "52:",
+            "movq ({record}), %rcx",
+            "subq 32({record}), %rcx",
+            "movq 24({record}), %rsi",
+            // The copy is interruptible and string stores stay ordered before the tag store.
+            "rep movsb",
             // Clear the next record's tag word after the payload copy.
-            "movq $0, (%rcx)",
+            "leaq -8({calc}), %rdi",
+            "andq {mask}, %rdi",
+            "addq {base}, %rdi",
+            "movq $0, (%rdi)",
             // Commit with the position tag; last instruction of the section.
-            "orq $1, %r11",
-            "movq %r11, (%r8)",
+            "orq $1, {cur}",
+            "movq {cur}, ({ring})",
             "40:",
-            "movd %xmm2, %eax",
+            "movd {cpu_save}, {result:e}",
             "jmp 90f",
             // RSEQ_SIG 0x53053053 is the tail of a `ud1` instruction so
             // disassemblers stay in sync. The kernel reads the 4 bytes before label 60.
             ".byte 0x0f, 0xb9, 0x3d",
             ".long 0x53053053",
             "60:",
-            "movq $-2, %rax",
+            "movq $-2, {result}",
             "jmp 90f",
             "70:",
-            "movq $-1, %rax",
+            "movq $-1, {result}",
             "90:",
-            inout("rdi") area.ptr => _,
-            inout("rsi") rings => _,
-            inout("rdx") record => _,
-            lateout("rax") result,
+            rseq = in(reg) area.ptr,
+            rings = in(reg) rings,
+            record = in(reg) record,
+            ring = out(reg) _,
+            private = out(reg) _,
+            mask = out(reg) _,
+            base = out(reg) _,
+            desc = out(reg) _,
+            cur = out(reg) _,
+            calc = out(reg) _,
+            header = out(xmm_reg) _,
+            cpu_save = out(xmm_reg) _,
+            result = lateout(reg) result,
+            out("rdi") _,
+            out("rsi") _,
             out("rcx") _,
-            out("r8") _,
-            out("r9") _,
-            out("r10") _,
-            out("r11") _,
-            out("xmm0") _,
-            out("xmm1") _,
-            out("xmm2") _,
             options(att_syntax, nostack),
         );
 
