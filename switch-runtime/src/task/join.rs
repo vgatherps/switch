@@ -123,6 +123,17 @@ impl<T> JoinHandle<T> {
     pub(crate) fn new(receiver: Receiver<T>) -> Self {
         Self(receiver)
     }
+
+    /// Takes the task's result if it has already ended, without parking a waker.
+    ///
+    /// Returns `None` while the task is still running, `Some(Ok(value))` once it finished
+    /// with a value, and `Some(Err(Canceled))` if it ended without a value (shutdown, drop,
+    /// or panic) or if the result was already taken. Unlike awaiting the handle, this may be
+    /// called outside a switch task (for example, from the `Runtime::poll` loop).
+    #[inline]
+    pub fn try_take(&mut self) -> Option<Result<T, Canceled>> {
+        self.0.try_recv()
+    }
 }
 
 impl<T> Future for JoinHandle<T> {

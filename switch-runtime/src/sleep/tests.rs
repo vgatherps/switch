@@ -342,3 +342,28 @@ fn unavailable_poll_cancels_other_live_task_subscription() {
         Poll::Ready(Err(SleepError::Panicked))
     );
 }
+
+#[test]
+fn sleep_error_implements_display_and_error() {
+    use std::error::Error;
+
+    let cases = [
+        (SleepError::Closed, "runtime is closed"),
+        (SleepError::Panicked, "runtime panicked"),
+        (SleepError::DeadlineOverflow, "sleep deadline overflowed u64"),
+        (
+            SleepError::WrongRuntime,
+            "sleep polled outside its originating runtime",
+        ),
+        (
+            SleepError::RegistrationExhausted,
+            "timer registration table exhausted",
+        ),
+    ];
+    for (err, expected) in cases {
+        assert_eq!(err.to_string(), expected);
+        let boxed: Box<dyn Error> = Box::new(err);
+        assert_eq!(boxed.to_string(), expected);
+        assert!(boxed.source().is_none());
+    }
+}

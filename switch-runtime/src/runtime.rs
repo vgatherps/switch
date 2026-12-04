@@ -13,8 +13,6 @@ use crate::task::join::JoinHandle;
 
 /// Why [`Runtime::poll`] returned no report, or (as [`SpawnError::reason`]) why a spawn was
 /// refused.
-///
-/// Implements `Debug` but not `Display` or `std::error::Error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeError {
     /// The runtime was shut down or dropped. Permanent.
@@ -31,6 +29,21 @@ pub enum RuntimeError {
         supplied: u64,
     },
 }
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("runtime is closed"),
+            Self::Panicked => f.write_str("runtime panicked"),
+            Self::TimeRegressed { current, supplied } => write!(
+                f,
+                "runtime tick regressed: supplied {supplied} < current {current}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
@@ -60,7 +73,7 @@ pub struct PollReport {
 
 /// A spawn the runtime refused, with the token handed back unspawned.
 ///
-/// Implements `Debug` (which omits the token) but not `Display` or `std::error::Error`.
+/// Implements `Debug` (which omits the token), `Display` and `std::error::Error`.
 pub struct SpawnError<T> {
     /// [`RuntimeError::Closed`] or [`RuntimeError::Panicked`]. Task storage grows as needed;
     /// exhausting its slot numbers panics the spawn rather than returning this error.
@@ -74,6 +87,18 @@ impl<T> fmt::Debug for SpawnError<T> {
         f.debug_struct("SpawnError")
             .field("reason", &self.reason)
             .finish_non_exhaustive()
+    }
+}
+
+impl<T> fmt::Display for SpawnError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "spawn refused: {}", self.reason)
+    }
+}
+
+impl<T> std::error::Error for SpawnError<T> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
     }
 }
 

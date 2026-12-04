@@ -1,8 +1,9 @@
 //! A single-threaded channel for one value, received by a switch task.
 //!
 //! [`channel`] costs one heap allocation. Neither half is `Send` or `Sync`: the channel
-//! connects code on one thread, such as two tasks, or the program's loop and a task. The
-//! [`Receiver`] must be awaited by a switch task, which it parks while it waits.
+//! connects code on one thread, such as two tasks, or the program's loop and a task.
+//! Awaiting a [`Receiver`] requires a switch task, which it parks while it waits;
+//! [`Receiver::try_recv`] may be called anywhere on the same thread.
 
 use std::cell::Cell;
 use std::fmt;
@@ -130,6 +131,25 @@ impl<T> Drop for Sender<T> {
 /// gets `Ready`.
 pub struct Receiver<T> {
     shared: NonNull<Shared<T>>,
+}
+
+impl<T> Receiver<T> {
+    /// Takes the channel's result if the sender has already sent or dropped, without
+    /// parking a waker.
+    ///
+    /// Returns `None` while the sender is still alive, `Some(Ok(value))` once a value was
+    /// sent, and `Some(Err(Canceled))` if the sender dropped without sending or the value
+    /// was already taken. Unlike awaiting the receiver, this may be called outside a switch
+    /// task.
+    #[inline]
+    pub fn try_recv(&mut self) -> Option<Result<T, Canceled>> {
+        let shared = unsafe { self.shared.as_ref() };
+        if shared.alone.get() {
+            Some(shared.value.take().ok_or(Canceled))
+        } else {
+            None
+        }
+    }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
