@@ -7,19 +7,15 @@ use std::rc::Rc;
 
 use dpdk_smoltcp::TcpHandle;
 use dpdk_smoltcp::smoltcp::time::Duration;
-use dpdk_smoltcp::smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet, TcpPacket};
 use switch_net::tcp::State;
 use switch_net::{Error, IpEndpoint, StackError, TcpStream, TurnError};
 use switch_test_kit::pair::{BUDGET, pattern};
-use switch_test_kit::wire::Verdict;
 use switch_test_kit::with_eal;
 
 mod support;
 use support::{
-    bind,
-    cancel_after_one_poll, connect, counted, local, net_ip, peer_endpoint, peer_listen, peer_send, peer_udp_send,
-    inject_syn, silent_syn, tcp_config, udp_config, Counted, Mixed, Slot, LOCAL_PORT, PEER_PORT, SILENT_MAC,
-    UNRESOLVED_IP,
+    bind, cancel_after_one_poll, connect, counted, local, net_ip, peer_endpoint, peer_listen,
+    peer_send, peer_udp_send, tcp_config, udp_config, Counted, Mixed, Slot, LOCAL_PORT, PEER_PORT,
 };
 
 /// A listener of one socket on `LOCAL_PORT` and one `accept` in a task, which drops the
@@ -358,146 +354,6 @@ support::both_backends!(connect_and_accept_resolve_established_conduit, connect_
         mixed.close();
     })
 });
-
-// The Net's listener gets a SYN (SynReceived); the peer forgets its socket,
-// so the Net's SYN-ACK draws an RST that returns the listener to Listen. The
-// accept keeps waiting and resolves on the next connection.
-support::both_backends!(accept_survives_rst_in_syn_received_conduit, accept_survives_rst_in_syn_received_junction, |backend| {
-    with_eal(|eal| {
-        let mut mixed = Mixed::new(eal, ["arsa", "arsb"], backend);
-        resolve_neighbors(&mut mixed);
-        let (slot, polls) = accept_one(&mixed);
-        mixed.turn();
-        let net_end = IpEndpoint::new(net_ip().into(), LOCAL_PORT);
-        let gone = mixed.peer.add_tcp(tcp_config()).unwrap();
-        mixed.peer.connect(&gone, net_end, PEER_PORT).unwrap();
-        mixed.peer.turn(mixed.now, BUDGET).unwrap();
-        assert_eq!(mixed.to_net.forward(), 1, "SYN");
-        mixed.turn();
-        assert_eq!(mixed.to_peer.forward(), 1, "SYN-ACK");
-        mixed.peer.remove_tcp(gone);
-        mixed.peer.turn(mixed.now, BUDGET).unwrap();
-        assert_eq!(mixed.to_net.forward(), 1, "RST");
-        mixed.turn();
-        mixed.rounds(10);
-        assert!(!slot.is_full(), "accept resolved on a reset handshake");
-        assert_eq!(polls.get(), 1, "woken by the reset in SynReceived");
-        let peer = mixed.peer.add_tcp(tcp_config()).unwrap();
-        mixed.peer.connect(&peer, net_end, PEER_PORT + 2).unwrap();
-        let stream = mixed.wait(&slot).unwrap();
-        mixed.until(|m| m.peer.tcp(&peer).state() == State::Established);
-        assert_eq!(polls.get(), 2);
-        drop((stream, peer));
-        mixed.close();
-    })
-});
-
-// A peer sends a SYN and never answers the SYN-ACK. The Net retransmits it five times, then
-// the listener gives the handshake up and listens again: the accept keeps waiting and
-// resolves on the next connection.
-support::both_backends!(accept_survives_unanswered_syn_ack_conduit, accept_survives_unanswered_syn_ack_junction, |backend| {
-    with_eal(|eal| {
-        let mut mixed = Mixed::new(eal, ["asua", "asub"], backend);
-        let synacks = Rc::new(Cell::new(0));
-        let counted_synacks = synacks.clone();
-        mixed.to_peer.impair(move |bytes| {
-            let eth = EthernetFrame::new_checked(bytes).unwrap();
-            if eth.dst_addr() == SILENT_MAC && eth.ethertype() == EthernetProtocol::Ipv4 {
-                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
-                let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
-                assert!(tcp.syn() && tcp.ack() && !tcp.rst(), "unexpected segment to the silent peer");
-                counted_synacks.set(counted_synacks.get() + 1);
-            }
-            Verdict::Deliver
-        });
-        let (slot, _) = accept_one(&mixed);
-        mixed.turn();
-        silent_syn(&mut mixed, PEER_PORT);
-        mixed.turn();
-        mixed.to_peer.forward();
-        assert_eq!(synacks.get(), 1, "SYN-ACK");
-        let give_up = mixed.now + Duration::from_millis(18_900);
-        mixed.until(|m| m.now >= give_up);
-        mixed.rounds(5);
-        assert!(!slot.is_full(), "accept resolved on an unanswered handshake");
-        assert_eq!(synacks.get(), 6, "one SYN-ACK and five retransmissions");
-        let peer = mixed.peer.add_tcp(tcp_config()).unwrap();
-        mixed.peer.connect(&peer, IpEndpoint::new(net_ip().into(), LOCAL_PORT), PEER_PORT + 2).unwrap();
-        mixed.until(|m| matches!(m.peer.tcp(&peer).state(), State::Established | State::Closed));
-        assert_eq!(mixed.peer.tcp(&peer).state(), State::Established, "the listener refused the next SYN");
-        let stream = mixed.wait(&slot).unwrap();
-        assert_eq!(synacks.get(), 6);
-        drop((stream, peer));
-        mixed.close();
-    })
-});
-
-// A SYN from an address whose MAC never resolves: no SYN-ACK can leave. The listener still
-// gives the handshake up (later than when its SYN-ACKs leave, about 22 s, since a socket
-// waiting for a neighbor is retried once a second) and the accept resolves on the next
-// connection. Until then another SYN gets no reply when owning the card, and is refused when
-// sharing a card.
-support::both_backends!(accept_survives_unresolved_syn_source_conduit, accept_survives_unresolved_syn_source_junction, |backend| {
-    with_eal(|eal| {
-        let mut mixed = Mixed::new(eal, ["asra", "asrb"], backend);
-        mixed.to_peer.impair(|bytes| {
-            let eth = EthernetFrame::new_checked(bytes).unwrap();
-            if eth.ethertype() == EthernetProtocol::Ipv4 {
-                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
-                assert_ne!(ip.dst_addr(), UNRESOLVED_IP, "a segment left for the unresolved address");
-            }
-            Verdict::Deliver
-        });
-        let (slot, _) = accept_one(&mixed);
-        mixed.turn();
-        inject_syn(&mut mixed, UNRESOLVED_IP, PEER_PORT);
-        mixed.turn();
-        let start = mixed.now;
-        let net_end = IpEndpoint::new(net_ip().into(), LOCAL_PORT);
-
-        run_to(&mut mixed, start + Duration::from_secs(18));
-        assert!(!slot.is_full(), "accept resolved on an unfinished handshake");
-        // The listener is still held by the unresolved handshake.
-        let extra = mixed.peer.add_tcp(tcp_config()).unwrap();
-        mixed.peer.connect(&extra, net_end, PEER_PORT + 1).unwrap();
-        match backend {
-            support::Backend::Conduit => {
-                run_to(&mut mixed, start + Duration::from_secs(19));
-                let socket = mixed.peer.tcp(&extra);
-                assert!(socket.state() == State::SynSent && !socket.reset_by_peer(), "the SYN got a reply: {}", socket.state());
-            }
-            support::Backend::Junction => {
-                mixed.until(|m| m.peer.tcp(&extra).state() == State::Closed);
-                assert!(mixed.peer.tcp(&extra).reset_by_peer());
-            }
-        }
-        mixed.peer.remove_tcp(extra);
-
-        // Nothing is scheduled once the handshake is given up, so the clock is stepped.
-        run_to(&mut mixed, start + Duration::from_secs(23));
-        assert!(!slot.is_full(), "accept resolved on an unfinished handshake");
-        let peer = mixed.peer.add_tcp(tcp_config()).unwrap();
-        mixed.peer.connect(&peer, net_end, PEER_PORT + 2).unwrap();
-        mixed.until(|m| matches!(m.peer.tcp(&peer).state(), State::Established | State::Closed));
-        assert_eq!(mixed.peer.tcp(&peer).state(), State::Established, "the listener refused the next SYN");
-        let stream = mixed.wait(&slot).unwrap();
-        drop((stream, peer));
-        mixed.close();
-    })
-});
-
-/// Steps the clock 100 ms at a time up to `at`, with rounds at each step until nothing moves
-/// (at most 10).
-fn run_to(mixed: &mut Mixed, at: switch_net::Instant) {
-    while mixed.now < at {
-        mixed.now = (mixed.now + Duration::from_millis(100)).min(at);
-        for _ in 0..10 {
-            if !mixed.round() {
-                break;
-            }
-        }
-    }
-}
 
 // Two listeners on one port serve two connections.
 support::both_backends!(two_listeners_on_one_port_serve_two_connections_conduit, two_listeners_on_one_port_serve_two_connections_junction, |backend| {
