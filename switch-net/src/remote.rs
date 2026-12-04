@@ -533,7 +533,9 @@ impl FramePool {
             capacity <= u32::MAX - 2,
             "frame capacity exceeds switch-frame's count offset range"
         );
-        let stride = (2 + capacity as usize).div_ceil(4).max(1) * 4;
+        let stride = (2usize + capacity as usize)
+            .checked_next_multiple_of(4)
+            .expect("frame pool stride overflow");
         let total = count.checked_mul(stride).expect("frame pool size overflows");
         let layout = Layout::from_size_align(total, align_of::<u32>()).expect("frame pool layout");
         // SAFETY: `total > 0` because `count >= 1` and `stride >= 4`.
