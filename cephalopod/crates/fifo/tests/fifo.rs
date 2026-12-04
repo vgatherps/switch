@@ -1,7 +1,7 @@
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use ceph_fifo::Fifo;
-use ceph_proto::{Control, Retire, pack};
+use ceph_ring::proto::{Control, Retire, pack};
 use ceph_ring::{Config, END_OF_STREAM, PushError, Reader};
 
 const KIB: usize = 1024;

@@ -6,7 +6,7 @@
 
 use std::sync::mpsc::{Receiver, Sender};
 
-use ceph_proto::{Control, Retire, slot, uid};
+use ceph_ring::proto::{Control, Retire, slot, uid};
 use ceph_ring::{END_OF_STREAM, Header, Reader};
 
 const BATCH: usize = 64;
@@ -92,9 +92,8 @@ enum Front {
 
 /// Delivers each stream's records in sequence order across all rings of a `ceph_ring::Reader`.
 ///
-/// Streams open and close through `ceph_proto::Control` messages, normally from
-/// `ceph_control::Listener`. A stream's records are delivered from sequence number 0, each
-/// number once. For the oldest record of each ring:
+/// Streams open and close through [`ceph_ring::proto::Control`] messages. A stream's records
+/// are delivered from sequence number 0, each number once. For the oldest record of each ring:
 ///
 /// | The record | What happens |
 /// |---|---|
@@ -114,19 +113,17 @@ enum Front {
 /// reorder records committed out of order within one ring.
 ///
 /// ```no_run
-/// use std::path::Path;
 /// use std::sync::mpsc;
 ///
-/// use ceph_control::Listener;
 /// use ceph_fifo::Fifo;
+/// use ceph_ring::proto::Control;
 /// use ceph_ring::{Config, Reader};
 ///
 /// # fn main() -> std::io::Result<()> {
 /// let reader = Reader::create(Config { ring_size: 2 << 20, max_record: 4096, dir: "/dev/shm".into() })?;
 /// let (control_tx, control_rx) = mpsc::channel();
-/// let (retire_tx, retire_rx) = mpsc::channel();
-/// let listener = Listener::bind(Path::new("/tmp/ceph.sock"), reader.name(), 1024, control_tx, retire_rx)?;
-/// std::thread::spawn(move || listener.run());
+/// let (retire_tx, _retire_rx) = mpsc::channel();
+/// control_tx.send(Control::Open { slot: 0, uid: 1 }).unwrap();
 /// let mut fifo = Fifo::new(reader, 1024, control_rx, retire_tx);
 /// loop {
 ///     if let Some(message) = fifo.next_message() {
@@ -400,8 +397,8 @@ impl Fifo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ceph_proto::pack;
     use ceph_ring::Config;
+    use ceph_ring::proto::pack;
     use std::sync::mpsc;
 
     /// A sweep's poll can see a stream's second record before its first, when the first is

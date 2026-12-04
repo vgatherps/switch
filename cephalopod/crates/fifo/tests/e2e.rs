@@ -2,15 +2,12 @@
 
 use std::hint::spin_loop;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use ceph_control::{Listener, connect};
 use ceph_fifo::Fifo;
-use ceph_proto::{Retire, pack};
+use ceph_ring::proto::{Control, Retire, pack};
 use ceph_ring::{Config, PushError, Reader, Writer};
 
 const CHILD_ENV: &str = "CEPH_E2E_CHILD";
@@ -52,20 +49,21 @@ fn pattern(index: usize, seq: u64) -> Vec<u8> {
 fn run_child(spec: &str) {
     // SAFETY: prctl with integer arguments only; the child dies if the test process dies.
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    let [socket, index, count] = spec.split(' ').collect::<Vec<_>>()[..] else {
+    let [path, index, stream, count] = spec.split(' ').collect::<Vec<_>>()[..] else {
         panic!("{spec}")
     };
-    let (index, count): (usize, u64) = (index.parse().unwrap(), count.parse().unwrap());
+    let index: usize = index.parse().unwrap();
+    let stream: u64 = stream.parse().unwrap();
+    let count: u64 = count.parse().unwrap();
     let cpus = allowed_cpus();
     assert!(cpus.len() >= 2, "test requires at least two allowed CPUs");
     let cpus = &cpus[..2];
     let mut cpu = index % cpus.len();
     pin(cpus[cpu]);
-    let session = connect(Path::new(socket)).unwrap();
-    let writer = Writer::attach(&session.path).unwrap();
+    let writer = Writer::attach(path).unwrap();
     let mut seq = 0;
     while seq < count {
-        match writer.try_push(&pattern(index, seq), session.stream, seq) {
+        match writer.try_push(&pattern(index, seq), stream, seq) {
             Ok(()) => {
                 seq += 1;
                 if seq % 97 == 0 {
@@ -78,14 +76,11 @@ fn run_child(spec: &str) {
         }
     }
     loop {
-        match writer.try_finish(session.stream, count) {
+        match writer.try_finish(stream, count) {
             Ok(()) => break,
             Err(PushError::Full) => spin_loop(),
             Err(PushError::TooLarge) => unreachable!(),
         }
-    }
-    while !session.closed() {
-        spin_loop();
     }
 }
 
@@ -130,47 +125,35 @@ fn sequencer_and_players_end_to_end() {
     if let Ok(spec) = std::env::var(CHILD_ENV) {
         return run_child(&spec);
     }
-    let socket = format!("/tmp/cphe2e{}.sock", std::process::id());
     let reader = Reader::create(Config {
         ring_size: 64 * 1024,
         max_record: 256,
         dir: "/dev/shm".into(),
     })
     .unwrap();
+    let ring_path = reader.name().to_owned();
     let (control_tx, control_rx) = mpsc::channel();
     let (retire_tx, retire_rx) = mpsc::channel();
-    let (forward_tx, forward_rx) = mpsc::channel();
-    let kicked_streams = Arc::new(Mutex::new(Vec::new()));
-    let finish_count = Arc::new(AtomicUsize::new(0));
-    let relay_kicks = Arc::clone(&kicked_streams);
-    let relay_finishes = Arc::clone(&finish_count);
-    let relay = std::thread::spawn(move || {
-        while let Ok(retire) = retire_rx.recv() {
-            match retire {
-                Retire::Kicked { slot, uid } => {
-                    relay_kicks.lock().unwrap().push(pack(slot, uid));
-                }
-                Retire::Finished { .. } => {
-                    relay_finishes.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            forward_tx.send(retire).unwrap();
-        }
-    });
-    let listener = Listener::bind(Path::new(&socket), reader.name(), 16, control_tx, forward_rx)
-        .unwrap();
-    let listener = std::thread::spawn(move || listener.run().unwrap());
+    for index in 0..CHILDREN {
+        control_tx
+            .send(Control::Open {
+                slot: index as u32,
+                uid: (index + 1) as u32,
+            })
+            .unwrap();
+    }
     let mut fifo = Fifo::new(reader, 16, control_rx, retire_tx);
     let exe = std::env::current_exe().unwrap();
     let mut children: Vec<_> = (0..CHILDREN)
         .map(|index| {
+            let stream = pack(index as u32, (index + 1) as u32);
             Some(
                 Command::new(&exe)
                     .args(["sequencer_and_players_end_to_end", "--exact", "--nocapture"])
                     .env(
                         CHILD_ENV,
                         format!(
-                            "{socket} {index} {}",
+                            "{ring_path} {index} {stream} {}",
                             if index == 3 { u64::MAX } else { COUNT }
                         ),
                     )
@@ -219,14 +202,19 @@ fn sequencer_and_players_end_to_end() {
     assert!(seen[3].len() >= 100);
     assert!(seen[3].iter().copied().eq(0..seen[3].len() as u64));
     drop(fifo);
-    relay.join().unwrap();
-    for stream in kicked_streams.lock().unwrap().iter() {
+    let mut kicked = Vec::new();
+    let mut finishes = 0usize;
+    while let Ok(retire) = retire_rx.recv() {
+        match retire {
+            Retire::Kicked { slot, uid } => kicked.push(pack(slot, uid)),
+            Retire::Finished { .. } => finishes += 1,
+        }
+    }
+    for stream in kicked {
         assert!(
-            !streams[..3].contains(&Some(*stream)),
+            !streams[..3].contains(&Some(stream)),
             "friendly player was kicked: {stream}"
         );
     }
-    assert_eq!(finish_count.load(Ordering::Relaxed), 3);
-    listener.join().unwrap();
-    std::fs::remove_file(socket).unwrap();
+    assert_eq!(finishes, 3);
 }

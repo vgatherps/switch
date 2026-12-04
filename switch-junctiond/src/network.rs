@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 
 use ceph_fifo::Fifo;
-use ceph_proto::{slot, uid};
+use ceph_ring::proto::{pack, slot, uid};
 use dpdk_smoltcp::smoltcp::time::Instant;
 use dpdk_smoltcp::{Stack, StackError, Turn};
 use switch_junction::control::{Event, Op};
@@ -178,7 +178,7 @@ impl Network {
                 if let Some(session) = &state.sessions[index]
                     && session.lost
                 {
-                    let id = ceph_proto::pack(index as u32, session.uid);
+                    let id = pack(index as u32, session.uid);
                     state.end(id, EndHow::Abort);
                 }
             }
@@ -188,7 +188,7 @@ impl Network {
                 if let Some(session) = &state.sessions[index]
                     && !session.errored
                 {
-                    let id = ceph_proto::pack(index as u32, session.uid);
+                    let id = pack(index as u32, session.uid);
                     state.release(id, true);
                 }
             }

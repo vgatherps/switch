@@ -177,27 +177,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ceph-control"
-version = "0.1.0"
-dependencies = [
- "ceph-proto",
- "libc",
-]
-
-[[package]]
 name = "ceph-fifo"
 version = "0.1.0"
 dependencies = [
- "ceph-control",
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "libc",
 ]
-
-[[package]]
-name = "ceph-proto"
-version = "0.1.0"
 
 [[package]]
 name = "ceph-ring"
@@ -1434,7 +1420,6 @@ name = "switch-junction"
 version = "0.1.0"
 dependencies = [
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "libc",
  "shared-memory",
@@ -1447,7 +1432,6 @@ name = "switch-junctiond"
 version = "0.1.0"
 dependencies = [
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "dpdk-smoltcp",
  "libc",

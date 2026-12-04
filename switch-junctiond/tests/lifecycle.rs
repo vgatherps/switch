@@ -336,8 +336,14 @@ fn lost_session_rejects_hello_until_network_writer_handback() {
         assert!(fixture.retired.is_empty());
         let admitted = fixture.client(1);
         let new_session = fixture.streams[1];
-        assert_eq!(ceph_proto::slot(old_session), ceph_proto::slot(new_session));
-        assert_ne!(ceph_proto::uid(old_session), ceph_proto::uid(new_session));
+        assert_eq!(
+            ceph_ring::proto::slot(old_session),
+            ceph_ring::proto::slot(new_session)
+        );
+        assert_ne!(
+            ceph_ring::proto::uid(old_session),
+            ceph_ring::proto::uid(new_session)
+        );
         drop((admitted, peer));
         fixture.close();
     });
@@ -357,8 +363,14 @@ fn stale_session_end_after_slot_reuse_does_not_touch_new_connection() {
 
             let mut client = fixture.client(1);
             let new_session = fixture.streams[1];
-            assert_eq!(ceph_proto::slot(old_session), ceph_proto::slot(new_session));
-            assert_ne!(ceph_proto::uid(old_session), ceph_proto::uid(new_session));
+            assert_eq!(
+                ceph_ring::proto::slot(old_session),
+                ceph_ring::proto::slot(new_session)
+            );
+            assert_ne!(
+                ceph_ring::proto::uid(old_session),
+                ceph_ring::proto::uid(new_session)
+            );
             let mut events = Vec::new();
             let (id, peer) = connect(&mut fixture, &mut client, &mut events, LOCAL_PORT);
             // Only this late terminal message is injected; both sessions and the

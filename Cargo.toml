@@ -19,8 +19,6 @@ members = [
     "cephalopod/crates/rseq",
     "cephalopod/crates/ring",
     "cephalopod/crates/fifo",
-    "cephalopod/crates/proto",
-    "cephalopod/crates/control",
     # switch
     "switch-runtime",
     "switch",
@@ -70,8 +68,6 @@ switch-binance-feed = { path = "conduit/crates/switch-binance-feed" }
 ceph-rseq = { path = "cephalopod/crates/rseq" }
 ceph-ring = { path = "cephalopod/crates/ring" }
 ceph-fifo = { path = "cephalopod/crates/fifo" }
-ceph-proto = { path = "cephalopod/crates/proto" }
-ceph-control = { path = "cephalopod/crates/control" }
 dpdk-smoltcp = { path = "conduit/crates/dpdk-smoltcp" }
 switch-junction = { path = "switch-junction" }
 switch-junctiond = { path = "switch-junctiond" }

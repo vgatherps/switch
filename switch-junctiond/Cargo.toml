@@ -9,7 +9,6 @@ publish = false
 switch-junction.workspace = true
 dpdk-smoltcp.workspace = true
 ceph-fifo.workspace = true
-ceph-proto.workspace = true
 slice_ringbuffer.workspace = true
 ceph-ring.workspace = true
 libc.workspace = true

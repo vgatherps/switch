@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration as WallDuration, Instant as WallInstant};
 
 use ceph_fifo::Fifo;
-use ceph_proto::{Control, Retire};
+use ceph_ring::proto::{Control, Retire, pack};
 use ceph_ring::{Config, Reader, Writer};
 use dpdk_smoltcp::smoltcp::{socket::tcp, time::Instant, wire::Ipv4Address};
 use dpdk_smoltcp::{Eal, Stack, StackConfig, TcpHandle, frame_reserve, rx_reserve};
@@ -350,7 +350,7 @@ impl Fixture {
             loop {
                 let control = self.fifo_control.recv_timeout(WAIT).unwrap();
                 let opened = matches!(control, Control::Open { slot, uid }
-                    if ceph_proto::pack(slot, uid) == *session);
+                    if pack(slot, uid) == *session);
                 self.forward_fifo.send(control).unwrap();
                 if opened {
                     break;
@@ -484,7 +484,7 @@ impl Fixture {
         loop {
             let control = self.fifo_control.recv_timeout(WAIT).unwrap();
             let closed = matches!(control, Control::Close { slot, uid }
-                if ceph_proto::pack(slot, uid) == session);
+                if pack(slot, uid) == session);
             self.forward_fifo.send(control).unwrap();
             if closed {
                 return;
@@ -499,7 +499,7 @@ impl Fixture {
         assert!(matches!(
             message,
             Retire::Finished { slot, uid }
-                if ceph_proto::pack(slot, uid) == session
+                if pack(slot, uid) == session
         ));
         message
     }

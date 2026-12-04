@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use ceph_proto::{Control, Retire, pack, slot, uid};
+use ceph_ring::proto::{Control, Retire, pack, slot, uid};
 use shared_memory::{Backing, page_size_in, unique_name};
 use slice_ringbuffer::RingWriter;
 

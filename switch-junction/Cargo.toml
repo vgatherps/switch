@@ -10,7 +10,6 @@ testkit = ["slice_ringbuffer/testkit"]
 
 [dependencies]
 ceph-ring.workspace = true
-ceph-proto.workspace = true
 libc.workspace = true
 switch-frame.workspace = true
 shared-memory.workspace = true

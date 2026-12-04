@@ -1,7 +1,6 @@
-//! The messages between cephalopod's consumer (`ceph-fifo`) and its control thread
-//! (`ceph-control`), and the stream-id layout they share. A program wiring
-//! `ceph_control::Listener` to `ceph_fifo::Fifo` creates one `std::sync::mpsc` channel of
-//! [`Control`] and one of [`Retire`]. The daemon and its client use the same types.
+//! The messages between cephalopod's consumer (`ceph-fifo`) and its control plane, and the
+//! stream-id layout they share. A program wiring a control plane to `ceph_fifo::Fifo` creates
+//! one `std::sync::mpsc` channel of [`Control`] and one of [`Retire`].
 
 /// A stream id as carried in every record: the slot index in the high 32 bits, the unique id
 /// in the low 32 bits.
@@ -19,7 +18,7 @@ pub fn uid(stream: u64) -> u32 {
     stream as u32
 }
 
-/// Control thread to consumer: a stream opened or closed. Records of a closed stream that
+/// Control plane to consumer: a stream opened or closed. Records of a closed stream that
 /// were not delivered yet are discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
@@ -27,7 +26,7 @@ pub enum Control {
     Close { slot: u32, uid: u32 },
 }
 
-/// Consumer to control thread: a stream ended. The control thread closes the producer's
+/// Consumer to control plane: a stream ended. The control plane closes the producer's
 /// connection and frees the slot in both cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retire {

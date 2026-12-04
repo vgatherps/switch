@@ -1,28 +1,35 @@
 use super::*;
-use switch_frame::OwnedFrame;
-use shared_memory::unique_name;
 use std::rc::Rc;
+#[cfg(not(miri))]
+use shared_memory::unique_name;
+#[cfg(not(miri))]
 use std::thread;
-
-fn ring() -> (Backing, Backing, RingWriter, RingReader) {
-    let name = unique_name("/junction-ring-").unwrap();
-    let mut producer = Backing::create_shm(&name).unwrap();
-    let size = producer.page_size().unwrap();
-    let writer = RingWriter::create(&mut producer, size).unwrap();
-    let consumer = Backing::open_shm(&name).unwrap();
-    let reader = RingReader::open(&consumer).unwrap();
-    (producer, consumer, writer, reader)
-}
+#[cfg(not(miri))]
+use switch_frame::OwnedFrame;
 
 fn meta(slot: u32) -> PacketMeta {
     PacketMeta::new(slot, 0, 0, [0; 4], 0, [0; 4], 0)
 }
 
-fn publish(writer: &mut RingWriter, len: usize, value: u8) {
-    let mut record = writer.reserve(len, meta(0)).unwrap();
-    record.payload().fill(value);
-    record.commit();
-}
+#[cfg(not(miri))]
+mod shm_tests {
+    use super::*;
+
+    fn ring() -> (Backing, Backing, RingWriter, RingReader) {
+        let name = unique_name("/junction-ring-").unwrap();
+        let mut producer = Backing::create_shm(&name).unwrap();
+        let size = producer.page_size().unwrap();
+        let writer = RingWriter::create(&mut producer, size).unwrap();
+        let consumer = Backing::open_shm(&name).unwrap();
+        let reader = RingReader::open(&consumer).unwrap();
+        (producer, consumer, writer, reader)
+    }
+
+    fn publish(writer: &mut RingWriter, len: usize, value: u8) {
+        let mut record = writer.reserve(len, meta(0)).unwrap();
+        record.payload().fill(value);
+        record.commit();
+    }
 
 #[test]
 fn record_crosses_physical_end_as_one_slice() {
@@ -323,6 +330,7 @@ fn full_tmpfs_returns_allocation_error_before_mapping() {
     };
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
+} // mod shm_tests
 
 #[test]
 fn miri_record_aliasing_and_reclaim() {
@@ -425,4 +433,74 @@ fn miri_record_aliasing_and_reclaim() {
     assert_eq!(shared.releases.get(), 3);
     assert_eq!(unsafe { reclaimable_stride(rec0_reused) }, Some(stride(6) as u64));
     assert_eq!(Rc::strong_count(&shared), 1);
+}
+
+#[test]
+fn miri_stride_and_sliced_zero_length_payload() {
+    use std::cell::Cell;
+
+    unsafe extern "C" fn release(rc: NonNull<u16>, ctx: *mut ()) {
+        // SAFETY: last frame owns `rc` and the `Rc<Cell<usize>>` passed via `ctx`.
+        unsafe {
+            rc.as_ptr().write(0);
+            let releases = Rc::from_raw(ctx.cast::<Cell<usize>>());
+            releases.set(releases.get() + 1);
+        }
+    }
+
+    assert_eq!(stride(0), HEADER_SIZE);
+    assert_eq!(stride(1), HEADER_SIZE + 8);
+    assert_eq!(stride(8), HEADER_SIZE + 8);
+    assert_eq!(stride(9), HEADER_SIZE + 16);
+
+    let mut storage = vec![0_u64; 32];
+    let base = storage.as_mut_ptr().cast::<u8>();
+    let releases = Rc::new(Cell::new(0usize));
+
+    // Zero-length record followed by an odd-length record sliced into sub-frames.
+    let (rec0, rec1) = unsafe {
+        let p0 = base.cast::<RecordHeader>();
+        p0.write(RecordHeader {
+            refs: 1,
+            _pad: 0,
+            len: 0,
+            meta: meta(7),
+        });
+        let p1 = base.add(stride(0)).cast::<RecordHeader>();
+        p1.write(RecordHeader {
+            refs: 1,
+            _pad: 0,
+            len: 5,
+            meta: meta(8),
+        });
+        std::ptr::copy_nonoverlapping(b"hello".as_ptr(), base.add(stride(0) + HEADER_SIZE), 5);
+        (NonNull::new_unchecked(p0), NonNull::new_unchecked(p1))
+    };
+
+    let (m0, f0, s0) = unsafe {
+        read_record(rec0, (stride(0) + stride(5)) as u64, 256, release, || {
+            Rc::into_raw(Rc::clone(&releases)).cast_mut().cast()
+        })
+    };
+    assert_eq!((m0.slot, s0 as usize, &*f0), (7, HEADER_SIZE, &[][..]));
+    drop(f0);
+    assert_eq!(unsafe { reclaimable_stride(rec0) }, Some(HEADER_SIZE as u64));
+
+    let (m1, f1, s1) = unsafe {
+        read_record(rec1, stride(5) as u64, 256, release, || {
+            Rc::into_raw(Rc::clone(&releases)).cast_mut().cast()
+        })
+    };
+    assert_eq!((m1.slot, s1 as usize), (8, HEADER_SIZE + 8));
+    let frozen = f1.freeze();
+    let head = frozen.clone().slice(0..2);
+    let tail = frozen.slice(2..5);
+    assert_eq!((&*head, &*tail), (&b"he"[..], &b"llo"[..]));
+    assert_eq!(unsafe { reclaimable_stride(rec1) }, None);
+    drop(head);
+    assert_eq!(unsafe { reclaimable_stride(rec1) }, None);
+    drop(tail);
+    assert_eq!(releases.get(), 2);
+    assert_eq!(unsafe { reclaimable_stride(rec1) }, Some((HEADER_SIZE + 8) as u64));
+    assert_eq!(Rc::strong_count(&releases), 1);
 }
