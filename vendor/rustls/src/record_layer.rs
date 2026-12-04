@@ -2,6 +2,7 @@ use alloc::boxed::Box;
 use core::cmp::min;
 
 use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
+use crate::enums::ContentType;
 use crate::error::Error;
 use crate::log::trace;
 use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
@@ -114,6 +115,24 @@ impl RecordLayer {
         self.write_seq += 1;
         self.message_encrypter
             .encrypt(plain, seq)
+            .unwrap()
+    }
+
+    /// Encrypt a TLS message in place: `plain_len` bytes of plaintext must already sit at
+    /// `buf[5..5 + plain_len]`. Writes the 5-byte TLS record header at `buf[0..5]` and
+    /// ciphertext+tag at `buf[5..5 + encrypted_len(plain_len)]`.
+    pub(crate) fn encrypt_outgoing_in_place(
+        &mut self,
+        typ: ContentType,
+        buf: &mut [u8],
+        plain_len: usize,
+    ) -> usize {
+        debug_assert!(self.encrypt_state == DirectionState::Active);
+        assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
+        let seq = self.write_seq;
+        self.write_seq += 1;
+        self.message_encrypter
+            .encrypt_in_place(typ, buf, plain_len, seq)
             .unwrap()
     }
 

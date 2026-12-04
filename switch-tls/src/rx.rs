@@ -356,7 +356,9 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
             // a ReadTraffic state is handed out before it: collect when something is queued
             // (`wants_write`), or this step already encoded a record (its transmission may still
             // be pending in rustls); otherwise skip the extra rustls call.
-            tx.hold(&self.scratch[..self.seen]);
+            if self.seen > 0 || !tx.held_is_empty() {
+                tx.hold(&self.scratch[..self.seen]);
+            }
             if tx.conn.wants_write() || !tx.pending.is_empty() {
                 tx.collect();
             }

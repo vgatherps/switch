@@ -924,3 +924,30 @@ fn room_or_death_alone_wakes_a_pending_send_or_close() {
         }
     }
 }
+
+#[test]
+fn send_text_and_send_binary_enforce_limits_and_encode_frames() {
+    for role in [Role::Client, Role::Server] {
+        let cfg = Config::new(role, Limits { max_send: 2048, ..Limits::default() });
+        let (mut c, log) = mock::<true>(&cfg, ROOM);
+        assert_eq!(ready(c.send_text("hello €")), Ok(()));
+        assert_eq!(ready(c.send_binary(&[0xff, 0x00, 0xab])), Ok(()));
+        let large_text = "x".repeat(2000);
+        assert_eq!(ready(c.send_text(&large_text)), Ok(()));
+        let too_big_text = "y".repeat(2049);
+        assert_eq!(ready(c.send_text(&too_big_text)), Err(TxError::TooBig { max_send: 2048 }));
+        assert_eq!(ready(c.send_binary(&[1u8; 2049])), Err(TxError::TooBig { max_send: 2048 }));
+
+        let run = relay_reads(role, &sent(&log));
+        assert_eq!(run.end, None);
+        let got: Vec<(Kind, Vec<u8>)> = run.msgs.into_iter().map(|g| (g.kind, g.payload)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (Kind::Text, "hello €".as_bytes().to_vec()),
+                (Kind::Binary, vec![0xff, 0x00, 0xab]),
+                (Kind::Text, large_text.into_bytes()),
+            ]
+        );
+    }
+}

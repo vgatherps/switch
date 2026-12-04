@@ -128,11 +128,12 @@ fn write_frame(room: &mut [u8], b0: u8, payload: &[u8], mask: Option<[u8; 4]>) {
         room[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    let body = &mut room[h..h + len];
-    body.copy_from_slice(payload);
-    if let Some(k) = mask {
-        room[key_at..key_at + 4].copy_from_slice(&k);
-        crate::mask::apply(&mut room[h..h + len], Some(k), &mut 0);
+    match mask {
+        Some(k) => {
+            room[key_at..key_at + 4].copy_from_slice(&k);
+            crate::mask::copy_masked(&mut room[h..h + len], payload, k);
+        }
+        None => room[h..h + len].copy_from_slice(payload),
     }
 }
 
@@ -515,12 +516,17 @@ impl<L: PlainTx> TxCore<L> {
         Ok(())
     }
 
-    /// `send`'s checks, before anything changes.
-    pub(crate) fn check_send(&self, kind: Kind, payload: &[u8]) -> Result<(), TxError> {
+    fn check_send_validated(&self, len: usize) -> Result<(), TxError> {
         self.refuse()?;
-        if payload.len() > self.max_send {
+        if len > self.max_send {
             return Err(TxError::TooBig { max_send: self.max_send });
         }
+        Ok(())
+    }
+
+    /// `send`'s checks, before anything changes.
+    pub(crate) fn check_send(&self, kind: Kind, payload: &[u8]) -> Result<(), TxError> {
+        self.check_send_validated(payload.len())?;
         if kind == Kind::Text && core::str::from_utf8(payload).is_err() {
             return Err(TxError::InvalidText);
         }
@@ -688,6 +694,26 @@ impl<L: PlainTx> TxCore<L> {
     /// of it was sent; after, the rest goes out with the next call.
     pub(crate) async fn send(&mut self, kind: Kind, payload: &[u8]) -> Result<(), TxError> {
         self.check_send(kind, payload)?;
+        self.send_checked(kind, payload).await
+    }
+
+    /// Sends a UTF-8 text message without re-validating `text`.
+    pub(crate) async fn send_text(&mut self, text: &str) -> Result<(), TxError> {
+        self.send_validated(Kind::Text, text.as_bytes()).await
+    }
+
+    /// Sends a binary message without text validation.
+    pub(crate) async fn send_binary(&mut self, data: &[u8]) -> Result<(), TxError> {
+        self.send_validated(Kind::Binary, data).await
+    }
+
+    /// Sends `payload` whose kind/UTF-8 invariant is already established by the caller.
+    async fn send_validated(&mut self, kind: Kind, payload: &[u8]) -> Result<(), TxError> {
+        self.check_send_validated(payload.len())?;
+        self.send_checked(kind, payload).await
+    }
+
+    async fn send_checked(&mut self, kind: Kind, payload: &[u8]) -> Result<(), TxError> {
         self.drive(|c| c.next_job() != Job::Idle).await;
         // The drain changes only whether we can send (Local stays Open while we can).
         self.alive()?;

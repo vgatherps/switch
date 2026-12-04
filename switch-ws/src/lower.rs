@@ -9,7 +9,7 @@ use switch_tls::{Chunk, FrameTx, RxFrame, Sealed, TlsRx, TlsTx};
 ///
 /// Bytes are handed out as runs: raw TCP gives the unconsumed rest of the current frame, TLS
 /// one record's plaintext.
-pub(crate) trait PlainRx {
+pub trait PlainRx {
     type Frame: RxFrame;
     /// The send half the receive path needs per call (the TLS connection lives there).
     type Tx;
@@ -39,7 +39,7 @@ pub(crate) trait PlainRx {
 
 /// The send half below WebSocket: switch-tls's frame sender, plus the records the lower layer
 /// sends on its own.
-pub(crate) trait PlainTx: FrameTx {
+pub trait PlainTx: FrameTx {
     /// The plaintext of the record `seal_close` makes (TLS close_notify), which its `room`
     /// waits for; `None` for raw TCP, which ends with FIN alone and needs no frame.
     const CLOSE_RECORD_LEN: Option<usize>;
