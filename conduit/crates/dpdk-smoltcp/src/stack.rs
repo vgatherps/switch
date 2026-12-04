@@ -691,10 +691,7 @@ impl Stack {
             usize::from(self.ip_mtu),
             self.device.frame_source(),
         );
-        Ok(TcpHandle {
-            raw: handle,
-            queue: self.dropped.clone(),
-        })
+        Ok(TcpHandle::new(handle, self.dropped.clone()))
     }
 
     /// Bind a local UDP port on one owned address (`local_addr`) or on all of them (`None`);
@@ -710,10 +707,7 @@ impl Stack {
             UdpAddError::InvalidConfig(reason) => AddUdpError::InvalidConfig(reason),
             UdpAddError::Unaddressable => AddUdpError::Unaddressable,
         })?;
-        Ok(UdpHandle {
-            raw: handle,
-            queue: self.dropped.clone(),
-        })
+        Ok(UdpHandle::new(handle, self.dropped.clone()))
     }
 
     /// Read-only access to a UDP socket.
@@ -823,6 +817,23 @@ impl Stack {
         self.sockets.get_mut(raw)
     }
 
+    /// Like [`Self::tcp_mut`], but fires only `side`'s armed readiness token so
+    /// full-duplex reads and writes do not spuriously wake the opposite half.
+    pub fn tcp_mut_side(
+        &mut self,
+        handle: &TcpHandle,
+        side: ReadySide,
+    ) -> &mut tcp::Socket<'static> {
+        let raw = self.tcp_raw(handle);
+        self.sockets.get_mut_side(raw, side)
+    }
+
+    /// Like [`Self::tcp_mut`], but schedules egress without firing armed readiness tokens.
+    pub fn tcp_mut_no_fire(&mut self, handle: &TcpHandle) -> &mut tcp::Socket<'static> {
+        let raw = self.tcp_raw(handle);
+        self.sockets.get_mut_no_fire(raw)
+    }
+
     /// Queue `frame` on the socket by value (`tcp::Socket::send_frame`); it
     /// leaves in a later egress (`send` or `turn`). A frame that fits whole into the
     /// unsent tail frame within one segment is copied there and freed at once; any
@@ -836,7 +847,7 @@ impl Stack {
         handle: &TcpHandle,
         frame: ImmutableFrame,
     ) -> Result<(), (ImmutableFrame, tcp::SendFrameError)> {
-        self.tcp_mut(handle).send_frame(frame)
+        self.tcp_mut_side(handle, ReadySide::Tx).send_frame(frame)
     }
 
     /// Start connecting: queue a SYN to `remote` from `local` (a port, or an address and
@@ -1009,7 +1020,7 @@ impl Stack {
 
     fn tcp_raw(&self, handle: &TcpHandle) -> SocketHandle {
         assert!(
-            handle.queue.same(&self.dropped),
+            handle.belongs_to(&self.dropped),
             "TCP handle belongs to another Stack"
         );
         handle.raw
@@ -1017,7 +1028,7 @@ impl Stack {
 
     fn udp_raw(&self, handle: &UdpHandle) -> smoltcp::iface::UdpHandle {
         assert!(
-            handle.queue.same(&self.dropped),
+            handle.belongs_to(&self.dropped),
             "UDP handle belongs to another Stack"
         );
         handle.raw

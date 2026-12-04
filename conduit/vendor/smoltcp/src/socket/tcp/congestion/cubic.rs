@@ -31,6 +31,7 @@ pub struct Cubic {
     w_max: usize,      // window size prior to loss
     k: f64,            // cubic curve offset in seconds; depends only on w_max and mss
     w_est: f64,        // RFC 9438 §4.3 reno-friendly window, integrated per ACK
+    cwnd_cnt: f64,     // fractional byte accumulator for cubic growth near plateau / sub-ms RTT
     cwnd_prior: usize, // cwnd at the most recent congestion event; gates α_cubic
 }
 
@@ -99,6 +100,7 @@ impl Cubic {
             ssthresh: u32::MAX,
             k: 0.0,
             w_est: (DEFAULT_MSS * 2) as f64,
+            cwnd_cnt: 0.0,
             cwnd_prior: DEFAULT_MSS * 2,
 
             recovery_start: Instant::ZERO,
@@ -116,6 +118,7 @@ impl Cubic {
     pub fn set_initial_window(&mut self, bytes: usize) {
         self.cwnd = bytes;
         self.w_est = bytes as f64;
+        self.cwnd_cnt = 0.0;
     }
 
     pub fn on_handshake(&mut self, _now: Instant, initial_window: usize) {
@@ -125,6 +128,7 @@ impl Cubic {
             self.set_ssthresh(usize::MAX);
             self.cwnd = usize::from(self.mss);
             self.w_est = self.cwnd as f64;
+            self.cwnd_cnt = 0.0;
             self.set_recovery_start(None);
             self.in_fast_recovery = false;
         }
@@ -177,6 +181,7 @@ impl Cubic {
             self.in_fast_recovery = false;
             self.cwnd = self.ssthresh();
             self.w_est = self.cwnd as f64;
+            self.cwnd_cnt = 0.0;
             return;
         } else if self.cwnd < self.ssthresh() {
             // Slow start: add the acknowledged bytes to `cwnd`.
@@ -200,6 +205,7 @@ impl Cubic {
                 self.w_max = self.cwnd;
                 self.k = 0.0;
                 self.w_est = self.cwnd as f64;
+                self.cwnd_cnt = 0.0;
                 self.set_recovery_start(Some(now));
                 now
             }
@@ -232,6 +238,7 @@ impl Cubic {
 
         // RFC 9438 §4.3: use the suggested window that grows fastest.
         if w_cubic < w_est {
+            self.cwnd_cnt = 0.0;
             if self.cwnd < self.rwnd as usize {
                 self.cwnd = (w_est as usize).clamp(self.cwnd, self.rwnd as usize);
             }
@@ -241,23 +248,27 @@ impl Cubic {
 
         // RFC 9438 §4.2: the congestion window target is W_cubic one RTT into the future.
         let w_cubic_target = {
-            // srtt is in micros; floor at 1 ms so sub-ms RTTs don't ruin the lookahead.
-            let srtt = u64::from(rtt.smoothed_rtt()).max(1000);
+            // srtt is in micros; floor at 1 µs so unmeasured RTTs don't zero the lookahead
+            // while preserving true sub-millisecond datacenter RTTs.
+            let srtt = u64::from(rtt.smoothed_rtt()).max(1);
 
             let t_ahead = (t as f64 + srtt as f64) / 1_000_000.0;
             let raw = c_as_bytes * (t_ahead - self.k).powi(3) + self.w_max as f64;
             raw.min(1.5 * self.cwnd as f64) // clamp to avoid increasing faster than slow-start would
         };
 
-        // TODO: clamps to 0 on small w_cubic_target (i.e. close to plateau)
-        // add additional counter (linux `cwnd_cnt`?) to track "lost" bytes
         if self.cwnd < self.rwnd as usize {
-            let increment = (w_cubic_target as usize).saturating_sub(self.cwnd) * len / self.cwnd;
-            self.cwnd = self
-                .cwnd
-                .checked_add(increment)
-                .expect("cubic cwnd must fit in usize")
-                .min(self.rwnd as usize);
+            let delta = (w_cubic_target - self.cwnd as f64).max(0.0);
+            self.cwnd_cnt += delta * (len as f64) / (self.cwnd as f64);
+            let increment = self.cwnd_cnt as usize;
+            if increment > 0 {
+                self.cwnd_cnt -= increment as f64;
+                self.cwnd = self
+                    .cwnd
+                    .checked_add(increment)
+                    .expect("cubic cwnd must fit in usize")
+                    .min(self.rwnd as usize);
+            }
         }
         self.cwnd = self.cwnd.max(usize::from(self.mss));
     }
@@ -314,6 +325,7 @@ impl Cubic {
 
             self.set_recovery_start(Some(now));
             self.in_fast_recovery = true;
+            self.cwnd_cnt = 0.0;
             self.recompute_k();
         }
     }
@@ -331,6 +343,7 @@ impl Cubic {
 
         self.cwnd = usize::from(self.mss);
         self.cwnd_prior = in_flight;
+        self.cwnd_cnt = 0.0;
 
         // RFC 9438 §4.8: defer W_max and K reset to the start of the next CA stage.
         self.set_recovery_start(None);
@@ -962,6 +975,37 @@ mod test {
         assert!(
             max_err < 0.0005,
             "cube_root({max_err_at}) = {max_err_found}, expected ~{max_err_expected}, rel err {max_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn sub_ms_rtt_near_plateau_grows_without_stalling() {
+        let mut cubic = Cubic::new();
+        cubic.set_mss(1448);
+        cubic.set_initial_window(1_048_576);
+        cubic.set_remote_window(4 * 1_048_576);
+        cubic.w_max = 1_048_576;
+        cubic.cwnd_prior = 1_048_576;
+        cubic.k = 0.0;
+        cubic.w_est = 0.0; // stay on the cubic branch
+        cubic.set_ssthresh(1_048_576);
+        cubic.set_recovery_start(Some(Instant::ZERO));
+
+        // 50 µs datacenter RTT: previously floored at 1000 µs and truncated
+        // (w_cubic_target - cwnd) * len / cwnd to 0 near 1 MiB.
+        let mut rtt = SmoothedRtt::default();
+        rtt.sample(50);
+        assert_eq!(rtt.smoothed_rtt(), 50);
+
+        let before = cubic.window();
+        // Drive 500 ACKs spaced 50 µs apart past the plateau.
+        for i in 1..=500 {
+            let now = Instant::from_micros(i * 50 + 500_000);
+            cubic.on_ack(now, 1448, before, &rtt);
+        }
+        assert!(
+            cubic.window() > before,
+            "cwnd stalled at {before} under 50 us RTT near 1 MiB plateau"
         );
     }
 }

@@ -106,15 +106,17 @@ impl UdpDatagram {
 
 #[derive(Debug)]
 struct QueuedDatagram {
-    frame: RxBuf,
+    frame: Option<RxBuf>,
     src: IpEndpoint,
     dst_addr: Ipv4Address,
-    shared: Rc<RxShared>,
+    shared: Option<Rc<RxShared>>,
 }
 
 impl Drop for QueuedDatagram {
     fn drop(&mut self) {
-        self.shared.release();
+        if let Some(shared) = self.shared.take() {
+            shared.release();
+        }
     }
 }
 
@@ -145,16 +147,13 @@ impl UdpSocket {
         self.peer
     }
 
-    #[allow(unsafe_code)]
     pub fn recv(&mut self) -> Option<UdpDatagram> {
         // Keep the unique RxBuf and queue credit unchanged until hand-out.
-        let queued = core::mem::ManuallyDrop::new(self.queue.pop_front()?);
-        let rx_timestamp = queued.frame.rx_timestamp();
-        // SAFETY: transfer the unique buffer and its single accounting reference
-        // together, suppressing the queued datagram's release.
-        let frame = unsafe {
-            core::ptr::read(&queued.frame).into_frame(Some(core::ptr::read(&queued.shared)))
-        };
+        let mut queued = self.queue.pop_front()?;
+        let frame = queued.frame.take().expect("queued UDP datagram missing frame");
+        let shared = queued.shared.take();
+        let rx_timestamp = frame.rx_timestamp();
+        let frame = frame.into_frame(shared);
         Some(UdpDatagram { frame, src: queued.src, dst_addr: queued.dst_addr, rx_timestamp })
     }
 
@@ -349,10 +348,10 @@ impl UdpSet {
         frame.narrow(pending.payload);
         socket.shared.hold();
         socket.queue.push_back(QueuedDatagram {
-            frame,
+            frame: Some(frame),
             src: pending.src,
             dst_addr: pending.dst_addr,
-            shared: socket.shared.clone(),
+            shared: Some(socket.shared.clone()),
         });
     }
 }
