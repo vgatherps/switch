@@ -1484,7 +1484,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "smoltcp",
 ]
 
 [[package]]

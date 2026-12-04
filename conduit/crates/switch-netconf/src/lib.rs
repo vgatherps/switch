@@ -6,11 +6,13 @@
 //! operators in `docs/operations/config.md`. The modules [`discover`], [`rediscover`],
 //! [`devbind`] and [`imds`] are the command's internals. The crate needs no DPDK.
 
+mod addr;
 mod aws;
 mod config;
 pub mod discover;
 pub mod imds;
 
+pub use addr::{AddrParseError, Ipv4Cidr, MacAddr};
 pub use config::{Config, ConfigError, Device, EalConfig, Offloads, PathRule, PciDevice};
 pub mod devbind;
 pub mod rediscover;

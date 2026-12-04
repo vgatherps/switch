@@ -40,7 +40,7 @@ pub(crate) fn merge(
             .any(|old| old.why != "vpc" && old.why != "default" && old.prefix == p.prefix)
     }));
     discovered.paths = paths;
-    Config::from_json(&discovered.to_json())
+    discovered.validate_and_normalize()
 }
 
 pub fn load_existing(path: &Path) -> Result<Option<Config>, ConfigError> {
@@ -133,25 +133,38 @@ pub fn write(
     };
     let mut changed = Vec::new();
     if let Some(old) = previous {
-        let old = serde_json::to_value(old).map_err(|e| ConfigError(e.to_string()))?;
-        let new = serde_json::to_value(&config).map_err(|e| ConfigError(e.to_string()))?;
-        for key in [
-            "version",
-            "device",
-            "mac",
-            "ipv4",
-            "gateway",
-            "owned_ipv4",
-            "mtu",
-            "paths",
-            "offloads",
-            "rx_timestamps",
-            "descriptors",
-            "eal",
-        ] {
-            if old[key] != new[key] {
-                changed.push(key);
-            }
+        if old.device != config.device {
+            changed.push("device");
+        }
+        if old.mac != config.mac {
+            changed.push("mac");
+        }
+        if old.ipv4 != config.ipv4 {
+            changed.push("ipv4");
+        }
+        if old.gateway != config.gateway {
+            changed.push("gateway");
+        }
+        if old.owned_ipv4 != config.owned_ipv4 {
+            changed.push("owned_ipv4");
+        }
+        if old.mtu != config.mtu {
+            changed.push("mtu");
+        }
+        if old.paths != config.paths {
+            changed.push("paths");
+        }
+        if old.offloads != config.offloads {
+            changed.push("offloads");
+        }
+        if old.rx_timestamps != config.rx_timestamps {
+            changed.push("rx_timestamps");
+        }
+        if old.descriptors != config.descriptors {
+            changed.push("descriptors");
+        }
+        if old.eal != config.eal {
+            changed.push("eal");
         }
     }
     write_atomically(path, config.to_json().as_bytes(), previous.is_some())?;

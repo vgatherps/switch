@@ -1,12 +1,13 @@
 use crate::{
     discover::{choose_address, DiscoverError, Kernel},
     imds::Imds,
+    Ipv4Cidr,
 };
-use smoltcp::wire::{Ipv4Address, Ipv4Cidr};
+use std::net::Ipv4Addr;
 
 pub(crate) struct Aws {
     pub(crate) ipv4: Ipv4Cidr,
-    pub(crate) gateway: Ipv4Address,
+    pub(crate) gateway: Ipv4Addr,
     pub(crate) vpc_blocks: Vec<Ipv4Cidr>,
     /// Every IMDS `local-ipv4s` address as a /32, then every `ipv4-prefix` block.
     pub(crate) owned_ipv4: Vec<Ipv4Cidr>,
@@ -16,7 +17,7 @@ pub(crate) struct Aws {
 pub(crate) fn derive(
     imds: &Imds,
     kernel: &Kernel,
-    select: Option<Ipv4Address>,
+    select: Option<Ipv4Addr>,
 ) -> Result<Aws, DiscoverError> {
     let token = imds.token().map_err(|e| DiscoverError(e.to_string()))?;
     let mac = kernel
@@ -44,7 +45,7 @@ pub(crate) fn derive(
         )));
     }
     let local = required("local-ipv4s")?;
-    let addresses: Vec<Ipv4Address> = items(&local)
+    let addresses: Vec<Ipv4Addr> = items(&local)
         .map(|s| {
             s.parse().map_err(|_| {
                 DiscoverError(format!("IMDS local-ipv4s has invalid IPv4 address {s}"))
@@ -53,7 +54,7 @@ pub(crate) fn derive(
         .collect::<Result<_, _>>()?;
     let subnet = required("subnet-ipv4-cidr-block")?;
     let subnet = parse_block(subnet.trim(), "subnet-ipv4-cidr-block")?;
-    let not_in_imds = |address: Ipv4Address| {
+    let not_in_imds = |address: Ipv4Addr| {
         DiscoverError(format!(
             "{address} is not in IMDS local-ipv4s ({})",
             addresses
@@ -86,7 +87,7 @@ pub(crate) fn derive(
         chosen
     };
     let base = u32::from_be_bytes(subnet.address().octets());
-    let gateway = Ipv4Address::from(
+    let gateway = Ipv4Addr::from(
         base.checked_add(1)
             .ok_or_else(|| DiscoverError(format!("IMDS subnet {subnet} gateway overflows IPv4")))?
             .to_be_bytes(),
