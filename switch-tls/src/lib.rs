@@ -151,6 +151,24 @@ pub trait FrameTx {
     /// the FIN acked), or the transport can deliver nothing more (reset). What was sent may
     /// otherwise still sit in the transport, lost if it is torn down now.
     fn delivered(&mut self) -> impl Future<Output = ()>;
+
+    /// Non-blocking [`alloc`](Self::alloc): returns `Poll::Ready` if a frame or error is
+    /// immediately available, or `Poll::Pending` without parking.
+    fn try_alloc(&mut self) -> core::task::Poll<Result<Self::Frame, Self::Error>> {
+        core::task::Poll::Pending
+    }
+
+    /// Non-blocking [`room`](Self::room): returns `Poll::Ready` if room for `len` plaintext bytes
+    /// (or an error) is immediately available, or `Poll::Pending` without parking.
+    fn try_room(&mut self, _len: usize) -> core::task::Poll<Result<(), Self::Error>> {
+        core::task::Poll::Pending
+    }
+
+    /// Non-blocking [`delivered`](Self::delivered): returns `Poll::Ready(())` once delivered or
+    /// closed, or `Poll::Pending` without parking.
+    fn try_delivered(&mut self) -> core::task::Poll<()> {
+        core::task::Poll::Pending
+    }
 }
 
 /// Why receiving failed. Receiving and sending are both over: later receives return the same

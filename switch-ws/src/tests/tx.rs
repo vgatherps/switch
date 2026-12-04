@@ -198,6 +198,41 @@ impl<const TLS: bool> FrameTx for MockTx<TLS> {
     async fn delivered(&mut self) {
         let _ = self.wait("delivered", |l| !l.delivered).await;
     }
+
+    fn try_alloc(&mut self) -> Poll<Result<MockFrame, Dead>> {
+        let mut log = self.log.borrow_mut();
+        if log.dead {
+            return Poll::Ready(Err(Dead));
+        }
+        if log.frames == Some(0) {
+            return Poll::Pending;
+        }
+        if let Some(n) = &mut log.frames {
+            *n -= 1;
+        }
+        log.allocs += 1;
+        Poll::Ready(Ok(MockFrame { buf: vec![FILL; HEAD + self.room + TAIL], _live: log.live.clone() }))
+    }
+
+    fn try_room(&mut self, len: usize) -> Poll<Result<(), Dead>> {
+        let log = self.log.borrow();
+        if log.dead {
+            Poll::Ready(Err(Dead))
+        } else if log.room.is_some_and(|r| r < len) {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn try_delivered(&mut self) -> Poll<()> {
+        let log = self.log.borrow();
+        if log.dead || log.delivered {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 impl<const TLS: bool> PlainTx for MockTx<TLS> {

@@ -441,6 +441,9 @@ fn wss_recv_owned_echo_without_recv_with_sender() {
         async fn recv(&mut self) -> Result<OwnedFrame, InputEnd> {
             self.0.pop_front().ok_or(InputEnd::Fin)
         }
+        fn try_recv(&mut self) -> Option<Result<OwnedFrame, InputEnd>> {
+            Some(self.0.pop_front().ok_or(InputEnd::Fin))
+        }
     }
 
     let Peer { tx, wire, mut server } = connect();

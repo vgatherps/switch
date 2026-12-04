@@ -9,6 +9,7 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
+use std::task::Poll;
 
 use rustls::ClientConfig;
 pub use switch_tls::net::SetupError;
@@ -22,6 +23,7 @@ use crate::rx::{Config, Kind, Limits, Message, OwnedMessage, Role, WsRx};
 use crate::session::{Input, InputEnd, Session};
 pub use crate::tx::Failure;
 use crate::tx::{TxCore, TxError, max_control_frame};
+pub use crate::upgrade::ConnectOptions;
 use crate::upgrade::{self, UpgradeError};
 
 /// Raw TCP sends nothing of its own and ends with FIN alone.
@@ -234,6 +236,23 @@ pub async fn connect_with_headers(
     Ok(Conn(session(tls.rx, tls.tx, tls.tcp, Config::new(Role::Client, limits))))
 }
 
+/// Like [`connect`], configured with [`ConnectOptions`] (custom HTTP Upgrade request headers
+/// such as `Authorization`, `X-API-Key`, or `Origin`, plus message [`Limits`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn wss_connect_with(
+    handle: &NetHandle,
+    stream: TcpStream,
+    config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    path: &str,
+    options: &ConnectOptions,
+) -> Result<Wss, Error> {
+    let headers: Vec<(&str, &str)> =
+        options.extra_headers().iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    connect_with_headers(handle, stream, config, host, port, path, &headers, options.limits).await
+}
+
 /// Opens a `ws://` connection on `stream`, a TCP stream connected from `handle`'s Net: the
 /// WebSocket upgrade for `path`. The connection keeps to `limits`. Errors are listed on
 /// [`Error`].
@@ -273,6 +292,21 @@ pub async fn connect_ws_with_headers(
     let head = read_head(&mut rx, &mut tx, &mut tcp).await?;
     upgrade::check(&head, &key).map_err(Error::Upgrade)?;
     Ok(Conn(session(rx, tx, tcp, Config::new(Role::Client, limits))))
+}
+
+/// Like [`connect_ws`], configured with [`ConnectOptions`] (custom HTTP Upgrade request headers
+/// and message [`Limits`]).
+pub async fn ws_connect_with(
+    handle: &NetHandle,
+    stream: TcpStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    options: &ConnectOptions,
+) -> Result<Ws, Error> {
+    let headers: Vec<(&str, &str)> =
+        options.extra_headers().iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    connect_ws_with_headers(handle, stream, host, port, path, &headers, options.limits).await
 }
 
 /// Serves the `ws://` upgrade on `stream`, a TCP stream accepted from `handle`'s Net: reads
@@ -435,6 +469,31 @@ impl<T: sealed::Transport> Conn<T> {
         self.0.recv_owned().await.map_err(Error::Failed)
     }
 
+    /// Non-blocking [`recv`](Self::recv): drains any immediately available TCP frames, answers
+    /// incoming Ping/Close control frames, services ready outgoing work without waiting, and
+    /// returns:
+    /// - `Ok(Poll::Ready(Some(msg)))` when a complete data message is ready,
+    /// - `Ok(Poll::Ready(None))` once the close handshake completed cleanly,
+    /// - `Ok(Poll::Pending)` when still open with no complete message ready yet,
+    /// - `Err(Error::Failed(f))` if the connection failed and owed output finished.
+    pub fn try_recv(&mut self) -> Result<Poll<Option<Message<'_>>>, Error> {
+        self.0.try_recv().map_err(Error::Failed)
+    }
+
+    /// Non-blocking control-frame service for send-heavy tasks that do not continuously call
+    /// [`recv`](Self::recv).
+    ///
+    /// Drains immediately available TCP input until no more bytes are ready or a complete data
+    /// message is buffered (leaving that message unread for a later [`recv`](Self::recv) or
+    /// [`try_recv`](Self::try_recv)), answers any received Ping/Close frames, and flushes ready
+    /// outgoing control frames, `close_notify`, or FIN without waiting.
+    ///
+    /// Returns `Ok(Poll::Pending)` while open, `Ok(Poll::Ready(()))` once closed cleanly, or
+    /// `Err(Error::Failed(f))` on failure.
+    pub fn poll_control(&mut self) -> Result<Poll<()>, Error> {
+        self.0.poll_control().map_err(Error::Failed)
+    }
+
     /// Sends `payload` as one message, after what earlier calls left, and returns once all of
     /// it is handed to TCP. A message that fits one frame goes out as one WebSocket frame; a
     /// longer one is copied once into a buffer and sent a WebSocket frame at a time. It is never
@@ -527,5 +586,14 @@ impl Input for TcpRx {
             NetError::Finished => InputEnd::Fin,
             _ => InputEnd::Reset,
         })
+    }
+
+    fn try_recv(&mut self) -> Option<Result<TcpFrame, InputEnd>> {
+        match TcpRx::try_recv(self) {
+            Ok(Some(frame)) => Some(Ok(frame)),
+            Ok(None) => None,
+            Err(NetError::Finished) => Some(Err(InputEnd::Fin)),
+            Err(_) => Some(Err(InputEnd::Reset)),
+        }
     }
 }

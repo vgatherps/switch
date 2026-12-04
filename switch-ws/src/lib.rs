@@ -22,4 +22,4 @@ pub mod net;
 mod tests;
 
 pub use rx::{Kind, Limits, Message, OwnedMessage, Payload, ProtocolError};
-pub use upgrade::UpgradeError;
+pub use upgrade::{ConnectOptions, UpgradeError};

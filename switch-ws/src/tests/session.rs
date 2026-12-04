@@ -104,6 +104,15 @@ impl Input for MockInput {
         })
         .await
     }
+
+    fn try_recv(&mut self) -> Option<Result<LiveFrame, InputEnd>> {
+        let mut i = self.0.borrow_mut();
+        if let Some(data) = i.frames.pop_front() {
+            i.taken += 1;
+            return Some(Ok(LiveFrame { data, stamp: i.taken - 1, _live: i.live.clone() }));
+        }
+        i.end.map(Err)
+    }
 }
 
 type RawSession = Session<Raw<LiveFrame, MockTx<false>>, MockTx<false>, MockInput>;
@@ -813,3 +822,38 @@ fn recv_dropped_at_any_wait_loses_nothing() {
         }
     }
 }
+
+#[test]
+fn poll_control_and_try_recv_handle_ping_data_and_close() {
+    let (mut s, log, input) = raw();
+    // Idle: neither blocks.
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert!(matches!(s.try_recv(), Ok(Poll::Pending)));
+
+    // Ping arrives: poll_control answers with Pong immediately without blocking.
+    feed(&input, &client_frame(PING, b"hb"), false);
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert_eq!(sent(&log), [encode(fin(PONG), None, b"hb")]);
+
+    // Ping followed by Text in one burst: poll_control sends Pong and preserves Text for try_recv.
+    let mut burst = client_frame(PING, b"p2");
+    burst.extend_from_slice(&client_frame(TEXT, b"order-ack"));
+    feed(&input, &burst, false);
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert_eq!(sent(&log).last().map(Vec::as_slice), Some(encode(fin(PONG), None, b"p2").as_slice()));
+    match s.try_recv() {
+        Ok(Poll::Ready(Some(m))) => {
+            assert_eq!(m.kind(), Kind::Text);
+            assert_eq!(m.text(), Some("order-ack"));
+        }
+        other => panic!("expected Ready(Some(order-ack)), got {:?}", other.map(|p| p.map(|o| o.map(|m| m.bytes().to_vec())))),
+    }
+    assert!(matches!(s.try_recv(), Ok(Poll::Pending)));
+
+    // Peer close arrives: poll_control echoes close, sends FIN, and reports Ready(()).
+    feed(&input, &client_frame(CLOSE, &1000u16.to_be_bytes()), false);
+    assert_eq!(s.poll_control(), Ok(Poll::Ready(())));
+    assert_eq!(log.borrow().shutdowns, 1);
+    assert!(matches!(s.try_recv(), Ok(Poll::Ready(None))));
+}
+
