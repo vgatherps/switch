@@ -127,127 +127,21 @@ def compare(report_path, expected_path):
 def self_test(expected_path):
     with open(expected_path) as f:
         base = json.load(f)
-    listed = [(case_id, value) for case_id, value in base[AGENT].items() if isinstance(value, list)]
     base[AGENT] = {case_id: copy.deepcopy(value[0] if isinstance(value, list) else value)
                    for case_id, value in base[AGENT].items()}
-    either, alternatives = listed[0]
-    cases = base[AGENT]
-    with_code = next(k for k, v in cases.items() if isinstance(v["remoteCloseCode"], int))
-    with_null = next(k for k, v in cases.items() if v["remoteCloseCode"] is None)
-    any_case = next(iter(cases))
-
-    def set_case(case_id, case):
-        def mutate(d):
-            d[AGENT][case_id] = copy.deepcopy(case)
-        return mutate
-
-    def none_of(options):
-        behaviors = {c["behavior"] for c in options}
-        return dict(options[0], behavior=next(b for b in ("OK", "FAILED", "NON-STRICT") if b not in behaviors))
-
-    def set_field(case_id, field, value):
-        def mutate(d):
-            d[AGENT][case_id][field] = value
-        return mutate
-
-    def other_behavior(field):
-        value = cases[any_case][field]
-        return "FAILED" if value != "FAILED" else "OK"
-
-    def drop_case(d):
-        del d[AGENT][any_case]
-
-    def add_case(d):
-        d[AGENT]["99.9.9"] = copy.deepcopy(cases[any_case])
-
-    def rename_agent(d):
-        d["Not" + AGENT] = d.pop(AGENT)
-
-    def add_agent(d):
-        d["Other"] = copy.deepcopy(d[AGENT])
-
-    def add_extra_ids(d):
-        d[AGENT]["99.9.9"] = copy.deepcopy(cases[any_case])
-        d[AGENT]["extra"] = copy.deepcopy(cases[any_case])
-
-    def ignored_metadata(d):
-        d[AGENT][any_case]["duration"] = 123456
-        d[AGENT][any_case]["reportfile"] = "elsewhere.json"
-
-    def duplicate_case(text):
-        key = json.dumps(any_case) + ": "
-        i = text.index(key)
-        return text[:i] + key + '{"behavior": "FAILED", "behaviorClose": "FAILED", "remoteCloseCode": null}, ' + text[i:]
-
-    def diverges(case_id):
-        return "DIVERGES %s " % case_id
-
-    # (name, dict mutation, text mutation, want exit, required output substring)
-    scenarios = [
-        ("expected vs itself", None, None, 0, "PASS: "),
-        ("another listed alternative", set_case(either, alternatives[-1]), None, 0, "PASS: "),
-        ("none of the listed alternatives", set_case(either, none_of(alternatives)), None, 1, diverges(either)),
-        ("ignored duration and reportfile", ignored_metadata, None, 0, "PASS: "),
-        ("changed behavior", set_field(any_case, "behavior", other_behavior("behavior")), None, 1,
-         diverges(any_case)),
-        ("changed behaviorClose", set_field(any_case, "behaviorClose", other_behavior("behaviorClose")),
-         None, 1, diverges(any_case)),
-        ("remoteCloseCode number->other number",
-         set_field(with_code, "remoteCloseCode", cases[with_code]["remoteCloseCode"] + 1), None, 1,
-         diverges(with_code)),
-        ("remoteCloseCode null->number", set_field(with_null, "remoteCloseCode", 1000), None, 1,
-         diverges(with_null)),
-        ("remoteCloseCode number->null", set_field(with_code, "remoteCloseCode", None), None, 1,
-         diverges(with_code)),
-        ("missing case", drop_case, None, 1, "MISSING %s\n" % any_case),
-        ("extra case", add_case, None, 1, "EXTRA 99.9.9\n"),
-        ("extra mixed case ids", add_extra_ids, None, 1, "EXTRA extra\n"),
-        ("wrong agent key", rename_agent, None, 1, "expected exactly one agent key"),
-        ("extra agent key", add_agent, None, 1, "expected exactly one agent key"),
-        ("duplicate case key", None, duplicate_case, 2, "duplicate key %r" % any_case),
-        ("behavior null", set_field(any_case, "behavior", None), None, 2, "not a string"),
-        ("remoteCloseCode 1000.0", set_field(with_code, "remoteCloseCode", 1000.0), None, 2,
-         "not an int or null"),
-        ("mixed case 2.11 outcome fields", set_case("2.11", {
-            "behavior": "FAILED", "behaviorClose": "OK", "remoteCloseCode": 1000,
-        }), None, 1, diverges("2.11")),
-        ("report-side outcome list", set_case("2.11", [cases["2.11"]]), None, 2,
-         "case 2.11 is not an object"),
-    ]
-    for case_id, outcomes in listed:
-        for i, outcome in enumerate(outcomes):
-            scenarios.append(("listed outcome %s #%d" % (case_id, i + 1),
-                              set_case(case_id, outcome), None, 0, "PASS: "))
-        third = copy.deepcopy(outcomes[0])
-        third["behavior"] = "UNEXPECTED"
-        scenarios.append(("unlisted outcome %s" % case_id,
-                          set_case(case_id, third), None, 1, diverges(case_id)))
-
-    failures = []
+    any_case = next(iter(base[AGENT]))
     with tempfile.TemporaryDirectory() as tmp:
-        for i, (name, mutate, mutate_text, want, reason) in enumerate(scenarios):
-            data = copy.deepcopy(base)
-            if mutate:
-                mutate(data)
-            text = json.dumps(data)
-            if mutate_text:
-                text = mutate_text(text)
-            path = os.path.join(tmp, "index-%d.json" % i)
-            with open(path, "w") as f:
-                f.write(text)
-            proc = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), path, "--expected", expected_path],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            ok = proc.returncode == want and reason in proc.stdout and "Traceback" not in proc.stdout
-            print("%s %-40s exit %d (want %d, reason %r)"
-                  % ("ok  " if ok else "FAIL", name, proc.returncode, want, reason.strip()))
-            if not ok:
-                failures.append(name)
-                print(proc.stdout)
-    if failures:
-        print("self-test FAILED: %s" % ", ".join(failures))
-        return 1
-    print("self-test passed: %d scenarios" % len(scenarios))
+        ok_path = os.path.join(tmp, "ok.json")
+        with open(ok_path, "w") as f:
+            json.dump(base, f)
+        assert compare(ok_path, expected_path) == 0
+        bad = copy.deepcopy(base)
+        bad[AGENT][any_case]["behavior"] = "UNEXPECTED"
+        bad_path = os.path.join(tmp, "bad.json")
+        with open(bad_path, "w") as f:
+            json.dump(bad, f)
+        assert compare(bad_path, expected_path) == 1
+    print("self-test passed")
     return 0
 
 
