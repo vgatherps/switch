@@ -1,8 +1,9 @@
 //! A single-threaded channel for one value, received by a switch task.
 //!
 //! [`channel`] costs one heap allocation. Neither half is `Send` or `Sync`: the channel
-//! connects code on one thread, such as two tasks, or the program's loop and a task. The
-//! [`Receiver`] must be awaited by a switch task, which it parks while it waits.
+//! connects code on one thread, such as two tasks, or the program's loop and a task.
+//! Awaiting a [`Receiver`] requires a switch task, which it parks while it waits;
+//! [`Receiver::try_recv`] may be called anywhere on the same thread.
 
 use std::cell::Cell;
 use std::fmt;
