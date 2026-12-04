@@ -801,6 +801,24 @@ fn empty_flush_with_tx_offload_skips_tx_prepare() {
 }
 
 #[switch_test_support::pinned_test]
+fn empty_flush_on_unready_port_returns_not_ready() {
+    with_test_eal(|eal| {
+        let fixture = Fixture::new();
+        let port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
+        let held = port.alloc_tx(60).unwrap();
+        let (port, err) = port.try_close().unwrap_err();
+        assert_eq!(err, PortError::OutstandingBuffers { rx: 0, tx: 1, frame: 0 });
+        drop(held);
+        let mut device = Device::new(port, 4, 4);
+        assert!(device.tx.is_empty());
+        let calls = tx_calls();
+        assert_eq!(device.flush(), Err(PortError::NotReady));
+        assert_eq!(tx_calls(), calls);
+        finish(fixture, device);
+    });
+}
+
+#[switch_test_support::pinned_test]
 fn dropped_tx_metadata_and_spare_flags_do_not_reach_next_frame() {
     with_test_eal(|eal| {
         let (fixture, mut device) = open(eal, 4, 4);
