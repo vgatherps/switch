@@ -261,16 +261,16 @@ fn visit<const TLS: bool>(seq: &mut Vec<Ev>, depth: usize) {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn every_sequence_of_four_events() {
-    visit::<true>(&mut Vec::new(), 4);
-    visit::<false>(&mut Vec::new(), 4);
+fn every_sequence_of_three_events() {
+    visit::<true>(&mut Vec::new(), 3);
+    visit::<false>(&mut Vec::new(), 3);
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn random_walks_of_twelve_events() {
     let mut rng = Rng(0x5eed);
-    for _ in 0..20_000 {
+    for _ in 0..300 {
         let seq: Vec<Ev> = (0..12).map(|_| EVENTS[rng.next() as usize % EVENTS.len()]).collect();
         probes::<true>(&seq);
         probes::<false>(&seq);

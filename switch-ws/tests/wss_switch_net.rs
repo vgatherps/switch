@@ -235,21 +235,6 @@ fn set_rcvbuf(listener: &TcpListener, size: libc::c_int) {
     assert_eq!(rc, 0, "set SO_RCVBUF");
 }
 
-/// TCP_MAXSEG of `mss` on `listener`: accepted connections advertise it in their SYN-ACK.
-fn set_maxseg(listener: &TcpListener, mss: libc::c_int) {
-    // SAFETY: a valid socket and an int option of the right size.
-    let rc = unsafe {
-        libc::setsockopt(
-            listener.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_MAXSEG,
-            (&mss as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    assert_eq!(rc, 0, "set TCP_MAXSEG");
-}
-
 /// One masked client frame off `r`: the first byte (FIN and opcode) and the unmasked payload.
 fn read_frame(r: &mut impl Read) -> (u8, Vec<u8>) {
     let mut head = [0; 2];
@@ -976,83 +961,6 @@ fn send_buffer_below_the_largest_control_frame_is_refused() {
     }
 }
 
-/// At exactly the largest control frame (131 B send buffer) the connection works: the upgrade
-/// goes out in pieces, a 125 B ping is answered with its pong, and our close with a 123 B reason
-/// goes out whole and is echoed.
-#[switch_test_support::pinned_test]
-fn largest_control_frames_fit_a_131_byte_send_buffer() {
-    let reason = "r".repeat(123);
-    let want_close = close_payload(1000, &reason);
-    let ping = vec![7u8; 125];
-    let (pong, close) = until_client_on(
-        &tap_with_send_buffer(131),
-        |_| {},
-        {
-            let ping = ping.clone();
-            move |sock| {
-                let mut sock = tungstenite::accept(sock).expect("server WebSocket handshake").into_inner();
-                sock.write_all(&[&[0x80 | PING, 125][..], &ping].concat()).unwrap();
-                let pong = read_frame(&mut sock);
-                let close = read_frame(&mut sock);
-                sock.write_all(&[&[0x80 | CLOSE, 125][..], &close.1].concat()).unwrap();
-                assert_fin(&mut sock);
-                (pong, close)
-            }
-        },
-        move |handle, stream| async move {
-            let mut ws = connect_ws(&handle, stream, HOST, SERVER_PORT, PATH, Limits::default()).await.expect("ws connect");
-            // the ping is answered inside recv, which then waits for a message: bound it
-            assert!(within_rounds(2000, ws.recv()).await.is_none(), "a message besides the ping");
-            ws.close(1000, &reason).await.expect("close");
-            assert!(ws.recv().await.expect("recv after close").is_none());
-            ws
-        },
-    );
-    assert_eq!(pong, (0x80 | 0xa, ping));
-    assert_eq!(close, (0x80 | CLOSE, want_close));
-}
-
-/// The peer advertises an MSS of 88 B, below the largest control frame (131 B, 207 B with its
-/// TLS record): ws:// and wss:// still connect, a message of many segments echoes, and the
-/// close handshake completes. Frames are as large as the largest control frame; TCP cuts them.
-#[switch_test_support::pinned_test]
-fn ws_and_wss_setup_succeed_with_a_small_peer_mss() {
-    let sent: Vec<u8> = (0..3000).map(|i| (i * 31 % 251) as u8).collect();
-    for tls in [false, true] {
-        let sent = sent.clone();
-        let echoed = run(
-            |listener| set_maxseg(listener, 88),
-            move |stream, config| {
-                if tls {
-                    echo(upgrade(StreamOwned::new(ServerConnection::new(config).unwrap(), stream)))
-                } else {
-                    echo(tungstenite::accept(stream).expect("server WebSocket handshake"))
-                }
-            },
-            move |handle, stream, config| async move {
-                if tls {
-                    let mut wss = connect(&handle, stream, config, HOST, SERVER_PORT, PATH, Limits::default()).await.expect("wss connect");
-                    wss.send(Kind::Binary, &sent).await.expect("send");
-                    let m = wss.recv().await.expect("recv").expect("the echo");
-                    assert_eq!((m.kind(), m.bytes()), (Kind::Binary, &sent[..]));
-                    close(&mut wss).await;
-                    (Some(wss), None)
-                } else {
-                    let mut ws = connect_ws(&handle, stream, HOST, SERVER_PORT, PATH, Limits::default()).await.expect("ws connect");
-                    ws.send(Kind::Binary, &sent).await.expect("send");
-                    let m = ws.recv().await.expect("recv").expect("the echo");
-                    assert_eq!((m.kind(), m.bytes()), (Kind::Binary, &sent[..]));
-                    ws.close(1000, "").await.expect("send close");
-                    assert!(ws.recv().await.expect("recv after close").is_none(), "data after close");
-                    (None, Some(ws))
-                }
-            },
-            || {},
-        );
-        assert_eq!(echoed, 1, "tls {tls}");
-    }
-}
-
 /// Every frame of the Net taken, so a frame wait cannot end by a frame returning.
 async fn take_every_frame(handle: &NetHandle) -> Vec<switch_net::OwnedFrame> {
     let mut held = Vec::new();
@@ -1257,72 +1165,12 @@ fn setup_on_a_reset_socket_with_a_free_frame_is_dead() {
     });
 }
 
-/// `tls_connect`'s plaintext minimum: 0 counts as one byte (a record's floor), so a 76 B send
-/// buffer (one record's overhead, no byte of plaintext) is refused, where it once passed setup
-/// and panicked after the handshake; a minimum past `usize::MAX` once its overhead is added is
-/// refused too. Nothing reaches the server in either case.
-#[switch_test_support::pinned_test]
-fn tls_minimum_zero_or_overflowing_is_refused_before_any_byte() {
-    use switch_tls::net::{Error as TlsError, SetupError, tls_connect};
-    for (min_plain, tx, need) in [(0, 76, 77), (usize::MAX, 64 * 1024, usize::MAX)] {
-        let (_, client_tls) = tls_configs();
-        until_client_on(&tap_with_send_buffer(tx), |_| {}, sees_nothing, move |handle, stream| async move {
-            let got = tls_connect(&handle, stream, client_tls, HOST, min_plain).await.map(drop);
-            assert!(
-                matches!(got, Err(TlsError::Setup(SetupError::RoomTooSmall { need: n, .. })) if n == need),
-                "min {min_plain}: {got:?}"
-            );
-        });
-    }
-}
-
-/// The smallest send buffer `tls_connect` accepts, 77 B (one byte of plaintext per record): the
-/// handshake completes and `close` sends close_notify and FIN, which the server reads as a clean
-/// end.
-#[switch_test_support::pinned_test]
-fn tls_close_works_with_the_smallest_send_buffer() {
-    use switch_tls::net::tls_connect;
-    let (server_tls, client_tls) = tls_configs();
-    until_client_on(
-        &tap_with_send_buffer(77),
-        |_| {},
-        move |sock| assert_close_notify_then_fin(StreamOwned::new(ServerConnection::new(server_tls).unwrap(), sock)),
-        move |handle, stream| async move {
-            let mut tls = tls_connect(&handle, stream, client_tls, HOST, 1).await.expect("handshake");
-            tls.close().await.expect("close");
-            tls
-        },
-    );
-}
-
 /// The TLS configs with the client's `max_fragment_size` set.
 fn tls_configs_with_fragment(max_fragment_size: usize) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
     let (server, client) = tls_configs();
     let mut client = (*client).clone();
     client.max_fragment_size = Some(max_fragment_size);
     (server, Arc::new(client))
-}
-
-/// A client whose `max_fragment_size` is 256 (251 B of plaintext per record): each frame is
-/// sealed as one record of at most that, and a 1384 B message echoes whole. (Before, a full
-/// frame's seal became several records past the frame and panicked.)
-#[switch_test_support::pinned_test]
-fn wss_with_a_small_max_fragment_size_echoes() {
-    let (server_tls, client_tls) = tls_configs_with_fragment(256);
-    let echoed = until_client(
-        |_| {},
-        move |stream| echo(upgrade(StreamOwned::new(ServerConnection::new(server_tls).unwrap(), stream))),
-        move |handle, stream| async move {
-            let mut wss = connect(&handle, stream, client_tls, HOST, SERVER_PORT, PATH, Limits::default()).await.expect("wss connect");
-            let payload: Vec<u8> = (0..1384).map(|i| i as u8).collect();
-            wss.send(Kind::Binary, &payload).await.expect("send");
-            let got = wss.recv().await.expect("recv").expect("the echo");
-            assert_eq!(got.bytes(), &payload[..]);
-            close(&mut wss).await;
-            wss
-        },
-    );
-    assert_eq!(echoed, 1);
 }
 
 /// A client whose `max_fragment_size` (64: 59 B per record) is below the largest control

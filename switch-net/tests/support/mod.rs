@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use dpdk_smoltcp::smoltcp::wire::{Ipv4Address, Ipv4Cidr};
+use dpdk_smoltcp::smoltcp::wire::Ipv4Cidr;
 use dpdk_smoltcp::{frame_reserve, rx_reserve, Eal, StackConfig};
 use switch_runtime::Runtime;
 use switch_net::{tcp, Instant, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, Stack, TcpStream, UdpConfig};
