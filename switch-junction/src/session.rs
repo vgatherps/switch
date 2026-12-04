@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ceph_ring::Writer;
 use shared_memory::Backing;
@@ -80,8 +81,8 @@ pub enum SendError {
     /// Send header plus payload exceed [`Session::max_record`]: a TCP payload is at most
     /// `max_record() - 16` bytes, a UDP payload `max_record() - 24`.
     TooLarge,
-    /// The socket is closing, its open was rejected, it was freed, or it is a TCP socket after
-    /// [`Session::shutdown`].
+    /// The socket is not yet connected/bound, is closing, its open was rejected, it was freed,
+    /// or it is a TCP socket after [`Session::shutdown`].
     NotOpen,
 }
 
@@ -186,6 +187,7 @@ impl std::error::Error for Lost {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Free,
+    Pending,
     Open,
     Closing,
 }
@@ -215,21 +217,22 @@ struct Slot {
 /// takes a free slot and returns its [`SocketId`]. A slot moves through these states:
 ///
 /// ```text
-///             connect_tcp / listen_tcp / bind_udp
-///    free -----------------------------------------> open
-///     ^  ^                                            |  |
-///     |  |              Rejected(code)                |  |
-///     |  +--------------------------------------------+  |
-///     |                                                  | close / abort
-///     |                 Freed or Rejected(code)          v
-///     +--------------------------------------------- closing
+///             connect_tcp / listen_tcp / bind_udp        Connected / Bound
+///    free ---------------------------------------> pending -----------------> open
+///     ^  ^                                           |  |                      |
+///     |  |              Rejected(code)               |  |                      |
+///     |  +-------------------------------------------+  | close / abort        | close / abort
+///     |                                                 v                      v
+///     |                 Freed or Rejected(code)         +-------> closing <----+
+///     +--------------------------------------------------------------+
 ///
 ///    (the next open of a freed slot gets generation + 1)
 /// ```
 ///
-/// Other events leave the slot's state alone. A closing socket still occupies its slot, so
-/// [`OpenError::NoFreeSlot`] means every slot is open or closing. An id is stale when its slot
-/// has been opened again since; methods panic on a stale id, and packets for one are dropped.
+/// Other events leave the slot's state alone. A pending or closing socket still occupies its slot,
+/// so [`OpenError::NoFreeSlot`] means every slot is pending, open or closing. An id is stale when
+/// its slot has been opened again since; methods panic on a stale id, and packets for one are
+/// dropped.
 ///
 /// # Opening sockets
 ///
@@ -239,7 +242,8 @@ struct Slot {
 /// [`Event::Rejected`]. Wait for `Connected` or `Bound` before sending on the socket: opens
 /// travel over the control socket and sends through the send ring, which are not ordered, and
 /// a send that reaches the daemon before its open ends the session with
-/// [`EndReason::ProtocolError`]. The session does not check this. Addresses are IPv4 only.
+/// [`EndReason::ProtocolError`]. While a slot is pending, [`send_tcp`](Self::send_tcp) and
+/// [`send_udp`](Self::send_udp) return [`SendError::NotOpen`]. Addresses are IPv4 only.
 ///
 /// A TCP listener is one connection, not an accept queue: when a peer connects, the
 /// listening socket becomes that connection and gets `Connected`. To serve several
@@ -342,7 +346,44 @@ impl Session {
     /// network card answers once it has finished. Then starts the `junction-ctl` reader thread,
     /// which inherits the calling thread's CPU affinity.
     pub fn connect(path: &Path, max_sockets: u16) -> Result<Self, ConnectError> {
+        Self::connect_inner(path, max_sockets, None)
+    }
+
+    /// Like [`connect`](Self::connect), but fails with `ConnectError::Io` (`TimedOut` or
+    /// `WouldBlock`) if the `Hello`/`Welcome` handshake does not finish within `timeout`.
+    pub fn connect_timeout(
+        path: &Path,
+        max_sockets: u16,
+        timeout: Duration,
+    ) -> Result<Self, ConnectError> {
+        Self::connect_inner(path, max_sockets, Some(timeout))
+    }
+
+    fn connect_inner(
+        path: &Path,
+        max_sockets: u16,
+        timeout: Option<Duration>,
+    ) -> Result<Self, ConnectError> {
+        if timeout.is_some_and(|t| t.is_zero()) {
+            return Err(ConnectError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session connect timed out",
+            )));
+        }
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut socket = UnixStream::connect(path).map_err(ConnectError::Io)?;
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "session connect timed out",
+                )));
+            }
+            socket
+                .set_write_timeout(Some(remaining))
+                .map_err(ConnectError::Io)?;
+        }
         let mut bytes = Vec::new();
         ClientMessage::Hello {
             version: VERSION,
@@ -366,6 +407,18 @@ impl Session {
                     }
                 }
             }
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ConnectError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for Welcome",
+                    )));
+                }
+                socket
+                    .set_read_timeout(Some(remaining))
+                    .map_err(ConnectError::Io)?;
+            }
             let mut chunk = [0; 4096];
             match socket.read(&mut chunk) {
                 Ok(0) => {
@@ -379,6 +432,10 @@ impl Session {
                 Err(error) => return Err(ConnectError::Io(error)),
             }
         };
+        if deadline.is_some() {
+            socket.set_read_timeout(None).map_err(ConnectError::Io)?;
+            socket.set_write_timeout(None).map_err(ConnectError::Io)?;
+        }
         if welcome.version != VERSION {
             return Err(ConnectError::Version {
                 host: welcome.version,
@@ -464,7 +521,7 @@ impl Session {
             .find(|(_, slot)| slot.state == State::Free)
             .ok_or(OpenError::NoFreeSlot)?;
         slot.generation = slot.generation.wrapping_add(1);
-        slot.state = State::Open;
+        slot.state = State::Pending;
         slot.tcp = tcp;
         slot.shut = false;
         Ok(SocketId {
@@ -530,12 +587,13 @@ impl Session {
     ///
     /// `Ok` means the record is in the send ring, nothing more: the daemon has not taken it and
     /// the peer has not received it. The daemon passes the bytes to its network stack as fast as
-    /// the stack accepts them and queues the rest without limit, so a peer that does not read
-    /// never makes this return `Full`. Received data chunks need not match these records. Send
-    /// only after the socket's [`Event::Connected`]. A send that reaches the daemon before
-    /// the socket's open request is a protocol error. A send to a socket whose open was
-    /// rejected, or to an opened TCP socket that cannot yet send, can be discarded after
-    /// `Ok` with no protocol-error event.
+    /// the stack accepts them and queues the rest in a per-socket host backlog capped at
+    /// `max(4 MiB, 2 * tx_capacity)`. Exceeding that backlog cap ends the session with
+    /// [`EndReason::ProtocolError`]. Received data chunks need not match these records. Send
+    /// only after the socket's [`Event::Connected`]; sending while the socket is still pending
+    /// returns [`SendError::NotOpen`]. A send to a socket whose open was rejected, or to an
+    /// opened TCP socket that cannot yet send, can be discarded after `Ok` with no
+    /// protocol-error event.
     ///
     /// # Panics
     /// Panics if [`finish`](Self::finish) has succeeded, for an out-of-range or stale id, or
@@ -604,7 +662,7 @@ impl Session {
         let slot = self.slot_for(id);
         assert!(slot.tcp, "shutdown requires a TCP socket: {id:?}");
         assert!(
-            slot.state == State::Open,
+            matches!(slot.state, State::Pending | State::Open),
             "shutdown requires an open socket: {id:?}"
         );
         slot.shut = true;
@@ -666,7 +724,7 @@ impl Session {
         let slot = self.slot_for(id);
         match slot.state {
             State::Free => false,
-            State::Open => {
+            State::Pending | State::Open => {
                 slot.state = State::Closing;
                 true
             }
@@ -702,9 +760,6 @@ impl Session {
         if self.written < self.output.len() {
             self.flush();
         }
-        if let Some(error) = self.write_error.take() {
-            return Err(lost_io(error));
-        }
         if let Some(error) = &self.read_error {
             return Err(repeat_lost(error));
         }
@@ -729,7 +784,12 @@ impl Session {
                     self.read_error = Some(error);
                     return Err(repeat_lost(self.read_error.as_ref().unwrap()));
                 }
-                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Empty) => {
+                    if let Some(error) = &self.write_error {
+                        return Err(lost_io_ref(error));
+                    }
+                    return Ok(());
+                }
                 Err(TryRecvError::Disconnected) => return Err(Lost::Disconnected),
             }
         }
@@ -787,7 +847,14 @@ impl Session {
             )));
         }
         match (event, slot.state) {
-            (Event::Rejected(_), State::Open | State::Closing) | (Event::Freed, State::Closing) => {
+            (Event::Connected { .. }, State::Pending) if slot.tcp => {
+                slot.state = State::Open;
+            }
+            (Event::Bound, State::Pending) if !slot.tcp => {
+                slot.state = State::Open;
+            }
+            (Event::Rejected(_), State::Pending | State::Open | State::Closing)
+            | (Event::Freed, State::Closing) => {
                 slot.state = State::Free;
             }
             _ => {}
@@ -902,5 +969,15 @@ fn lost_io(error: io::Error) -> Lost {
     match error.kind() {
         io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Lost::Disconnected,
         _ => Lost::Io(error),
+    }
+}
+
+fn lost_io_ref(error: &io::Error) -> Lost {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Lost::Disconnected,
+        _ => Lost::Io(match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => io::Error::new(error.kind(), error.to_string()),
+        }),
     }
 }
