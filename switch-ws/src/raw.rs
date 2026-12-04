@@ -72,11 +72,16 @@ impl<F: RxFrame, T> PlainRx for Raw<F, T> {
         assert!(len <= self.current().len(), "take_frame past the current run");
         match &mut self.frame {
             FrameSlot::Frozen { frame, .. } => {
-                let out = frame.split_to(len);
-                if frame.is_empty() {
-                    self.frame = FrameSlot::Empty;
+                if len == frame.len() {
+                    let FrameSlot::Frozen { frame: out, .. } =
+                        core::mem::replace(&mut self.frame, FrameSlot::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    Some(out)
+                } else {
+                    Some(frame.split_to(len))
                 }
-                Some(out)
             }
             FrameSlot::Owned(f) => {
                 if !allow_freeze_tail && len < f.payload().len() {
@@ -95,10 +100,13 @@ impl<F: RxFrame, T> PlainRx for Raw<F, T> {
                     }
                 };
                 let mut frozen = owned.freeze();
-                let out = frozen.split_to(len);
-                if !frozen.is_empty() {
+                let out = if len == frozen.len() {
+                    frozen
+                } else {
+                    let out = frozen.split_to(len);
                     self.frame = FrameSlot::Frozen { frame: frozen, stamp };
-                }
+                    out
+                };
                 Some(out)
             }
             FrameSlot::Empty => None,

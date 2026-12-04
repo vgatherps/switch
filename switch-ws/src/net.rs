@@ -344,7 +344,8 @@ mod sealed {
 /// Use it from one task.
 ///
 /// There is no background task: the connection sends and receives only while a call to
-/// `recv`, `recv_with_sender`, `send`, `send_text`, `send_binary`, `close` or `linger` runs.
+/// `recv`, `recv_owned`, `recv_with_sender`, `send`, `send_text`, `send_binary`, `close` or
+/// `linger` runs.
 /// What one call leaves goes out during the next: the pong for the newest ping (older ones go
 /// unanswered), the echo of the peer's close, and the rest of a message whose `send` was
 /// dropped. A program that only sends must still call `recv`.
