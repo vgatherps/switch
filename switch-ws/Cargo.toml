@@ -59,6 +59,10 @@ required-features = ["e2e"]
 name = "compile_fail"
 required-features = ["switch-net"]
 
+[[test]]
+name = "zero_alloc"
+required-features = ["switch-net"]
+
 [[bench]]
 name = "echo"
 harness = false

@@ -76,5 +76,10 @@ name = "wss_client"
 path = "wss_client.rs"
 required-features = ["ws"]
 
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
+required-features = ["ws"]
+
 [lints]
 workspace = true
