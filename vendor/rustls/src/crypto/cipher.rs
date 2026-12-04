@@ -166,18 +166,26 @@ pub trait MessageEncrypter: Send + Sync {
         plain_len: usize,
         seq: u64,
     ) -> Result<usize, Error> {
+        let input_end = 5usize.saturating_add(plain_len);
+        let wire_len = 5usize.saturating_add(self.encrypted_payload_len(plain_len));
+        if buf.len() < wire_len || buf.len() < input_end {
+            return Err(Error::EncryptError);
+        }
         let enc = self.encrypt(
             OutboundPlainMessage {
                 typ,
                 version: ProtocolVersion::TLSv1_2,
-                payload: OutboundChunks::Single(&buf[5..5 + plain_len]),
+                payload: OutboundChunks::Single(&buf[5..input_end]),
             },
             seq,
         )?;
         let encoded = enc.encode();
-        let wire_len = encoded.len();
-        buf[..wire_len].copy_from_slice(&encoded);
-        Ok(wire_len)
+        let encoded_len = encoded.len();
+        if buf.len() < encoded_len {
+            return Err(Error::EncryptError);
+        }
+        buf[..encoded_len].copy_from_slice(&encoded);
+        Ok(encoded_len)
     }
 
     /// Return the length of the ciphertext that results from encrypting plaintext of
