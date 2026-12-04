@@ -70,21 +70,27 @@ impl TxFrame for StackTxFrame {
 
 struct StackRxFrame {
     buf: [u8; FRAME_ROOM],
+    pos: usize,
     len: usize,
     stamp: u64,
 }
 
 impl RxFrame for StackRxFrame {
     fn payload(&self) -> &[u8] {
-        &self.buf[..self.len]
+        &self.buf[self.pos..self.len]
     }
 
     fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.len]
+        &mut self.buf[self.pos..self.len]
     }
 
     fn rx_timestamp(&self) -> u64 {
         self.stamp
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        assert!(self.pos + cnt <= self.len);
+        self.pos += cnt;
     }
 }
 
@@ -216,6 +222,7 @@ fn handshake() -> Handshake {
     for piece in tickets.chunks(FRAME_ROOM) {
         let mut frame = StackRxFrame {
             buf: [0; FRAME_ROOM],
+            pos: 0,
             len: piece.len(),
             stamp: 0,
         };
@@ -247,6 +254,7 @@ fn steady_state_rx_and_tx_make_zero_heap_allocations() {
         assert!(record.len() <= FRAME_ROOM);
         let mut frame = StackRxFrame {
             buf: [0; FRAME_ROOM],
+            pos: 0,
             len: record.len(),
             stamp: i as u64 + 1,
         };

@@ -2,8 +2,9 @@ use core::marker::PhantomData;
 use core::ops::Range;
 
 use rustls::unbuffered::{ConnectionState, UnbufferedStatus};
+use switch_frame::ImmutableFrame;
 
-use crate::{Chunk, Error, FrameTx, RxFrame, TlsTx, encode_into};
+use crate::{Chunk, ChunkSlice, Error, FrameTx, RxChunk, RxFrame, TlsTx, encode_into};
 
 const HEADER_LEN: usize = 5;
 
@@ -60,6 +61,14 @@ impl Run {
     };
 }
 
+enum FrameSlot<F> {
+    Empty,
+    /// Sole mutable owner, required for in-place TLS record decryption.
+    Owned(F),
+    /// Frozen read-only tail of an already-decrypted final record; supports O(1) `split_to`.
+    Frozen(ImmutableFrame),
+}
+
 /// Receive half of a TLS 1.3 client connection, fed with frames in stream order; each run it
 /// hands out is one record's plaintext.
 ///
@@ -71,9 +80,7 @@ impl Run {
 /// frame. A record that straddles frames is copied into a buffer the receive half keeps, and
 /// decrypted there.
 pub struct TlsRx<F, L> {
-    frame: Option<F>,
-    /// Bytes at the front of `frame` that rustls has consumed.
-    pos: usize,
+    frame: FrameSlot<F>,
     /// A record straddling frames, after the `seen` bytes.
     scratch: Vec<u8>,
     /// Stamp of the frame holding the first byte of the record after the `seen` bytes in
@@ -99,8 +106,7 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
     /// over.
     pub fn new() -> Self {
         Self {
-            frame: None,
-            pos: 0,
+            frame: FrameSlot::Empty,
             scratch: Vec::new(),
             scratch_stamp: 0,
             seen: 0,
@@ -189,51 +195,50 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
                 continue;
             }
 
-            let Some(frame) = &mut self.frame else {
+            let FrameSlot::Owned(frame) = &mut self.frame else {
                 return Ok(false);
             };
-            let pos = self.pos;
-            let available = frame.payload().len() - pos;
+            let available = frame.payload().len();
             if available == 0 {
-                self.frame = None;
+                self.frame = FrameSlot::Empty;
                 return Ok(false);
             }
             if available >= self.seen + HEADER_LEN
-                && let Some(state) = check_bounds(&frame.payload()[pos..], self.seen)
+                && let Some(state) = check_bounds(frame.payload(), self.seen)
             {
                 self.end(tx, state);
                 continue;
             }
-            let Some(end) = record_end(&frame.payload()[pos..], self.seen) else {
+            let Some(end) = record_end(frame.payload(), self.seen) else {
                 // the record straddles frames: let rustls check its header, if here, before
                 // gathering it in `scratch`
                 let header_end = self.seen + HEADER_LEN;
                 if available >= header_end {
-                    let header = &mut frame.payload_mut()[pos..pos + header_end];
+                    let header = &mut frame.payload_mut()[..header_end];
                     if let Some(state) = check_header(tx, header) {
                         self.end(tx, state);
                         continue;
                     }
                 }
                 reserve_record(&mut self.scratch);
-                self.scratch.extend_from_slice(&frame.payload()[pos..]);
+                self.scratch.extend_from_slice(frame.payload());
                 self.scratch_stamp = frame.rx_timestamp();
-                self.frame = None;
+                self.frame = FrameSlot::Empty;
                 return Ok(false);
             };
-            match process(tx, &mut frame.payload_mut()[pos..pos + end]) {
+            match process(tx, &mut frame.payload_mut()[..end]) {
                 Step::Record {
                     consumed,
                     start,
                     len,
                 } => {
                     let stamp = frame.rx_timestamp();
-                    self.start_run(Src::Frame, end, consumed, pos + start..pos + start + len);
+                    self.start_run(Src::Frame, end, consumed, start..start + len);
                     self.run.stamp = stamp;
                     return Ok(true);
                 }
                 Step::NeedMore { consumed } => {
-                    self.pos += consumed;
+                    frame.advance(consumed);
                     self.seen = end - consumed;
                 }
                 Step::End(state) => self.end(tx, state),
@@ -255,7 +260,18 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
     fn drop_run(&mut self) {
         let returned = core::mem::take(&mut self.returned);
         match self.run.src {
-            Src::Frame => self.pos += returned,
+            Src::Frame => match &mut self.frame {
+                FrameSlot::Owned(f) => {
+                    f.advance(returned);
+                    if f.payload().is_empty() {
+                        self.frame = FrameSlot::Empty;
+                    }
+                }
+                FrameSlot::Frozen(_) => {
+                    self.frame = FrameSlot::Empty;
+                }
+                FrameSlot::Empty => {}
+            },
             Src::Scratch => {
                 self.scratch.drain(..returned);
             }
@@ -265,11 +281,51 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
 
     fn run_chunk(&mut self) -> Chunk<'_> {
         let at = self.run.at.clone();
+        match self.run.src {
+            Src::Frame => {
+                if matches!(self.frame, FrameSlot::Frozen(_)) {
+                    let FrameSlot::Frozen(frame) =
+                        core::mem::replace(&mut self.frame, FrameSlot::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    let len = frame.len();
+                    self.scratch.clear();
+                    self.scratch.extend_from_slice(&frame);
+                    self.run.src = Src::Scratch;
+                    self.run.at = 0..len;
+                    self.returned = len;
+                    return Chunk {
+                        bytes: &mut self.scratch[0..len],
+                        rx_timestamp: self.run.stamp,
+                    };
+                }
+                let FrameSlot::Owned(frame) = &mut self.frame else {
+                    unreachable!("the run's frame")
+                };
+                Chunk {
+                    bytes: &mut frame.payload_mut()[at],
+                    rx_timestamp: self.run.stamp,
+                }
+            }
+            Src::Scratch => Chunk {
+                bytes: &mut self.scratch[at],
+                rx_timestamp: self.run.stamp,
+            },
+        }
+    }
+
+    fn run_chunk_slice(&mut self) -> RxChunk<'_> {
+        let at = self.run.at.clone();
         let bytes = match self.run.src {
-            Src::Frame => &mut self.frame.as_mut().expect("the run's frame").payload_mut()[at],
-            Src::Scratch => &mut self.scratch[at],
+            Src::Frame => match &mut self.frame {
+                FrameSlot::Owned(frame) => ChunkSlice::Mut(&mut frame.payload_mut()[at]),
+                FrameSlot::Frozen(frame) => ChunkSlice::Shared(frame),
+                FrameSlot::Empty => unreachable!("the run's frame"),
+            },
+            Src::Scratch => ChunkSlice::Mut(&mut self.scratch[at]),
         };
-        Chunk {
+        RxChunk {
             bytes,
             rx_timestamp: self.run.stamp,
         }
@@ -286,19 +342,19 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
             (body_end(&self.scratch, self.seen), Gathered::Record)
         };
         if self.scratch.len() < target {
-            let Some(frame) = &self.frame else {
+            let FrameSlot::Owned(frame) = &mut self.frame else {
                 return (Gathered::NeedFrame, target);
             };
-            let available = &frame.payload()[self.pos..];
+            let available = frame.payload();
             let n = available.len().min(target - self.scratch.len());
             if self.scratch.len() == self.seen && n > 0 {
                 self.scratch_stamp = frame.rx_timestamp();
             }
             reserve_record(&mut self.scratch);
             self.scratch.extend_from_slice(&available[..n]);
-            self.pos += n;
-            if self.pos == frame.payload().len() {
-                self.frame = None;
+            frame.advance(n);
+            if frame.payload().is_empty() {
+                self.frame = FrameSlot::Empty;
             }
             if self.scratch.len() < target {
                 return (Gathered::NeedFrame, target);
@@ -320,34 +376,14 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
     /// changing whether the stream is open, closed or failed. A failed stream keeps returning
     /// its error. Push nothing afterwards.
     pub fn discard(&mut self) {
-        self.frame = None;
+        self.frame = FrameSlot::Empty;
         self.scratch.clear();
         self.seen = 0;
         self.run = Run::NONE;
         self.returned = 0;
     }
-}
 
-impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
-    /// Hands over the next frame. Allowed only after `chunk` returned `Ok(None)`; panics if the
-    /// current frame still holds unprocessed bytes. Frames pushed after close_notify or an error
-    /// are dropped.
-    pub fn push(&mut self, frame: F) {
-        assert!(
-            self.frame.is_none(),
-            "push before chunk returned None: the current frame still holds unprocessed bytes"
-        );
-        if matches!(self.state, State::Open) {
-            self.frame = Some(frame);
-            self.pos = 0;
-        }
-    }
-
-    /// The unconsumed plaintext of the current record, else the next record's, decrypted now;
-    /// `Ok(None)` if more frames are needed or the peer has closed (see [`TlsRx::eof`]). A run
-    /// borrows `self`, so the next `chunk` cannot run while it is held. After an error, every
-    /// call returns the same error.
-    pub fn chunk(&mut self, tx: &mut TlsTx<L>) -> Result<Option<Chunk<'_>>, Error> {
+    fn ensure_run(&mut self, tx: &mut TlsTx<L>) -> Result<bool, Error> {
         if self.run.at.is_empty() {
             self.drop_run();
             let found = self.next_run(tx);
@@ -362,11 +398,109 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
             if tx.conn.wants_write() || !tx.pending.is_empty() {
                 tx.collect();
             }
-            if !found? {
-                return Ok(None);
-            }
+            return found;
+        }
+        Ok(true)
+    }
+}
+
+impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
+    /// Hands over the next frame. Allowed only after `chunk` returned `Ok(None)`; panics if the
+    /// current frame still holds unprocessed bytes. Frames pushed after close_notify or an error
+    /// are dropped.
+    pub fn push(&mut self, frame: F) {
+        assert!(
+            matches!(self.frame, FrameSlot::Empty),
+            "push before chunk returned None: the current frame still holds unprocessed bytes"
+        );
+        if matches!(self.state, State::Open) {
+            self.frame = FrameSlot::Owned(frame);
+        }
+    }
+
+    /// The unconsumed plaintext of the current record, else the next record's, decrypted now;
+    /// `Ok(None)` if more frames are needed or the peer has closed (see [`TlsRx::eof`]). A run
+    /// borrows `self`, so the next `chunk` cannot run while it is held. After an error, every
+    /// call returns the same error.
+    pub fn chunk(&mut self, tx: &mut TlsTx<L>) -> Result<Option<Chunk<'_>>, Error> {
+        if !self.ensure_run(tx)? {
+            return Ok(None);
         }
         Ok(Some(self.run_chunk()))
+    }
+
+    /// Like [`TlsRx::chunk`], returning a [`ChunkSlice::Shared`] view when the current record
+    /// has already been frozen by [`TlsRx::take_frame`], avoiding any copy.
+    pub fn chunk_slice(&mut self, tx: &mut TlsTx<L>) -> Result<Option<RxChunk<'_>>, Error> {
+        if !self.ensure_run(tx)? {
+            return Ok(None);
+        }
+        Ok(Some(self.run_chunk_slice()))
+    }
+
+    /// Takes the next `len` bytes of the current plaintext run as a zero-copy [`ImmutableFrame`],
+    /// advancing the run past them.
+    ///
+    /// Returns `Some(frame)` when the current run lives in an `OwnedFrame`-backed RX buffer and
+    /// no undecrypted TLS records follow it in that buffer (a single-record TCP frame, or the
+    /// final record of a coalesced TCP frame). If multiple messages share that record, the frame
+    /// stays frozen read-only so subsequent `take_frame` calls also return zero-copy slices of it.
+    ///
+    /// Returns `None` without consuming any bytes when the record lives in `scratch`, when more
+    /// undecrypted TLS records follow in the same frame, or when `F` is not backed by an
+    /// `OwnedFrame`.
+    pub fn take_frame(&mut self, len: usize) -> Option<ImmutableFrame> {
+        assert!(len <= self.run.at.len(), "take_frame past the current run");
+        if self.run.src != Src::Frame {
+            return None;
+        }
+        match &mut self.frame {
+            FrameSlot::Frozen(frame) => {
+                self.run.at.start += len;
+                if len == frame.len() {
+                    let FrameSlot::Frozen(out) =
+                        core::mem::replace(&mut self.frame, FrameSlot::Empty)
+                    else {
+                        unreachable!()
+                    };
+                    self.returned = 0;
+                    self.run = Run::NONE;
+                    Some(out)
+                } else {
+                    Some(frame.split_to(len))
+                }
+            }
+            FrameSlot::Owned(f) => {
+                // Only freeze if no undecrypted TLS bytes follow this record in `f`.
+                if self.returned != f.payload().len() {
+                    return None;
+                }
+                let FrameSlot::Owned(f) = core::mem::replace(&mut self.frame, FrameSlot::Empty)
+                else {
+                    unreachable!()
+                };
+                let owned = match f.into_frame() {
+                    Ok(owned) => owned,
+                    Err(f) => {
+                        self.frame = FrameSlot::Owned(f);
+                        return None;
+                    }
+                };
+                let mut frozen = owned.freeze().slice(self.run.at.clone());
+                self.run.at.start += len;
+                let out = if len == frozen.len() {
+                    self.returned = 0;
+                    self.run = Run::NONE;
+                    frozen
+                } else {
+                    let out = frozen.split_to(len);
+                    self.frame = FrameSlot::Frozen(frozen);
+                    out
+                };
+                Some(out)
+            }
+            FrameSlot::Empty => None,
+        }
     }
 
     /// The unconsumed plaintext of the run the last `chunk` returned (empty if none): exactly
@@ -374,7 +508,11 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
     pub fn current(&self) -> &[u8] {
         let at = self.run.at.clone();
         match self.run.src {
-            Src::Frame => &self.frame.as_ref().expect("the run's frame").payload()[at],
+            Src::Frame => match &self.frame {
+                FrameSlot::Owned(frame) => &frame.payload()[at],
+                FrameSlot::Frozen(frame) => frame,
+                FrameSlot::Empty => &[],
+            },
             Src::Scratch => &self.scratch[at],
         }
     }
@@ -384,6 +522,18 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
     pub fn consume(&mut self, n: usize) {
         assert!(n <= self.run.at.len(), "consume past the current run");
         self.run.at.start += n;
+        if self.run.src == Src::Frame {
+            if let FrameSlot::Frozen(frame) = &mut self.frame {
+                frame.advance(n);
+                if frame.is_empty() {
+                    self.frame = FrameSlot::Empty;
+                    self.returned = 0;
+                    self.run = Run::NONE;
+                }
+            } else if self.run.at.is_empty() {
+                self.drop_run();
+            }
+        }
     }
 }
 
@@ -508,5 +658,47 @@ mod tests {
         assert_eq!(record_end(&buf[..9], 2), Some(9));
         assert_eq!(record_end(&buf, 2), Some(9));
         assert_eq!(record_end(&buf, 9), None);
+    }
+
+    #[test]
+    fn owned_frame_rx_frame_advance_and_into_frame() {
+        use core::cell::Cell;
+        use core::ptr::{NonNull, addr_of_mut};
+        use std::rc::Rc;
+
+        #[repr(C)]
+        struct Buf {
+            refs: u16,
+            data: [u8; 16],
+            releases: Rc<Cell<usize>>,
+        }
+        unsafe extern "C" fn release(rc: NonNull<u16>, _: *mut ()) {
+            let b = unsafe { Box::from_raw(rc.as_ptr().cast::<Buf>()) };
+            b.releases.set(b.releases.get() + 1);
+        }
+
+        let releases = Rc::new(Cell::new(0));
+        let ptr = Box::into_raw(Box::new(Buf {
+            refs: 1,
+            data: *b"0123456789abcdef",
+            releases: releases.clone(),
+        }));
+        let mut frame = unsafe {
+            let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
+            let data_off = (core::mem::offset_of!(Buf, data) - core::mem::offset_of!(Buf, refs)) as u32;
+            switch_frame::OwnedFrame::from_raw_parts(rc, data_off, 16, release, core::ptr::null_mut())
+        };
+        RxFrame::advance(&mut frame, 4);
+        assert_eq!(RxFrame::payload(&frame), b"456789abcdef");
+        RxFrame::payload_mut(&mut frame)[0] = b'Z';
+        let owned = RxFrame::into_frame(frame).expect("OwnedFrame returns Ok");
+        let mut imm = owned.freeze();
+        let head = imm.split_to(4);
+        assert_eq!(&*head, b"Z567");
+        assert_eq!(&*imm, b"89abcdef");
+        drop(head);
+        assert_eq!(releases.get(), 0);
+        drop(imm);
+        assert_eq!(releases.get(), 1);
     }
 }

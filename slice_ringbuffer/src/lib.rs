@@ -398,28 +398,15 @@ impl RingReader {
         assert!(avail <= self.shared.size as u64, "corrupt published cursor");
         assert!(avail >= HEADER_SIZE as u64, "unpublished record header");
         let record = self.shared.record(self.read);
-        // SAFETY: head Acquire published this header; tail has not reclaimed it.
-        let len = unsafe { record.as_ref() }.len;
-        assert!(
-            len as usize <= self.shared.size - HEADER_SIZE,
-            "corrupt record length"
-        );
-        let stride = stride(len as usize) as u64;
-        assert!(stride <= avail, "unpublished record bytes");
-        self.read = self.read.wrapping_add(stride);
-        // SAFETY: publication validated the payload, its count starts at one,
-        // and the retained Rc keeps the mapping alive through the last release.
-        let frame = unsafe {
-            OwnedFrame::from_raw_parts(
-                NonNull::new_unchecked(record.as_ptr().cast::<u8>().add(HEADER_SIZE)),
-                len,
-                NonNull::new_unchecked(std::ptr::addr_of_mut!((*record.as_ptr()).refs)),
-                ring_release,
-                Rc::into_raw(Rc::clone(&self.shared)).cast_mut().cast(),
-            )
+        // SAFETY: head Acquire published this header and payload, tail has not reclaimed it,
+        // its count starts at one, and the retained Rc keeps the mapping alive through release.
+        let (meta, frame, stride) = unsafe {
+            read_record(record, avail, self.shared.size, ring_release, || {
+                Rc::into_raw(Rc::clone(&self.shared)).cast_mut().cast()
+            })
         };
-        // SAFETY: the live frame prevents reuse of this published metadata.
-        Some((unsafe { record.as_ref() }.meta, frame))
+        self.read = self.read.wrapping_add(stride);
+        Some((meta, frame))
     }
 
     /// Returns space to the writer: every record already read whose frames are all dropped,
@@ -430,11 +417,10 @@ impl RingReader {
         while self.tail != self.read {
             // SAFETY: this record was read and has not yet been reclaimed. Its
             // length is immutable; only this thread accesses the published count.
-            let record = unsafe { self.shared.record(self.tail).as_ref() };
-            if record.refs != 0 {
+            let Some(stride) = (unsafe { reclaimable_stride(self.shared.record(self.tail)) })
+            else {
                 break;
-            }
-            let stride = stride(record.len as usize) as u64;
+            };
             assert!(
                 stride <= self.read.wrapping_sub(self.tail),
                 "corrupt reclaim stride"
@@ -449,6 +435,64 @@ impl RingReader {
                 .store(self.tail, Ordering::Release);
         }
     }
+}
+
+/// Reads the published record header at `record` without creating `&RecordHeader` overlapping
+/// `refs`, and builds an `OwnedFrame` over its payload after copying `meta`.
+///
+/// # Safety
+/// `record` must point to a published, 8-byte-aligned `RecordHeader` followed by at least `len`
+/// contiguous payload bytes inside a ring of `ring_size` bytes, with `refs == 1` and `avail`
+/// covering at least `HEADER_SIZE`. `release` and `make_ctx()` must uphold
+/// `OwnedFrame::from_raw_parts`'s contract.
+unsafe fn read_record(
+    record: NonNull<RecordHeader>,
+    avail: u64,
+    ring_size: usize,
+    release: unsafe extern "C" fn(NonNull<u16>, *mut ()),
+    make_ctx: impl FnOnce() -> *mut (),
+) -> (PacketMeta, OwnedFrame, u64) {
+    let ptr = record.as_ptr();
+    // SAFETY: head Acquire published this header; raw field reads avoid aliasing `refs`.
+    let len = unsafe { std::ptr::addr_of!((*ptr).len).read() };
+    assert!(
+        len as usize <= ring_size - HEADER_SIZE,
+        "corrupt record length"
+    );
+    let stride = stride(len as usize) as u64;
+    assert!(stride <= avail, "unpublished record bytes");
+    // Read metadata before transferring `refs` ownership to `OwnedFrame`.
+    // SAFETY: head Acquire published `meta` and tail has not reclaimed this record.
+    let meta = unsafe { std::ptr::addr_of!((*ptr).meta).read() };
+    // SAFETY: publication validated the payload, its count starts at one, and `make_ctx`
+    // supplies the release context keeping the backing alive through the last release.
+    let frame = unsafe {
+        OwnedFrame::from_raw_parts(
+            NonNull::new_unchecked(std::ptr::addr_of_mut!((*ptr).refs)),
+            (HEADER_SIZE - std::mem::offset_of!(RecordHeader, refs)) as u32,
+            len,
+            release,
+            make_ctx(),
+        )
+    };
+    (meta, frame, stride)
+}
+
+/// Returns `Some(stride)` once the record's frame refcount has dropped to zero.
+///
+/// # Safety
+/// `record` must point to a read, unreclaimed, 8-byte-aligned `RecordHeader`; only this thread
+/// accesses `refs`.
+unsafe fn reclaimable_stride(record: NonNull<RecordHeader>) -> Option<u64> {
+    let ptr = record.as_ptr();
+    // SAFETY: raw field reads avoid creating `&RecordHeader` overlapping a live frame's `refs`.
+    let refs = unsafe { std::ptr::addr_of!((*ptr).refs).read() };
+    if refs != 0 {
+        return None;
+    }
+    // SAFETY: length is immutable for an unreclaimed record.
+    let len = unsafe { std::ptr::addr_of!((*ptr).len).read() };
+    Some(stride(len as usize) as u64)
 }
 
 unsafe extern "C" fn ring_release(rc: NonNull<u16>, ctx: *mut ()) {

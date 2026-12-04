@@ -49,12 +49,69 @@ pub trait RxFrame {
     fn payload(&self) -> &[u8];
     fn payload_mut(&mut self) -> &mut [u8];
     fn rx_timestamp(&self) -> u64;
+    /// Trims `cnt` consumed bytes from the front without copying.
+    fn advance(&mut self, cnt: usize);
+    /// Converts into the underlying [`OwnedFrame`](switch_frame::OwnedFrame) for zero-copy
+    /// slicing, if backed by one. Returns `Err(self)` unchanged otherwise.
+    fn into_frame(self) -> Result<switch_frame::OwnedFrame, Self>
+    where
+        Self: Sized,
+    {
+        Err(self)
+    }
+}
+
+impl RxFrame for switch_frame::OwnedFrame {
+    fn payload(&self) -> &[u8] {
+        self
+    }
+
+    fn payload_mut(&mut self) -> &mut [u8] {
+        self
+    }
+
+    fn rx_timestamp(&self) -> u64 {
+        0
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        switch_frame::OwnedFrame::advance(self, cnt);
+    }
+
+    fn into_frame(self) -> Result<switch_frame::OwnedFrame, Self> {
+        Ok(self)
+    }
 }
 
 /// One run of received plaintext: a record's, from where the last run was consumed.
 pub struct Chunk<'a> {
     /// Never empty.
     pub bytes: &'a mut [u8],
+    /// Stamp of the frame holding the record's first byte.
+    pub rx_timestamp: u64,
+}
+
+/// Borrowed bytes of a received run: mutable when uniquely owned, read-only when backed by a
+/// frozen [`ImmutableFrame`](switch_frame::ImmutableFrame) after zero-copy slicing.
+pub enum ChunkSlice<'a> {
+    Mut(&'a mut [u8]),
+    Shared(&'a [u8]),
+}
+
+impl ChunkSlice<'_> {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mut(b) => b,
+            Self::Shared(b) => b,
+        }
+    }
+}
+
+/// One run of received plaintext returned by [`TlsRx::chunk_slice`], supporting both uniquely
+/// owned mutable runs and frozen read-only runs without copying.
+pub struct RxChunk<'a> {
+    /// Never empty.
+    pub bytes: ChunkSlice<'a>,
     /// Stamp of the frame holding the record's first byte.
     pub rx_timestamp: u64,
 }

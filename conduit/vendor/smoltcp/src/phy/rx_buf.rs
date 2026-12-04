@@ -70,8 +70,9 @@ impl RxBuf {
         // SAFETY: the producer contract supplies unique storage, an embedded count
         // and its final release. A UDP reference keeps its accounting alive.
         unsafe {
+            let data_off = (this.data.as_ptr() as usize - this.rc.as_ptr() as usize) as u32;
             OwnedFrame::from_raw_parts(
-                this.data, this.len as u32, this.rc, this.release,
+                this.rc, data_off, this.len as u32, this.release,
                 shared.map_or(core::ptr::null_mut(), |shared| Rc::into_raw(shared).cast_mut().cast()),
             )
         }

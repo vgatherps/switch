@@ -16,6 +16,7 @@ e2e = ["switch-net", "switch-net/testkit", "dep:switch-runtime", "dep:switch-tes
 # Client-role frame masks (RFC 6455 §5.3) and Sec-WebSocket-Key: per-connection CSPRNG.
 rand = "0.10"
 # The TLS lower layer (TlsRx/TlsTx) and the frame traits.
+switch-frame.workspace = true
 switch-tls.workspace = true
 # The WebSocket upgrade (rare path): HTTP request and response parse, Sec-WebSocket-Accept.
 httparse = "1.10"

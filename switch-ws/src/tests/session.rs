@@ -38,6 +38,9 @@ impl RxFrame for LiveFrame {
     fn rx_timestamp(&self) -> u64 {
         self.stamp
     }
+    fn advance(&mut self, cnt: usize) {
+        self.data.drain(..cnt);
+    }
 }
 
 #[derive(Default)]
@@ -583,9 +586,12 @@ impl<R: PlainRx> PlainRx for Counted<R> {
     fn push(&mut self, f: R::Frame) {
         self.0.push(f)
     }
-    fn chunk(&mut self, tx: &mut R::Tx) -> Result<Option<switch_tls::Chunk<'_>>, R::Error> {
+    fn chunk(&mut self, tx: &mut R::Tx) -> Result<Option<switch_tls::RxChunk<'_>>, R::Error> {
         self.1.set(self.1.get() + 1);
         self.0.chunk(tx)
+    }
+    fn take_frame(&mut self, len: usize, allow_freeze_tail: bool) -> Option<switch_frame::ImmutableFrame> {
+        self.0.take_frame(len, allow_freeze_tail)
     }
     fn current(&self) -> &[u8] {
         self.0.current()

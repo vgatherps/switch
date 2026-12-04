@@ -16,7 +16,7 @@ use core::pin::pin;
 use core::task::Poll;
 
 use crate::lower::{PlainRx, PlainTx};
-use crate::rx::{Message, WsError, WsRx};
+use crate::rx::{Message, OwnedMessage, WsError, WsRx};
 use crate::tx::{End, Failure, Job, TxCore, TxError};
 
 /// How the input ended.
@@ -86,6 +86,14 @@ where
     pub(crate) async fn recv_with_sender(&mut self) -> Result<Option<(Message<'_>, &mut TxCore<T>)>, Failure> {
         if self.message_ready().await? {
             Ok(self.rx.take_message().map(|message| (message, &mut self.tx)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn recv_owned(&mut self) -> Result<Option<OwnedMessage>, Failure> {
+        if self.message_ready().await? {
+            Ok(self.rx.take_owned_message())
         } else {
             Ok(None)
         }
