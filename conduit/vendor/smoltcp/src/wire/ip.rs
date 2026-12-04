@@ -541,7 +541,7 @@ pub mod checksum {
 pub(crate) mod test {
     use super::*;
     use crate::wire::IpAddress;
-    use crate::wire::{Ipv4Address, Ipv4Repr};
+    use crate::wire::Ipv4Address;
 
     fn rfc1071_sum(data: &[u8]) -> u16 {
         let mut sum: u64 = 0;

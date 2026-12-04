@@ -235,7 +235,6 @@ fn udp_copy(udp: &UdpSet, payload: &[u8]) -> Result<OwnedFrame, UdpSendError> {
     Ok(frame)
 }
 
-
 impl InterfaceInner {
     /// One send's IPv4 header (`None` without a source address for `dst_addr`), UDP ports and
     /// checksum capabilities, the UDP checksum on only if the socket and device both ask for it.

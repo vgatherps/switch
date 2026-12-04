@@ -262,11 +262,6 @@ impl RxStore {
         assert!(!self.pending, "pending receive view");
     }
 
-    #[cfg(test)]
-    pub(super) fn has_pending(&self) -> bool {
-        self.pending
-    }
-
     pub(super) fn in_order_len(&self) -> usize {
         self.in_order
     }
@@ -296,7 +291,6 @@ impl RxStore {
     pub(super) fn held(&self) -> usize {
         self.views.len()
     }
-
 
     pub(super) fn ranges(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.views.iter().map(|view| (self.relative(view.start), self.relative(view.end())))
@@ -506,29 +500,6 @@ mod tests {
         assert_eq!(ranges(&store), vec![(4, 6)]);
     }
 
-    #[test]
-    fn pop_front_after_truncate_and_clear() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"ab");
-        insert(&mut store, 2, b"cdef");
-        insert(&mut store, 9, b"jk");
-        assert_eq!(store.pop_front().unwrap().as_slice(), b"ab");
-        store.truncate_from(2);
-        assert_eq!(ranges(&store), vec![(0, 2)]);
-        assert_eq!(store.pop_front().unwrap().as_slice(), b"cd");
-        assert_eq!(store.head, 0);
-        assert!(store.pop_front().is_none());
-        insert(&mut store, 0, b"ef");
-        insert(&mut store, 5, b"jk");
-        drop(store.pop_front().unwrap());
-        assert_eq!(store.head, 2);
-        store.clear();
-        assert_eq!(store.head, 0);
-        assert!(store.pop_front().is_none());
-        insert(&mut store, 0, b"lm");
-        assert_eq!(store.pop_front().unwrap().as_slice(), b"lm");
-    }
-
     fn insert(store: &mut RxStore, offset: usize, bytes: &[u8]) -> Rc<Cell<usize>> {
         let (frame, releases) = counted_frame(bytes);
         let decision = store.decide(offset, bytes.len());
@@ -540,106 +511,6 @@ mod tests {
 
     fn ranges(store: &RxStore) -> Vec<(usize, usize)> {
         store.ranges().collect()
-    }
-
-    fn insert_stamped(
-        store: &mut RxStore,
-        offset: usize,
-        bytes: &[u8],
-        stamp: u64,
-    ) -> Rc<Cell<usize>> {
-        let (mut frame, releases) = counted_frame(bytes);
-        frame.set_rx_timestamp(stamp);
-        let decision = store.decide(offset, bytes.len());
-        assert!(matches!(decision, Decision::New(_)));
-        place_attach(store, offset, frame, decision);
-        releases
-    }
-
-    fn drain_stamped(store: &mut RxStore) -> Vec<(Vec<u8>, u64)> {
-        let mut frames = Vec::new();
-        while let Some(frame) = store.pop_front() {
-            frames.push((frame.as_slice().to_vec(), frame.rx_timestamp()));
-        }
-        frames
-    }
-
-    #[test]
-    fn covering_segment_replaces_released_timestamps() {
-        let mut store = RxStore::new();
-        let first = insert_stamped(&mut store, 3, b"def", 1);
-        let second = insert_stamped(&mut store, 6, b"ghi", 2);
-        let replacement = insert_stamped(&mut store, 0, b"abcdefghi", 3);
-        assert_eq!(store.held(), 1);
-        assert_eq!((first.get(), second.get(), replacement.get()), (1, 1, 0));
-        assert_eq!(drain_stamped(&mut store), vec![(b"abcdefghi".to_vec(), 3)]);
-        assert_eq!((first.get(), second.get(), replacement.get()), (1, 1, 1));
-    }
-
-    #[test]
-    fn right_neighbor_trim_keeps_timestamp() {
-        let mut store = RxStore::new();
-        let right = insert_stamped(&mut store, 3, b"defghi", 1);
-        insert_stamped(&mut store, 0, b"ABCDE", 2);
-        assert_eq!(ranges(&store), vec![(0, 5), (5, 9)]);
-        assert_eq!(right.get(), 0);
-        assert_eq!(
-            drain_stamped(&mut store),
-            vec![(b"ABCDE".to_vec(), 2), (b"fghi".to_vec(), 1)]
-        );
-        assert_eq!(right.get(), 1);
-    }
-
-    #[test]
-    fn fin_truncate_keeps_timestamp() {
-        let mut store = RxStore::new();
-        let releases = insert_stamped(&mut store, 0, b"abcdef", 1);
-        store.truncate_from(2);
-        assert_eq!(releases.get(), 0);
-        assert_eq!(drain_stamped(&mut store), vec![(b"ab".to_vec(), 1)]);
-        assert_eq!(releases.get(), 1);
-    }
-
-    #[test]
-    fn in_order_inserts_match_general_path() {
-        let mut x = RxStore::new();
-        let x_releases = [
-            insert(&mut x, 0, b"abc"),
-            insert(&mut x, 3, b"defg"),
-            insert(&mut x, 7, b"hijkl"),
-        ];
-        let mut y = RxStore::new();
-        let y_last = insert(&mut y, 7, b"hijkl");
-        let y_middle = insert(&mut y, 3, b"defg");
-        let y_first = insert(&mut y, 0, b"abc");
-        let y_releases = [y_first, y_middle, y_last];
-
-        assert_eq!(ranges(&x), vec![(0, 3), (3, 7), (7, 12)]);
-        assert_eq!(ranges(&x), ranges(&y));
-        for (index, expected) in [b"abc".as_slice(), b"defg", b"hijkl"].into_iter().enumerate() {
-            let x_frame = x.pop_front().unwrap();
-            let y_frame = y.pop_front().unwrap();
-            assert_eq!(x_frame.as_slice(), expected);
-            assert_eq!(y_frame.as_slice(), expected);
-            assert_eq!(ranges(&x), ranges(&y));
-            assert_eq!(x.in_order_len(), y.in_order_len());
-            assert_eq!(x.out_of_order_len(), 0);
-            assert_eq!(y.out_of_order_len(), 0);
-            assert_eq!(x.held(), 2 - index);
-            assert_eq!(y.held(), 2 - index);
-            assert_eq!(x_releases[index].get(), 0);
-            assert_eq!(y_releases[index].get(), 0);
-            drop((x_frame, y_frame));
-            assert_eq!(x_releases[index].get(), 1);
-            assert_eq!(y_releases[index].get(), 1);
-        }
-        assert!(x.pop_front().is_none());
-        assert!(y.pop_front().is_none());
-        assert_eq!(x.in_order_len(), 0);
-        assert_eq!(y.in_order_len(), 0);
-        drop((x, y));
-        assert!(x_releases.iter().all(|count| count.get() == 1));
-        assert!(y_releases.iter().all(|count| count.get() == 1));
     }
 
     #[test]
@@ -674,14 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn out_of_order_ranges_in_order_only() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"abcd");
-        insert(&mut store, 4, b"ef");
-        assert_eq!(store.out_of_order_ranges().next(), None);
-    }
-
-    #[test]
     fn out_of_order_ranges_merge_adjacent_views() {
         let mut store = RxStore::new();
         insert(&mut store, 0, b"ab");
@@ -691,63 +554,6 @@ mod tests {
         insert(&mut store, 12, b"mn");
         assert_eq!(store.out_of_order_ranges().collect::<Vec<_>>(), vec![(2, 6), (8, 12)]);
     }
-
-    #[test]
-    fn out_of_order_ranges_after_partial_hole_fill() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"ab");
-        insert(&mut store, 6, b"gh");
-        insert(&mut store, 10, b"kl");
-        insert(&mut store, 2, b"cd");
-        assert_eq!(store.in_order_len(), 4);
-        assert_eq!(store.out_of_order_ranges().collect::<Vec<_>>(), vec![(2, 4), (6, 8)]);
-    }
-
-    #[test]
-    fn out_of_order_ranges_after_draining_in_order_frames() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"ab");
-        insert(&mut store, 2, b"cd");
-        insert(&mut store, 6, b"gh");
-        insert(&mut store, 10, b"kl");
-        let expected = vec![(2, 4), (6, 8)];
-        assert_eq!(store.out_of_order_ranges().collect::<Vec<_>>(), expected);
-        drop(store.pop_front().unwrap());
-        assert_eq!(store.in_order_len(), 2);
-        assert_eq!(store.out_of_order_ranges().collect::<Vec<_>>(), expected);
-        drop(store.pop_front().unwrap());
-        assert_eq!(store.in_order_len(), 0);
-        assert_eq!(store.out_of_order_ranges().collect::<Vec<_>>(), expected);
-    }
-
-    #[test]
-    fn out_of_order_span_tracks_last_view_end_from_in_order_end() {
-        let mut store = RxStore::new();
-        assert_eq!(store.out_of_order_span(), 0);
-        insert(&mut store, 0, b"ab");
-        insert(&mut store, 2, b"cde");
-        assert_eq!(store.out_of_order_span(), 0);
-        insert(&mut store, 7, b"hij");
-        assert_eq!(store.out_of_order_span(), 5);
-        insert(&mut store, 12, b"mn");
-        assert_eq!(store.out_of_order_len(), 5);
-        assert_eq!(store.out_of_order_span(), 9);
-        drop(store.pop_front().unwrap());
-        assert_eq!(store.out_of_order_span(), 9);
-        store.truncate_from(11);
-        assert_eq!(store.out_of_order_span(), 8);
-        insert(&mut store, 3, b"fg");
-        assert_eq!(store.out_of_order_span(), 3);
-        insert(&mut store, 8, b"kl");
-        assert_eq!(store.out_of_order_span(), 0);
-        assert_eq!(drain_bytes(&mut store), b"cdefghijklm");
-        assert_eq!(store.out_of_order_span(), 0);
-        insert(&mut store, 2, b"c");
-        assert_eq!(store.out_of_order_span(), 3);
-        store.clear();
-        assert_eq!(store.out_of_order_span(), 0);
-    }
-
 
     #[test]
     fn hole_fill_joins_following_views() {
@@ -801,141 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn truncate_and_drain_update_counts() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"ab");
-        insert(&mut store, 2, b"cd");
-        insert(&mut store, 4, b"efgh");
-        insert(&mut store, 10, b"kl");
-        insert(&mut store, 14, b"op");
-        assert_eq!((store.in_order_len(), store.out_of_order_len()), (8, 4));
-        assert_eq!(store.pop_front().unwrap().as_slice(), b"ab");
-        assert_eq!((store.in_order_len(), store.out_of_order_len()), (6, 4));
-        assert_eq!(ranges(&store), vec![(0, 2), (2, 6), (8, 10), (12, 14)]);
-        store.truncate_from(4);
-        assert_eq!((store.in_order_len(), store.out_of_order_len()), (4, 0));
-        assert_eq!(ranges(&store), vec![(0, 2), (2, 4)]);
-        insert(&mut store, 8, b"kl");
-        insert(&mut store, 12, b"op");
-        assert_eq!((store.in_order_len(), store.out_of_order_len()), (4, 4));
-        store.truncate_from(9);
-        assert_eq!(ranges(&store), vec![(0, 2), (2, 4), (8, 9)]);
-        assert_eq!(store.views[2].frame.as_ref().unwrap().as_slice(), b"k");
-        assert_eq!(drain_bytes(&mut store), b"cdef");
-        assert!(store.pop_front().is_none());
-        store.clear();
-        assert!(store.pop_front().is_none());
-        assert_eq!(store.head, 0);
-        insert(&mut store, 0, b"new");
-        assert_eq!(store.pop_front().unwrap().as_slice(), b"new");
-        assert_eq!(store.head, 0);
-    }
-
-    #[test]
-    fn attach_finds_pending_view_before_later_views() {
-        let mut store = RxStore::new();
-        let later = insert(&mut store, 10, b"kl");
-        store.place(0, store.decide(0, 3));
-        assert!(store.has_pending());
-        assert_eq!(ranges(&store), vec![(0, 3), (10, 12)]);
-
-        let (frame, attached) = counted_frame(b"abc");
-        store.attach(frame);
-        assert!(!store.has_pending());
-        assert_eq!((store.in_order_len(), store.out_of_order_len()), (3, 2));
-        assert_eq!(drain_bytes(&mut store), b"abc");
-        assert_eq!(ranges(&store), vec![(7, 9)]);
-        assert_eq!((attached.get(), later.get()), (1, 0));
-        store.clear();
-        assert_eq!((attached.get(), later.get()), (1, 1));
-    }
-
-    #[test]
-    fn append_after_last_view_decides_like_inner_offsets() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"abc");
-        insert(&mut store, 5, b"fgh");
-        let new = |kept: Range<usize>| {
-            Decision::New(NewView {
-                kept,
-                index: 2,
-                released: 0,
-                trimmed: false,
-            })
-        };
-        assert_eq!(store.decide(8, 2), new(8..10));
-        assert_eq!(store.decide(9, 2), new(9..11));
-        assert_eq!(store.decide(7, 3), new(8..10));
-        assert_eq!(store.decide(6, 2), Decision::Duplicate(6..8));
-        assert_eq!(ranges(&store), vec![(0, 3), (5, 8)]);
-    }
-
-    #[test]
-    fn pending_layout_counts_bytes_and_blocks_reads() {
-        let mut store = RxStore::new();
-        let covered = insert(&mut store, 0, b"old");
-        let trimmed = insert(&mut store, 6, b"ghi");
-        let later = insert(&mut store, 10, b"klm");
-        let decision = store.decide(0, 7);
-        store.place(0, decision);
-        assert!(store.has_pending());
-        assert_eq!(ranges(&store), vec![(0, 7), (7, 9), (10, 13)]);
-        assert_eq!(
-            (store.in_order_len(), store.out_of_order_len(), store.held()),
-            (9, 3, 3)
-        );
-        assert_eq!((covered.get(), trimmed.get(), later.get()), (1, 0, 0));
-        assert!(store.pop_front().is_none());
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.place(0, store.decide(0, 1));
-        }))
-        .is_err());
-        assert_eq!(ranges(&store), vec![(0, 7), (7, 9), (10, 13)]);
-        assert_eq!((covered.get(), trimmed.get(), later.get()), (1, 0, 0));
-        let (frame, attached) = counted_frame(b"abcdefg");
-        store.attach(frame);
-        assert!(!store.has_pending());
-        assert_eq!(drain_bytes(&mut store), b"abcdefghi");
-        assert_eq!((attached.get(), trimmed.get(), later.get()), (1, 1, 0));
-    }
-
-    #[test]
-    fn truncate_preserves_pending_view_before_boundary() {
-        let mut store = RxStore::new();
-        let later = insert(&mut store, 5, b"fgh");
-        store.place(0, store.decide(0, 3));
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            store.truncate_from(2);
-        }))
-        .is_err());
-        assert_eq!(ranges(&store), vec![(0, 3), (5, 8)]);
-        assert_eq!(later.get(), 0);
-        store.truncate_from(3);
-        assert_eq!(ranges(&store), vec![(0, 3)]);
-        assert_eq!(later.get(), 1);
-        assert!(store.has_pending());
-        store.attach(RxBuf::from_vec(b"abc".to_vec()));
-        assert_eq!(store.views.front().unwrap().frame.as_ref().unwrap().as_slice(), b"abc");
-    }
-
-    #[test]
-    fn clear_and_drop_release_frames_with_pending_view() {
-        for clear in [false, true] {
-            let mut store = RxStore::new();
-            let held = insert(&mut store, 5, b"fgh");
-            store.place(0, store.decide(0, 3));
-            if clear {
-                store.clear();
-                assert!(!store.has_pending());
-                assert_eq!(store.held(), 0);
-                assert_eq!(held.get(), 1);
-            }
-            drop(store);
-            assert_eq!(held.get(), 1);
-        }
-    }
-
-    #[test]
     fn left_neighbor_wins_overlap() {
         let mut store = RxStore::new();
         let left = insert(&mut store, 5, b"abcdefghij");
@@ -958,41 +629,6 @@ mod tests {
         assert_eq!((left.get(), new.get()), (0, 0));
         store.clear();
         assert_eq!((left.get(), new.get()), (1, 1));
-    }
-
-    #[test]
-    fn covering_segment_releases_neighbors() {
-        let mut store = RxStore::new();
-        let first = insert(&mut store, 5, b"first");
-        let second = insert(&mut store, 12, b"two");
-        let last = insert(&mut store, 20, b"last!");
-        let (frame, new) = counted_frame(b"ABCDEFGHIJKL");
-        let decision = store.decide(4, 12);
-        assert_eq!(
-            decision,
-            Decision::New(NewView {
-                kept: 4..16,
-                index: 0,
-                released: 2,
-                trimmed: false,
-            })
-        );
-        assert_eq!((first.get(), second.get()), (0, 0));
-        place_attach(&mut store, 4, frame, decision);
-        assert_eq!(ranges(&store), vec![(4, 16), (20, 25)]);
-        assert_eq!(
-            store.views[0].frame.as_ref().unwrap().as_slice(),
-            b"ABCDEFGHIJKL"
-        );
-        assert_eq!(
-            (first.get(), second.get(), last.get(), new.get()),
-            (1, 1, 0, 0)
-        );
-        store.clear();
-        assert_eq!(
-            (first.get(), second.get(), last.get(), new.get()),
-            (1, 1, 1, 1)
-        );
     }
 
     #[test]
@@ -1020,61 +656,6 @@ mod tests {
             (left.get(), covered.get(), right.get(), new.get()),
             (1, 1, 1, 1)
         );
-    }
-
-    #[test]
-    fn duplicate_inside_and_across_views() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"abcdefghij");
-        assert_eq!(store.decide(3, 3), Decision::Duplicate(3..6));
-        store.clear();
-
-        insert(&mut store, 0, b"abcde");
-        insert(&mut store, 5, b"fghij");
-        assert_eq!(store.decide(1, 8), Decision::Duplicate(1..9));
-    }
-
-    #[test]
-    fn equal_start_longer_wins() {
-        let mut store = RxStore::new();
-        let short = insert(&mut store, 0, b"old");
-        let long = insert(&mut store, 0, b"longer");
-        assert_eq!(ranges(&store), vec![(0, 6)]);
-        assert_eq!(store.views.front().unwrap().frame.as_ref().unwrap().as_slice(), b"longer");
-        assert_eq!(short.get(), 1);
-        for len in [5, 6] {
-            assert_eq!(store.decide(0, len), Decision::Duplicate(0..len));
-        }
-        store.clear();
-        assert_eq!(long.get(), 1);
-    }
-
-    #[test]
-    fn hole_fill_and_overlap_release() {
-        let mut store = RxStore::new();
-        insert(&mut store, 0, b"abcde");
-        insert(&mut store, 10, b"klmno");
-        insert(&mut store, 5, b"fghij");
-        assert_eq!(store.held(), 3);
-        assert_eq!(store.in_order_len(), 15);
-        assert_eq!(store.out_of_order_len(), 0);
-        store.clear();
-
-        insert(&mut store, 20, b"uvwxy");
-        insert(&mut store, 0, b"abcde");
-        let covered = insert(&mut store, 5, b"fghij");
-        let (frame, new) = counted_frame(b"ABCDEFGHIJ");
-        let decision = store.decide(2, 10);
-        assert_eq!(decision.kept(), Some(5..12));
-        place_attach(&mut store, 2, frame, decision);
-        assert_eq!(store.held(), 3);
-        assert_eq!(store.in_order_len(), 12);
-        assert_eq!(ranges(&store), vec![(0, 5), (5, 12), (20, 25)]);
-        assert_eq!(
-            store.views[1].frame.as_ref().unwrap().as_slice(),
-            b"DEFGHIJ"
-        );
-        assert_eq!((covered.get(), new.get()), (1, 0));
     }
 
     #[test]

@@ -756,7 +756,6 @@ impl Interface {
                         respond(inner, meta, ip, tcp, frame)
                     });
 
-
                 match dispatch_result {
                     Err(EgressError::Exhausted) => {}
                     Err(EgressError::Dispatch) => {

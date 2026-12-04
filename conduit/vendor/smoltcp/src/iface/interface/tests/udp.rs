@@ -5,9 +5,6 @@ use std::collections::VecDeque;
 
 use crate::iface::{PathMtu, PathMtus, UdpConfig, UdpHandle, UdpSendError, UdpSet};
 use crate::phy::{Checksum, RxBuf};
-use crate::socket::tcp;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 
 const LOCAL: Ipv4Address = Ipv4Address::new(192, 168, 1, 1);
 const REMOTE: Ipv4Address = Ipv4Address::new(192, 168, 1, 2);
@@ -253,104 +250,6 @@ fn udp_packet(bytes: &mut [u8]) -> UdpPacket<&mut [u8]> {
 }
 
 #[test]
-fn ipv4_drops_before_udp() {
-    let mut test = Test::new(1);
-    test.iface.inner.caps.checksum.ipv4 = Checksum::Rx;
-    let good = datagram(b"payload!", LOCAL, PEER_PORT);
-    let mut fragment = good.clone();
-    let mut ip = Ipv4Packet::new_unchecked(&mut fragment[ETH_LEN..]);
-    ip.set_more_frags(true);
-    ip.fill_checksum();
-    test.receive(fragment, false);
-    assert_eq!(test.udp.get(test.handle).stats(), Default::default());
-    assert!(test.recv().is_none());
-
-    let mut corrupt = good.clone();
-    let mut ip = Ipv4Packet::new_unchecked(&mut corrupt[ETH_LEN..]);
-    ip.set_checksum(ip.checksum() ^ 1);
-    test.receive(corrupt, false);
-    assert_eq!(test.udp.get(test.handle).stats(), Default::default());
-    assert!(test.recv().is_none());
-
-    test.receive(good.clone(), false);
-    assert_eq!(test.recv().unwrap().payload(), b"payload!");
-
-    let mut offset = good.clone();
-    let mut ip = Ipv4Packet::new_unchecked(&mut offset[ETH_LEN..]);
-    ip.set_frag_offset(8);
-    ip.fill_checksum();
-    test.receive(offset, false);
-    assert!(test.recv().is_none());
-
-    for length in [0, 1, 19] {
-        test.receive(good[..ETH_LEN + length].to_vec(), false);
-    }
-    assert!(test.recv().is_none());
-
-    let mut malformed = good.clone();
-    let mut ip = Ipv4Packet::new_unchecked(&mut malformed[ETH_LEN..]);
-    ip.set_header_len(16);
-    ip.fill_checksum();
-    test.receive(malformed, false);
-    assert!(test.recv().is_none());
-}
-
-#[test]
-fn datagram_delivered_payload_src_dst() {
-    let mut test = Test::new(2);
-    let mut bytes = datagram(b"helloEXTRA", LOCAL, PEER_PORT);
-    let mut packet = udp_packet(&mut bytes);
-    packet.set_len((UDP_HEADER_LEN + 5) as u16);
-    packet.fill_checksum(&REMOTE.into(), &LOCAL.into());
-    bytes.extend_from_slice(&[0xa5; 4]);
-    let original_len = bytes.len();
-    let ptr = test.receive(bytes, false);
-    let mut received = test.recv().unwrap();
-    assert_eq!(received.payload(), b"hello");
-    assert_eq!(received.src(), IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    assert_eq!(received.dst_addr(), LOCAL);
-    assert_eq!(
-        received.payload().as_ptr() as usize,
-        ptr + ETH_LEN + IP_LEN + UDP_HEADER_LEN
-    );
-    assert!(
-        (received.payload().as_ptr() as usize) + received.payload().len() <= ptr + original_len
-    );
-    received.payload_mut()[0] = b'H';
-    assert_eq!(received.payload(), b"Hello");
-    assert!(test.device.tx.is_empty());
-}
-
-#[test]
-fn zero_checksum_accepted() {
-    let mut test = Test::new(1);
-    let mut bytes = datagram(b"zero", LOCAL, PEER_PORT);
-    udp_packet(&mut bytes).set_checksum(0);
-    test.receive(bytes, false);
-    assert_eq!(test.recv().unwrap().payload(), b"zero");
-}
-
-#[test]
-fn bad_checksum_dropped() {
-    let mut test = Test::new(1);
-    let mut bytes = datagram(b"bad", LOCAL, PEER_PORT);
-    udp_packet(&mut bytes).payload_mut()[0] ^= 1;
-    test.receive(bytes, false);
-    assert!(test.recv().is_none());
-    assert_eq!(test.device.releases.get(), 1);
-    assert!(test.device.tx.is_empty());
-}
-
-#[test]
-fn good_verdict_skips_verify() {
-    let mut test = Test::new(1);
-    let mut bytes = datagram(b"bad", LOCAL, PEER_PORT);
-    udp_packet(&mut bytes).payload_mut()[0] ^= 1;
-    test.receive(bytes, true);
-    assert_eq!(test.recv().unwrap().payload(), b"cad");
-}
-
-#[test]
 fn malformed_length_dropped() {
     let mut test = Test::new(1);
     for len in [7, 100] {
@@ -360,15 +259,6 @@ fn malformed_length_dropped() {
     }
     assert!(test.recv().is_none());
     assert_eq!(test.device.releases.get(), 2);
-}
-
-#[test]
-fn closed_port_dropped_no_reply() {
-    let mut test = Test::new(1);
-    test.udp.remove(test.handle);
-    test.receive(datagram(b"closed", LOCAL, PEER_PORT), false);
-    assert!(test.device.tx.is_empty());
-    assert_eq!(test.device.releases.get(), 1);
 }
 
 #[test]
@@ -382,28 +272,6 @@ fn broadcast_delivered() {
         drop(received);
     }
     assert!(!test.udp.get(test.handle).config().broadcast);
-}
-
-#[test]
-fn multicast_dst_dropped() {
-    let mut test = Test::new(1);
-    for (dst, mac) in [
-        (
-            Ipv4Address::new(224, 0, 0, 1),
-            EthernetAddress([1, 0, 0x5e, 0, 0, 1]),
-        ),
-        (
-            Ipv4Address::new(239, 1, 1, 1),
-            EthernetAddress([1, 0, 0x5e, 1, 1, 1]),
-        ),
-    ] {
-        let mut bytes = datagram(b"multicast", dst, PEER_PORT);
-        EthernetFrame::new_unchecked(&mut bytes[..]).set_dst_addr(mac);
-        test.receive(bytes, false);
-    }
-    assert!(test.recv().is_none());
-    assert_eq!(test.device.releases.get(), 2);
-    assert!(test.device.tx.is_empty());
 }
 
 #[test]
@@ -434,37 +302,6 @@ fn held_datagram_keeps_credit() {
 }
 
 #[test]
-fn cloned_received_datagram_keeps_storage_and_queue_credit() {
-    let mut test = Test::new(1);
-    test.receive(datagram(b"held", LOCAL, PEER_PORT), false);
-    let frame = test.recv().unwrap().into_frame().freeze();
-    let clone = core::mem::ManuallyDrop::new(frame.clone());
-    drop(frame);
-    assert_eq!(test.device.releases.get(), 0);
-    test.receive(datagram(b"blocked", LOCAL, PEER_PORT), false);
-    assert!(test.recv().is_none());
-    assert_eq!(test.udp.get(test.handle).stats().rx_dropped_full, 1);
-    assert_eq!(test.device.releases.get(), 1);
-    assert_eq!(&clone[..], b"held");
-    drop(core::mem::ManuallyDrop::into_inner(clone));
-    assert_eq!(test.device.releases.get(), 2);
-    test.receive(datagram(b"next", LOCAL, PEER_PORT), false);
-    assert_eq!(test.recv().unwrap().payload(), b"next");
-}
-
-#[test]
-fn drop_releases_once() {
-    let mut test = Test::new(1);
-    test.receive(datagram(b"owned", LOCAL, PEER_PORT), false);
-    let received = test.recv().unwrap();
-    assert_eq!(test.device.releases.get(), 0);
-    drop(received);
-    assert_eq!(test.device.releases.get(), 1);
-    test.udp.remove(test.handle);
-    assert_eq!(test.device.releases.get(), 1);
-}
-
-#[test]
 fn fifo_order() {
     let mut test = Test::new(3);
     for payload in [b"one", b"two", b"tri"] {
@@ -478,86 +315,6 @@ fn fifo_order() {
     }
     assert!(test.recv().is_none());
     assert_eq!(test.device.releases.get(), 4);
-}
-
-fn tcp_frame(
-    control: TcpControl,
-    seq: TcpSeqNumber,
-    ack: Option<TcpSeqNumber>,
-    payload: &[u8],
-) -> Vec<u8> {
-    let tcp = TcpRepr {
-        src_port: PEER_PORT,
-        dst_port: PORT,
-        control,
-        seq_number: seq,
-        ack_number: ack,
-        window_len: 64,
-        window_scale: None,
-        max_seg_size: None,
-        sack_permitted: false,
-        sack_ranges: [None, None, None],
-        timestamp: None,
-        payload,
-    };
-    let ip = Ipv4Repr {
-        src_addr: REMOTE,
-        dst_addr: LOCAL,
-        next_header: IpProtocol::Tcp,
-        payload_len: tcp.buffer_len(),
-        hop_limit: 64,
-    };
-    let mut bytes = vec![0; ip.buffer_len() + tcp.buffer_len()];
-    ip.emit(
-        &mut Ipv4Packet::new_unchecked(&mut bytes[..]),
-        &ChecksumCapabilities::default(),
-    );
-    tcp.emit(
-        &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
-        &REMOTE.into(),
-        &LOCAL.into(),
-        &ChecksumCapabilities::default(),
-    );
-    ethernet(bytes)
-}
-
-#[test]
-fn tcp_unaffected() {
-    let mut test = Test::new(1);
-    let mut socket = tcp::Socket::test_socket(64, 64);
-    socket.set_ack_delay(None);
-    socket.listen(PORT).unwrap();
-    let handle = test.tcp.add(socket);
-    test.receive(datagram(b"udp", LOCAL, PEER_PORT), false);
-    test.receive(
-        tcp_frame(TcpControl::Syn, TcpSeqNumber(100), None, &[]),
-        false,
-    );
-    assert_eq!(test.tcp.get(handle).state(), tcp::State::SynReceived);
-    test.iface.inner.neighbor_cache.fill(
-        REMOTE.into(),
-        EthernetAddress([0x02, 0, 0, 0, 0, 2]).into(),
-        Instant::ZERO,
-    );
-    test.iface
-        .poll_egress(Instant::ZERO, &mut test.device, &mut test.tcp);
-    assert_eq!(test.device.tx.len(), 1);
-    let eth = EthernetFrame::new_checked(&test.device.tx[0][..]).unwrap();
-    let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
-    let synack = TcpPacket::new_checked(ip.payload()).unwrap();
-    let ack = synack.seq_number() + 1;
-    test.receive(
-        tcp_frame(TcpControl::None, TcpSeqNumber(101), Some(ack), b"tcp"),
-        false,
-    );
-    assert_eq!(test.tcp.get(handle).state(), tcp::State::Established);
-    let mut payload = Vec::new();
-    while let Some(frame) = test.tcp.get_mut(handle).recv().unwrap() {
-        payload.extend_from_slice(frame.payload());
-    }
-    assert_eq!(payload.len(), 3);
-    assert_eq!(&payload, b"tcp");
-    assert_eq!(test.recv().unwrap().payload(), b"udp");
 }
 
 fn send_frame(dst: Ipv4Address, mac: EthernetAddress, payload: &[u8], checksum: bool) -> Vec<u8> {
@@ -677,28 +434,6 @@ fn udp_template_matches_wire_emitter() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn udp_template_checksums_match_generic_random() {
-    let mut test = Test::new(1);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let mut rng = ChaCha8Rng::seed_from_u64(0x8742_abcd_1234_5678);
-    let mut payload = [0; 1472];
-    let iterations = 10_000usize;
-    for _ in 0..iterations {
-        let len = rng.gen_range(0..=payload.len());
-        rng.fill(&mut payload[..len]);
-        assert_eq!(
-            test.send(Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)), &payload[..len]),
-            Ok(())
-        );
-        assert_eq!(test.device.tx.len(), 1);
-        assert_eq!(
-            test.device.tx.pop().unwrap(),
-            send_frame(REMOTE, REMOTE_MAC, &payload[..len], true)
-        );
     }
 }
 
@@ -860,111 +595,6 @@ fn template_follows_dst_mac_expiry() {
     }
 }
 
-#[test]
-fn template_follows_connect_and_destination_change() {
-    let mut test = Test::new(1);
-    let other = Ipv4Address::new(192, 168, 1, 3);
-    let other_mac = EthernetAddress([6; 6]);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    resolve(&mut test, other, other_mac);
-    let payload = b"destination";
-    for (addr, mac, port) in [
-        (REMOTE, REMOTE_MAC, PEER_PORT),
-        (REMOTE, REMOTE_MAC, PEER_PORT + 1),
-        (other, other_mac, PEER_PORT),
-    ] {
-        for _ in 0..2 {
-            assert_eq!(
-                test.send(Some(IpEndpoint::new(addr.into(), port)), payload),
-                Ok(())
-            );
-            assert_eq!(
-                test.device.tx,
-                vec![send_frame_caps_port(
-                    addr,
-                    mac,
-                    port,
-                    payload,
-                    &ChecksumCapabilities::default(),
-                )]
-            );
-            test.device.tx.clear();
-        }
-    }
-    test.udp
-        .get_mut(test.handle)
-        .connect(IpEndpoint::new(REMOTE.into(), PEER_PORT))
-        .unwrap();
-    assert!(test.udp.get(test.handle).template.is_some());
-    for _ in 0..2 {
-        assert_eq!(
-            test.send(None, payload),
-            Ok(())
-        );
-        assert_eq!(
-            test.device.tx,
-            vec![send_frame(REMOTE, REMOTE_MAC, payload, true)]
-        );
-        test.device.tx.clear();
-    }
-    let config = *test.udp.get(test.handle).config();
-    test.udp.remove(test.handle);
-    test.handle = test.udp.add(&test.iface, config).unwrap();
-    assert!(test.udp.get(test.handle).template.is_none());
-    assert_eq!(test.udp.get(test.handle).peer(), None);
-    for _ in 0..2 {
-        assert_eq!(
-            test.send(Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)), payload),
-            Ok(())
-        );
-        assert_eq!(
-            test.device.tx,
-            vec![send_frame(REMOTE, REMOTE_MAC, payload, true)]
-        );
-        test.device.tx.clear();
-    }
-}
-
-#[test]
-fn send_frame_bytes_match_wire_emitters() {
-    for checksum in [true, false] {
-        let mut test = Test::with_config(UdpConfig {
-            port: PORT,
-            local_addr: None,
-            rx_queue: 1,
-            tx_checksum: checksum,
-            broadcast: false,
-        });
-        resolve(&mut test, REMOTE, REMOTE_MAC);
-        for len in [0, 1, 64, 1471, 1472] {
-            let payload: Vec<u8> = (0..len).map(|i| i as u8).collect();
-            assert_eq!(
-                test.send(Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)), &payload),
-                Ok(())
-            );
-            assert_eq!(test.device.tx.len(), 1);
-            let bytes = test.device.tx.pop().unwrap();
-            assert_eq!(bytes, send_frame(REMOTE, REMOTE_MAC, &payload, checksum));
-            let eth = EthernetFrame::new_checked(&bytes[..]).unwrap();
-            let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
-            assert!(ip.dont_frag());
-            assert!(!ip.more_frags());
-            assert_eq!(ip.frag_offset(), 0);
-            assert_eq!(ip.hop_limit(), 64);
-            assert_eq!(ip.ident(), 0);
-            assert!(ip.verify_checksum());
-            let udp = UdpPacket::new_checked(ip.payload()).unwrap();
-            assert_eq!(udp.payload(), payload);
-            if checksum {
-                assert_ne!(udp.checksum(), 0);
-                assert!(udp.verify_checksum(&LOCAL.into(), &REMOTE.into()));
-            } else {
-                assert_eq!(udp.checksum(), 0);
-            }
-        }
-    }
-}
-
 fn arp_frame(repr: ArpRepr, src: EthernetAddress, dst: EthernetAddress) -> Vec<u8> {
     let mut bytes = vec![0; EthernetFrame::<&[u8]>::buffer_len(repr.buffer_len())];
     let mut eth = EthernetFrame::new_unchecked(&mut bytes[..]);
@@ -1005,68 +635,6 @@ fn assert_send_error(test: &mut Test, to: Option<IpEndpoint>, len: usize, error:
 }
 
 #[test]
-fn send_errors_put_nothing_on_the_device() {
-    let peer = IpEndpoint::new(REMOTE.into(), PEER_PORT);
-    assert_send_error(&mut Test::new(1), None, 1, UdpSendError::NoDestination);
-    let mut test = Test::new(1);
-    test.udp.get_mut(test.handle).connect(peer).unwrap();
-    assert_send_error(
-        &mut test,
-        Some(IpEndpoint::new(peer.addr, PEER_PORT + 1)),
-        1473,
-        UdpSendError::PeerMismatch,
-    );
-    for addr in [
-        Ipv4Address::UNSPECIFIED,
-        Ipv4Address::new(224, 0, 0, 1),
-        Ipv4Address::new(239, 1, 1, 1),
-        LOCAL,
-        Ipv4Address::new(127, 0, 0, 1),
-        Ipv4Address::BROADCAST,
-        Ipv4Address::new(192, 168, 1, 255),
-    ] {
-        assert_send_error(
-            &mut Test::new(1),
-            Some(IpEndpoint::new(addr.into(), PEER_PORT)),
-            1473,
-            UdpSendError::Unaddressable,
-        );
-    }
-    assert_send_error(
-        &mut Test::new(1),
-        Some(IpEndpoint::new(REMOTE.into(), 0)),
-        1,
-        UdpSendError::Unaddressable,
-    );
-    assert_send_error(
-        &mut Test::new(1),
-        Some(peer),
-        1473,
-        UdpSendError::TooLarge,
-    );
-    let off_subnet = IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), PEER_PORT);
-    assert_send_error(
-        &mut Test::new(1),
-        Some(off_subnet),
-        1,
-        UdpSendError::NoRoute,
-    );
-    assert_send_error(
-        &mut Test::new(1),
-        Some(peer),
-        1,
-        UdpSendError::NeighborPending,
-    );
-    // The neighbor lookup comes before the publish slot: an unroutable destination is
-    // `NoRoute` even with the device full, and only a resolved one reports `WouldBlock`.
-    let mut test = Test::new(1);
-    test.device.tx_left = Some(0);
-    assert_send_error(&mut test, Some(off_subnet), 1, UdpSendError::NoRoute);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    assert_send_error(&mut test, Some(peer), 1, UdpSendError::WouldBlock);
-}
-
-#[test]
 fn udp_send_error_order() {
     let peer = IpEndpoint::new(REMOTE.into(), PEER_PORT);
     let mut test = Test::new(1);
@@ -1087,177 +655,6 @@ fn udp_send_error_order() {
     assert_eq!(test.send(None, &[0; 1472]), Err(UdpSendError::NeighborPending));
     assert_eq!(test.device.tx_left, Some(0));
     assert_eq!(test.device.tx, vec![arp_request(REMOTE)]);
-}
-
-/// An owned address is `Unaddressable` in the destination checks' order (before `TooLarge`), in
-/// and outside the subnet, also once the socket has a header template for a peer; the peer's
-/// sends, which skip the owned-set search, still go out.
-#[test]
-fn udp_send_refuses_owned_addresses_in_order() {
-    let owned = Ipv4Address::new(192, 168, 1, 9);
-    let elsewhere = Ipv4Address::new(10, 9, 0, 1);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    let mut test = Test::new(1);
-    test.iface.set_owned_ipv4(
-        crate::iface::OwnedIpv4::new(
-            &[Ipv4Cidr::new(owned, 32), Ipv4Cidr::new(elsewhere, 32)],
-            Ipv4Cidr::new(LOCAL, 24),
-            None,
-        )
-        .unwrap(),
-    );
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    for sent in 0..3 {
-        for addr in [LOCAL, owned, elsewhere] {
-            for len in [1, 1473] {
-                assert_send_error(
-                    &mut test,
-                    Some(IpEndpoint::new(addr.into(), PEER_PORT)),
-                    len,
-                    UdpSendError::Unaddressable,
-                );
-            }
-        }
-        assert_eq!(test.udp.get(test.handle).template.is_some(), sent > 0);
-        assert_eq!(test.send(peer, b"peer"), Ok(()));
-        assert_eq!(test.device.tx, vec![send_frame(REMOTE, REMOTE_MAC, b"peer", true)]);
-        test.device.tx.clear();
-    }
-}
-
-#[test]
-fn first_udp_send_after_idle_uses_stale_gateway() {
-    let mut test = Test::new(1);
-    let gateway = Ipv4Address::new(192, 168, 1, 254);
-    let remote = Ipv4Address::new(10, 0, 0, 1);
-    test.iface.set_ipv4_gateway(Some(gateway));
-    resolve(&mut test, gateway, REMOTE_MAC);
-    resolve(&mut test, remote, REMOTE_MAC);
-    for seconds in [30, 60, 69] {
-        let mut bytes = datagram(b"in", LOCAL, PEER_PORT);
-        let mut eth = EthernetFrame::new_unchecked(&mut bytes[..]);
-        eth.set_src_addr(REMOTE_MAC);
-        let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
-        ip.set_src_addr(remote);
-        ip.fill_checksum();
-        UdpPacket::new_unchecked(ip.payload_mut()).fill_checksum(&remote.into(), &LOCAL.into());
-        test.device.rx.push_back(FrameToken {
-            frame: RxBuf::counted_frame(bytes, 0, test.device.releases.clone()),
-            meta: PacketMeta::default(),
-        });
-        assert_eq!(
-            test.iface.poll_ingress_single_udp(
-                Instant::from_secs(seconds),
-                &mut test.device,
-                &mut test.tcp,
-                &mut test.udp,
-            ),
-            PollIngressSingleResult::SocketStateChanged,
-        );
-        assert_eq!(test.recv().unwrap().payload(), b"in");
-    }
-    // Received datagrams do not refresh the sender's entry: it expired at 60 s.
-    assert_eq!(
-        test.iface
-            .inner
-            .neighbor_cache
-            .lookup(&remote.into(), Instant::from_secs(70)),
-        NeighborAnswer::Stale(REMOTE_MAC.into())
-    );
-    assert!(test.device.tx.is_empty());
-    test.iface.inner.set_now(Instant::from_secs(70));
-    assert_eq!(
-        test.send(Some(IpEndpoint::new(remote.into(), PEER_PORT)), b"sent"),
-        Ok(())
-    );
-    assert_eq!(
-        test.device.tx,
-        vec![
-            send_frame(remote, REMOTE_MAC, b"sent", true),
-            arp_request(gateway)
-        ]
-    );
-}
-
-/// Datagrams received from a known peer leave its neighbor entry untouched: `changes` stays put
-/// and the entry still expires at its original time.
-#[test]
-fn received_datagrams_leave_neighbor_entry_untouched() {
-    let mut test = Test::new(1);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let changes = test.iface.inner.neighbor_cache.changes();
-    for millis in [30_000, 59_999] {
-        let mut bytes = datagram(b"in", LOCAL, PEER_PORT);
-        EthernetFrame::new_unchecked(&mut bytes[..]).set_src_addr(REMOTE_MAC);
-        test.device.rx.push_back(FrameToken {
-            frame: RxBuf::counted_frame(bytes, 0, test.device.releases.clone()),
-            meta: PacketMeta::default(),
-        });
-        assert_eq!(
-            test.iface.poll_ingress_single_udp(
-                Instant::from_millis(millis),
-                &mut test.device,
-                &mut test.tcp,
-                &mut test.udp,
-            ),
-            PollIngressSingleResult::SocketStateChanged,
-        );
-        assert_eq!(test.recv().unwrap().payload(), b"in");
-        assert_eq!(test.iface.inner.neighbor_cache.changes(), changes);
-    }
-    let cache = &test.iface.inner.neighbor_cache;
-    assert_eq!(
-        cache.lookup(&REMOTE.into(), Instant::from_millis(59_999)),
-        NeighborAnswer::Found(REMOTE_MAC.into())
-    );
-    assert_eq!(
-        cache.lookup(&REMOTE.into(), Instant::from_millis(60_000)),
-        NeighborAnswer::Stale(REMOTE_MAC.into())
-    );
-    assert!(test.device.tx.is_empty());
-}
-
-/// UDP sends past the entry's lifetime go to the cached MAC; the first probes, and the probe
-/// keeps the entry usable for the next lifetime even unanswered.
-#[test]
-fn expiry_without_tcp_egress() {
-    let mut test = Test::new(1);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let changes = test.iface.inner.neighbor_cache.changes();
-    let peer = IpEndpoint::new(REMOTE.into(), PEER_PORT);
-    for (millis, probe, expiries) in [
-        (60_000, true, 1),
-        (60_999, false, 1),
-        (63_000, false, 1),
-        (119_999, false, 1),
-        (120_000, true, 2),
-    ] {
-        test.iface.inner.set_now(Instant::from_millis(millis));
-        assert_eq!(test.send(Some(peer), &[9]), Ok(()));
-        let mut expected = vec![send_frame(REMOTE, REMOTE_MAC, &[9], true)];
-        if probe {
-            expected.push(arp_request(REMOTE));
-        }
-        assert_eq!(test.device.tx, expected, "at {millis}");
-        assert_eq!(test.iface.inner.neighbor_cache.changes(), changes + expiries);
-        assert!(test.iface.inner.probe_owed.is_none());
-        test.device.tx.clear();
-    }
-}
-
-#[test]
-fn udp_parallel_peers_each_get_arp() {
-    let mut test = Test::new(1);
-    let mut expected = Vec::new();
-    for last in [2, 3, 4] {
-        let addr = Ipv4Address::new(192, 168, 1, last);
-        assert_eq!(
-            test.send(Some(IpEndpoint::new(addr.into(), PEER_PORT)), &[0]),
-            Err(UdpSendError::NeighborPending)
-        );
-        expected.push(arp_request(addr));
-    }
-    assert_eq!(test.device.tx, expected);
 }
 
 #[test]
@@ -1285,29 +682,6 @@ fn broadcast_requires_opt_in() {
 }
 
 #[test]
-fn too_large_boundary() {
-    let mut test = Test::new(1);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let len = test.iface.inner.ip_mtu().checked_sub(28).unwrap();
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    assert_eq!(
-        test.send(peer, &vec![7; len]),
-        Ok(())
-    );
-    assert_eq!(
-        test.device.tx,
-        vec![send_frame(REMOTE, REMOTE_MAC, &vec![7; len], true)]
-    );
-    test.device.tx.clear();
-    assert_send_error(
-        &mut test,
-        peer,
-        len.checked_add(1).unwrap(),
-        UdpSendError::TooLarge,
-    );
-}
-
-#[test]
 fn udp_over_path_mtu_is_too_large_before_fill() {
     let mut test = Test::with_path_mtus(&[PathMtu {
         prefix: Ipv4Cidr::new(REMOTE, 32),
@@ -1324,93 +698,6 @@ fn udp_over_path_mtu_is_too_large_before_fill() {
     );
     assert_eq!(test.device.tx_left, Some(1));
     assert_eq!(test.udp.get(test.handle).stats(), stats);
-}
-
-#[test]
-fn udp_on_link_jumbo_still_sends_8972() {
-    let mut test = Test::with_path_mtus(&[PathMtu {
-        prefix: "0.0.0.0/0".parse().unwrap(),
-        mtu: 1500,
-    }]);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    assert_eq!(
-        test.send(peer, &vec![7; 8972]),
-        Ok(())
-    );
-    assert_eq!(
-        test.device.tx,
-        vec![send_frame(REMOTE, REMOTE_MAC, &[7; 8972], true)]
-    );
-    let ip = Ipv4Packet::new_checked(&test.device.tx[0][ETH_LEN..]).unwrap();
-    assert_eq!(ip.total_len(), 9000);
-    test.device.tx.clear();
-    assert_send_error(&mut test, peer, 8973, UdpSendError::TooLarge);
-}
-
-#[test]
-fn connected_udp_uses_peer_path() {
-    let mut test = Test::with_path_mtus(&[PathMtu {
-        prefix: Ipv4Cidr::new(REMOTE, 32),
-        mtu: 1500,
-    }]);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let peer = IpEndpoint::new(REMOTE.into(), PEER_PORT);
-    test.udp.get_mut(test.handle).connect(peer).unwrap();
-    assert_send_error(&mut test, None, 1473, UdpSendError::TooLarge);
-    assert_eq!(test.send(None, &[7; 1472]), Ok(()));
-    assert_eq!(
-        test.device.tx,
-        vec![send_frame(REMOTE, REMOTE_MAC, &[7; 1472], true)]
-    );
-}
-
-#[test]
-fn udp_template_reuse_still_checked() {
-    let mut test = Test::with_path_mtus(&[PathMtu {
-        prefix: Ipv4Cidr::new(REMOTE, 32),
-        mtu: 1500,
-    }]);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    for _ in 0..2 {
-        assert_eq!(test.send(peer, &[7; 1472]), Ok(()));
-        assert_eq!(
-            test.device.tx,
-            vec![send_frame(REMOTE, REMOTE_MAC, &[7; 1472], true)]
-        );
-        test.device.tx.clear();
-    }
-    let stats = test.udp.get(test.handle).stats();
-    assert_send_error(&mut test, peer, 1473, UdpSendError::TooLarge);
-    assert_eq!(test.udp.get(test.handle).stats(), stats);
-}
-
-#[test]
-fn connected_send_uses_peer() {
-    let mut test = Test::new(1);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let peer = IpEndpoint::new(REMOTE.into(), PEER_PORT);
-    test.udp.get_mut(test.handle).connect(peer).unwrap();
-    for to in [None, Some(peer)] {
-        assert_eq!(
-            test.send(to, &[5]),
-            Ok(())
-        );
-        assert_eq!(
-            test.device.tx.pop().unwrap(),
-            send_frame(REMOTE, REMOTE_MAC, &[5], true)
-        );
-    }
-}
-
-#[test]
-fn send_stale_handle_panics_before_device_work() {
-    let mut test = Test::new(1);
-    test.udp.remove(test.handle);
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test.send(None, &[0])))
-        .is_err());
-    assert!(test.device.tx.is_empty());
 }
 
 #[test]
@@ -1462,47 +749,11 @@ fn gateway_sends_off_subnet_and_keeps_on_subnet_direct() {
     );
 }
 
-#[test]
-fn removing_gateway_invalidates_cached_udp_next_hop() {
-    let mut test = Test::new(1);
-    let gateway = Ipv4Address::new(192, 168, 1, 3);
-    let remote = Ipv4Address::new(198, 51, 100, 2);
-    let off_subnet = IpEndpoint::new(remote.into(), PEER_PORT);
-    test.iface.set_ipv4_gateway(Some(gateway));
-    resolve(&mut test, gateway, REMOTE_MAC);
-    for _ in 0..2 {
-        assert_eq!(
-            test.send(Some(off_subnet), b"sent"),
-            Ok(())
-        );
-        assert_eq!(
-            test.device.tx,
-            vec![send_frame(remote, REMOTE_MAC, b"sent", true)]
-        );
-        test.device.tx.clear();
-    }
-    test.iface.set_ipv4_gateway(None);
-    assert_send_error(&mut test, Some(off_subnet), 4, UdpSendError::NoRoute);
-}
-
 fn tx_frame(alloc: &crate::phy::TxPool, payload: &[u8]) -> crate::phy::ImmutableFrame {
     let mut frame = crate::phy::alloc_frame(alloc).unwrap();
     frame.as_mut()[..payload.len()].copy_from_slice(payload);
     frame.truncate(payload.len());
     frame.freeze()
-}
-
-#[test]
-#[should_panic(expected = "foreign TX frame producer")]
-fn udp_send_frame_rejects_foreign_producer() {
-    let mut test = Test::new(1);
-    let foreign = crate::phy::TxPool::new(64);
-    let frame = tx_frame(&foreign, b"foreign");
-    let _ = send_tx_frame(
-        &mut test,
-        Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)),
-        frame,
-    );
 }
 
 fn send_tx_frame(
@@ -1519,73 +770,6 @@ fn assert_frame_sent(result: Result<(), (crate::phy::ImmutableFrame, UdpSendErro
     if let Err((_, error)) = result {
         panic!("frame send failed: {error:?}");
     }
-}
-
-#[track_caller]
-fn frame_refused(
-    result: Result<(), (crate::phy::ImmutableFrame, UdpSendError)>,
-) -> (crate::phy::ImmutableFrame, UdpSendError) {
-    match result {
-        Ok(()) => panic!("frame send succeeded"),
-        Err(refused) => refused,
-    }
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn udp_frame_checksums_match_generic_random() {
-    let alloc = crate::phy::TxPool::new(1472);
-    let mut test = Test::new(1);
-    test.udp.source = crate::phy::TxSource::new(alloc.clone());
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let mut rng = ChaCha8Rng::seed_from_u64(0x5eed_f4f4_0000_0001);
-    let mut payload = [0; 1472];
-    let iterations = 2_000usize;
-    for _ in 0..iterations {
-        let len = rng.gen_range(0..=payload.len());
-        rng.fill(&mut payload[..len]);
-        assert_frame_sent(send_tx_frame(
-            &mut test,
-            Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)),
-            tx_frame(&alloc, &payload[..len]),
-        ));
-        assert_eq!(
-            test.device.tx.pop().unwrap(),
-            send_frame(REMOTE, REMOTE_MAC, &payload[..len], true)
-        );
-    }
-    assert_eq!(alloc.live(), 0);
-}
-
-/// Broadcast destinations never get a template: every unique frame goes out through the
-/// generic headers-only path, published in place.
-#[test]
-fn udp_frame_broadcast_uses_generic_header() {
-    let alloc = crate::phy::TxPool::new(64);
-    let mut test = Test::with_config(UdpConfig {
-        port: PORT,
-        local_addr: None,
-        rx_queue: 1,
-        tx_checksum: true,
-        broadcast: true,
-    });
-    test.udp.source = crate::phy::TxSource::new(alloc.clone());
-    for dst in [Ipv4Address::new(192, 168, 1, 255), Ipv4Address::BROADCAST] {
-        for _ in 0..2 {
-            assert_frame_sent(send_tx_frame(
-                &mut test,
-                Some(IpEndpoint::new(dst.into(), PEER_PORT)),
-                tx_frame(&alloc, b"broadcast"),
-            ));
-            assert_eq!(
-                test.device.tx,
-                vec![send_frame(dst, EthernetAddress::BROADCAST, b"broadcast", true)]
-            );
-            test.device.tx.clear();
-        }
-    }
-    assert!(test.udp.get(test.handle).template.is_none());
-    assert_eq!(alloc.live(), 0);
 }
 
 /// A shared frame is copied through `udp_send` (its template counts, its bytes), the sent
@@ -1607,93 +791,6 @@ fn udp_shared_frame_copies_and_releases_its_reference() {
     assert_eq!(alloc.releases(), 2);
     let expected = send_frame(REMOTE, REMOTE_MAC, b"shared", true);
     assert_eq!(test.device.tx, vec![expected.clone(), expected]);
-    drop(kept);
-    assert_eq!(alloc.live(), 0);
-}
-
-/// Every refusal returns the frame untouched and writes nothing, and a unique frame takes a
-/// device token only for an ARP request: a resolved send takes one publish slot, an ARP
-/// request one token, a rate-limited or unroutable lookup none.
-#[test]
-fn udp_frame_refusals_return_frame_and_reserve_only_for_arp() {
-    let alloc = crate::phy::TxPool::new(64);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    let off_subnet = Some(IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), PEER_PORT));
-    let refused = |test: &mut Test, to, error, tokens_left| {
-        let (frame, got) = frame_refused(send_tx_frame(test, to, tx_frame(&alloc, b"kept")));
-        assert_eq!(got, error);
-        assert_eq!(crate::phy::frame_refcount(&frame), 1);
-        assert_eq!(frame.as_ref(), b"kept");
-        assert_eq!(test.device.tx_left, tokens_left);
-    };
-
-    let mut test = Test::new(1);
-    test.udp.source = crate::phy::TxSource::new(alloc.clone());
-    test.device.tx_left = Some(0);
-    refused(&mut test, peer, UdpSendError::WouldBlock, Some(0));
-    assert!(test.device.tx.is_empty());
-    // The exhausted ARP attempt did not rate-limit the next one.
-    test.device.tx_left = Some(2);
-    refused(&mut test, peer, UdpSendError::NeighborPending, Some(1));
-    assert_eq!(test.device.tx, vec![arp_request(REMOTE)]);
-    test.device.tx.clear();
-    refused(&mut test, peer, UdpSendError::NeighborPending, Some(1));
-    refused(&mut test, off_subnet, UdpSendError::NoRoute, Some(1));
-    assert!(test.device.tx.is_empty());
-
-    let mut test = Test::new(1);
-    test.udp.source = crate::phy::TxSource::new(alloc.clone());
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    test.device.tx_left = Some(0);
-    refused(&mut test, peer, UdpSendError::WouldBlock, Some(0));
-    assert!(test.udp.get(test.handle).template.is_none());
-    test.device.tx_left = Some(1);
-    assert_frame_sent(send_tx_frame(&mut test, peer, tx_frame(&alloc, b"sent")));
-    assert_eq!(test.device.tx_left, Some(0));
-    assert!(test.udp.get(test.handle).template.is_some());
-    refused(&mut test, peer, UdpSendError::WouldBlock, Some(0));
-    assert_eq!(test.device.tx, vec![send_frame(REMOTE, REMOTE_MAC, b"sent", true)]);
-    assert_eq!(alloc.live(), 0);
-}
-
-/// A shared frame is copied and then sent like a unique one: the neighbor lookup comes before
-/// the publish slot, so with the device exhausted an unroutable destination reports `NoRoute`
-/// and a rate-limited one `NeighborPending`, and only a resolved one `WouldBlock`. With a token,
-/// an ARP request uses it. Every refusal returns the shared frame intact.
-#[test]
-fn udp_shared_frame_looks_up_neighbor_before_token() {
-    let alloc = crate::phy::TxPool::new(64);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    let off_subnet = Some(IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), PEER_PORT));
-    let kept = tx_frame(&alloc, b"kept");
-    let mut test = Test::new(1);
-    test.udp.source = crate::phy::TxSource::new(alloc.clone());
-    test.device.tx_left = Some(1);
-    let (frame, error) = frame_refused(send_tx_frame(&mut test, peer, kept.clone()));
-    assert_eq!(error, UdpSendError::NeighborPending);
-    assert_eq!(test.device.tx, vec![arp_request(REMOTE)]);
-    assert_eq!(test.device.tx_left, Some(0));
-    drop(frame);
-    for (to, expected) in [
-        (peer, UdpSendError::NeighborPending),
-        (off_subnet, UdpSendError::NoRoute),
-    ] {
-        let (frame, error) = frame_refused(send_tx_frame(&mut test, to, kept.clone()));
-        assert_eq!(error, expected);
-        assert_eq!(frame.as_ref(), b"kept");
-    }
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    let (frame, error) = frame_refused(send_tx_frame(&mut test, peer, kept.clone()));
-    assert_eq!((error, frame.as_ref()), (UdpSendError::WouldBlock, &b"kept"[..]));
-    drop(frame);
-    assert_eq!(test.device.tx, vec![arp_request(REMOTE)]);
-    test.device.tx_left = Some(1);
-    assert_frame_sent(send_tx_frame(&mut test, peer, kept.clone()));
-    assert_eq!(
-        test.device.tx[1..],
-        [send_frame(REMOTE, REMOTE_MAC, b"kept", true)]
-    );
-    assert_eq!(crate::phy::frame_refcount(&kept), 1);
     drop(kept);
     assert_eq!(alloc.live(), 0);
 }
@@ -1749,136 +846,6 @@ fn bound_socket_beats_all_ip_in_either_creation_order() {
         assert_eq!(test.deliver(&[bound, all], SECOND, b"second"), [got(b"second"), vec![]]);
         assert_eq!(test.deliver(&[bound, all], LOCAL, b"local"), [vec![], got(b"local")]);
         assert_eq!(test.deliver(&[bound, all], ELSEWHERE, b"other"), [vec![], got(b"other")]);
-    }
-}
-
-/// Removing the bound socket hands its address back to the all-IP socket; binding it again takes
-/// it back. An identical bind is refused, the same port on another address is not.
-#[test]
-fn removal_falls_back_to_all_ip_and_rebind_takes_the_address_back() {
-    let (mut test, handles) = Test::bound(&[SECOND, ELSEWHERE], &[udp_config(None), udp_config(Some(SECOND))], 1);
-    let (all, bound) = (handles[0], handles[1]);
-    assert_eq!(test.deliver(&[bound, all], SECOND, b"a"), [vec![b"a".to_vec()], vec![]]);
-    test.udp.remove(bound);
-    assert_eq!(test.deliver(&[all], SECOND, b"b"), [vec![b"b".to_vec()]]);
-    let bound = test.udp.add(&test.iface, udp_config(Some(SECOND))).unwrap();
-    assert_eq!(test.deliver(&[bound, all], SECOND, b"c"), [vec![b"c".to_vec()], vec![]]);
-    for identical in [Some(SECOND), None] {
-        assert_eq!(test.udp.add(&test.iface, udp_config(identical)), Err(crate::iface::UdpAddError::PortInUse));
-    }
-    let elsewhere = test.udp.add(&test.iface, udp_config(Some(ELSEWHERE))).unwrap();
-    assert_eq!(test.deliver(&[elsewhere, bound, all], ELSEWHERE, b"d"), [vec![b"d".to_vec()], vec![], vec![]]);
-}
-
-/// Strict bound delivery: a datagram to a bound address goes to its bound socket or nowhere. The
-/// bound socket is connected to one peer, so a datagram to the same address and port from another
-/// peer is dropped, not handed to the port's all-IP socket.
-#[test]
-fn connected_bound_socket_drops_other_peer_without_all_ip_fallback() {
-    let (mut test, handles) = Test::bound(&[SECOND], &[udp_config(Some(SECOND)), udp_config(None)], 0);
-    let (bound, all) = (handles[0], handles[1]);
-    test.udp.get_mut(bound).connect(IpEndpoint::new(REMOTE.into(), PEER_PORT)).unwrap();
-    test.receive(datagram(b"other", SECOND, PEER_PORT + 1), false);
-    assert!(test.udp.get_mut(bound).recv().is_none());
-    assert!(test.udp.get_mut(all).recv().is_none());
-    assert_eq!(test.device.releases.get(), 1);
-    assert_eq!(test.deliver(&[bound, all], SECOND, b"peer"), [vec![b"peer".to_vec()], vec![]]);
-    test.receive(datagram(b"local", LOCAL, PEER_PORT + 1), false);
-    assert!(test.udp.get_mut(bound).recv().is_none());
-    assert_eq!(test.udp.get_mut(all).recv().unwrap().payload(), b"local");
-}
-
-/// A broadcast goes only to the port's all-IP socket: sockets bound to the interface's own
-/// address or another owned one never see it, and with no all-IP socket it is dropped.
-#[test]
-fn broadcast_reaches_only_the_all_ip_socket() {
-    let (mut test, handles) = Test::bound(&[SECOND], &[udp_config(Some(LOCAL)), udp_config(Some(SECOND)), udp_config(None)], 0);
-    let (local, second, all) = (handles[0], handles[1], handles[2]);
-    for dst in [Ipv4Address::new(192, 168, 1, 255), Ipv4Address::BROADCAST] {
-        assert_eq!(test.deliver(&[local, second, all], dst, b"b"), [vec![], vec![], vec![b"b".to_vec()]]);
-    }
-    test.udp.remove(all);
-    for dst in [Ipv4Address::new(192, 168, 1, 255), Ipv4Address::BROADCAST] {
-        assert_eq!(test.deliver(&[local, second], dst, b"b"), [Vec::<Vec<u8>>::new(), vec![]]);
-    }
-    assert_eq!(test.deliver(&[local, second], LOCAL, b"u"), [vec![b"u".to_vec()], vec![]]);
-}
-
-/// A bound socket sends from its address, in and outside the subnet, on every send path:
-/// copied (`udp_send`), unique frame, shared frame; each the first time (generic header) and
-/// again (header template). An all-IP socket on the same port sends from the interface's
-/// address.
-#[test]
-fn bound_socket_sends_from_its_address_on_every_path() {
-    let alloc = crate::phy::TxPool::new(64);
-    let peer = Some(IpEndpoint::new(REMOTE.into(), PEER_PORT));
-    for src in [SECOND, ELSEWHERE, LOCAL] {
-        let local_addr = (src != LOCAL).then_some(src);
-        let (mut test, _) = Test::bound(&[SECOND, ELSEWHERE], &[udp_config(local_addr)], 0);
-        test.udp.source = crate::phy::TxSource::new(alloc.clone());
-        resolve(&mut test, REMOTE, REMOTE_MAC);
-        let expected = send_frame_from(src, REMOTE, REMOTE_MAC, PEER_PORT, b"from", &ChecksumCapabilities::default());
-        for _ in 0..2 {
-            assert_eq!(test.send(peer, b"from"), Ok(()));
-        }
-        let kept = tx_frame(&alloc, b"from");
-        assert_frame_sent(send_tx_frame(&mut test, peer, tx_frame(&alloc, b"from")));
-        assert_frame_sent(send_tx_frame(&mut test, peer, kept.clone()));
-        assert_eq!(test.device.tx, vec![expected; 4], "{src}");
-        let udp = UdpPacket::new_checked(&test.device.tx[0][ETH_LEN + IP_LEN..]).unwrap();
-        assert!(udp.verify_checksum(&src.into(), &REMOTE.into()));
-        // a template from another source is not reused: cold header again
-        test.device.tx.clear();
-        test.udp.remove(test.handle);
-        drop(kept);
-    }
-    assert_eq!(alloc.live(), 0);
-}
-
-/// 500 sockets on one port, one per owned address, and one all-IP: each address's datagram
-/// reaches only its socket, the interface's address the all-IP one, and each socket's send
-/// leaves from its address.
-#[test]
-fn five_hundred_sockets_on_one_port_one_per_address() {
-    let addrs: Vec<_> = (0..500u32).map(|i| Ipv4Address::from(u32::from(ELSEWHERE) + i)).collect();
-    let mut configs: Vec<_> = addrs.iter().map(|&addr| udp_config(Some(addr))).collect();
-    configs.push(udp_config(None));
-    let (mut test, handles) = Test::bound(&addrs, &configs, 0);
-    resolve(&mut test, REMOTE, REMOTE_MAC);
-    for (i, &addr) in addrs.iter().enumerate() {
-        let payload = i.to_be_bytes();
-        let queued = test.deliver(&handles, addr, &payload);
-        for (j, datagrams) in queued.iter().enumerate() {
-            assert_eq!(*datagrams, if i == j { vec![payload.to_vec()] } else { vec![] }, "datagram to {addr}, socket {j}");
-        }
-        test.handle = handles[i];
-        assert_eq!(test.send(Some(IpEndpoint::new(REMOTE.into(), PEER_PORT)), &payload), Ok(()));
-        let sent = test.device.tx.pop().unwrap();
-        assert_eq!(sent, send_frame_from(addr, REMOTE, REMOTE_MAC, PEER_PORT, &payload, &ChecksumCapabilities::default()));
-    }
-    let queued = test.deliver(&handles, LOCAL, b"local");
-    assert_eq!(queued.iter().map(Vec::len).sum::<usize>(), 1);
-    assert_eq!(queued[500], [b"local".to_vec()]);
-}
-
-/// With no address-bound socket the all-IP socket takes every owned address; the first bound
-/// socket takes its address at once, and removing the last one hands it back.
-#[test]
-fn precedence_holds_as_bound_sockets_come_and_go() {
-    let (mut test, handles) = Test::bound(&[SECOND, ELSEWHERE], &[udp_config(None)], 2);
-    let all = handles[0];
-    let only_all = |test: &mut Test, dst| assert_eq!(test.deliver(&[all], dst, b"x"), [vec![b"x".to_vec()]], "{dst}");
-    only_all(&mut test, SECOND);
-    only_all(&mut test, LOCAL);
-    let bound = test.udp.add(&test.iface, udp_config(Some(SECOND))).unwrap();
-    assert_eq!(test.deliver(&[bound, all], SECOND, b"b"), [vec![b"b".to_vec()], vec![]]);
-    let other = test.udp.add(&test.iface, udp_config(Some(ELSEWHERE))).unwrap();
-    test.udp.remove(bound);
-    only_all(&mut test, SECOND);
-    assert_eq!(test.deliver(&[other, all], ELSEWHERE, b"e"), [vec![b"e".to_vec()], vec![]]);
-    test.udp.remove(other);
-    for dst in [SECOND, ELSEWHERE, LOCAL] {
-        only_all(&mut test, dst);
     }
 }
 

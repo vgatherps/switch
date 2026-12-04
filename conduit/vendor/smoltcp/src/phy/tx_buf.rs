@@ -303,7 +303,6 @@ mod tests {
     use super::*;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
-
     #[test]
     fn clone_shares_and_drop_releases_once() {
         let pool = TxPool::new(8);

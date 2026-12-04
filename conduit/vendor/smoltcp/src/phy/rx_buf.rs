@@ -114,7 +114,6 @@ impl RxBuf {
         self.room = room;
     }
 
-
     #[cfg(test)]
     pub(crate) fn counted_frame(
         bytes: Vec<u8>,
@@ -236,8 +235,6 @@ mod tests {
         assert_eq!(frame.as_slice(), &[2]);
         assert_eq!(frame.rx_timestamp(), 7);
     }
-
-
 
     fn owned_frame(len: usize) -> (RxBuf, Rc<Cell<usize>>, NonNull<Storage>) {
         assert!(len <= 4);

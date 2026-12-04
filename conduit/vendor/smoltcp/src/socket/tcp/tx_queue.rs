@@ -243,14 +243,6 @@ impl TxQueue {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn take(&mut self, index: u32) -> ImmutableFrame {
-        self.entries[index as usize]
-            .buf
-            .take()
-            .expect("TX queue frame is already taken")
-    }
-
     /// Return the frame `take_whole` took from `index`.
     #[inline]
     pub(crate) fn put_back(&mut self, index: u32, buf: ImmutableFrame) {
