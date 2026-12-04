@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vgatherps <vgatherps@gmail.com>
+Subject: [PATCH] tls13: encrypt unbuffered application data in place
+
+Add `MessageEncrypter::encrypt_in_place` (with a zero-alloc override for
+`ring`'s `Tls13MessageEncrypter` using `seal_in_place_separate_tag`) and
+`WriteTraffic::encrypt_in_place` for the unbuffered API.
+
+Callers place `plain_len` bytes of plaintext at `outgoing_tls[5..5 + plain_len]`.
+On the hot path (no queued `KeyUpdate` records), `encrypt_in_place` appends
+the inner `ContentType` byte, seals in place, writes the detached AEAD tag and
+5-byte TLS 1.3 outer header — zero copies, zero heap allocations. When a peer-
+requested or confidentiality-limit `KeyUpdate` must precede the record, the
+plaintext is shifted right via `copy_within` before prepending the queued
+record(s) and sealing in place.
+---
+ rustls/src/common_state.rs      | 88 +++++++++++++++++++++++++++++++++++++++++
+ rustls/src/conn/unbuffered.rs   | 22 +++++++++++++
+ rustls/src/crypto/cipher.rs     | 34 +++++++++++++++
+ rustls/src/crypto/ring/tls13.rs | 28 ++++++++++++++++
+ rustls/src/msgs/fragmenter.rs   |  4 +++
+ rustls/src/record_layer.rs      | 19 +++++++++++
+ 6 files changed, 195 insertions(+)
+
+diff --git a/rustls/src/common_state.rs b/rustls/src/common_state.rs
+index 4bf1e2a..9bf453b 100644
+--- a/rustls/src/common_state.rs
++++ b/rustls/src/common_state.rs
+@@ -298,6 +298,94 @@ impl CommonState {
+         Ok(self.write_fragments(outgoing_tls, fragments))
+     }
+ 
++    pub(crate) fn write_plaintext_in_place(
++        &mut self,
++        outgoing_tls: &mut [u8],
++        plain_len: usize,
++    ) -> Result<usize, EncryptError> {
++        if plain_len == 0 {
++            return Ok(0);
++        }
++
++        let max_frag = self.message_fragmenter.max_frag();
++        if plain_len > max_frag {
++            let input_end = 5usize.saturating_add(plain_len);
++            if outgoing_tls.len() >= input_end {
++                let copy = outgoing_tls[5..input_end].to_vec();
++                return self.write_plaintext(copy.as_slice().into(), outgoing_tls);
++            }
++            let full_frags = plain_len / max_frag;
++            let rem = plain_len % max_frag;
++            let full_record_len = 5usize.saturating_add(self.record_layer.encrypted_len(max_frag));
++            let mut required_size = self
++                .sendable_tls
++                .len()
++                .saturating_add(
++                    self.queued_key_update_message
++                        .as_ref()
++                        .map_or(0, |m| m.len()),
++                )
++                .saturating_add(full_frags.saturating_mul(full_record_len));
++            if rem > 0 {
++                required_size = required_size
++                    .saturating_add(5usize.saturating_add(self.record_layer.encrypted_len(rem)));
++            }
++            return Err(EncryptError::InsufficientSize(InsufficientSizeError {
++                required_size,
++            }));
++        }
++
++        match self.record_layer.pre_encrypt_action(0) {
++            PreEncryptAction::Nothing => {}
++            PreEncryptAction::RefreshOrClose => match self.negotiated_version {
++                Some(ProtocolVersion::TLSv1_3) => {
++                    // driven by caller, as we don't have the `State` here
++                    self.refresh_traffic_keys_pending = true;
++                }
++                _ => {
++                    error!(
++                        "traffic keys exhausted, closing connection to prevent security failure"
++                    );
++                    self.send_close_notify();
++                    return Err(EncryptError::EncryptExhausted);
++                }
++            },
++            PreEncryptAction::Refuse => {
++                return Err(EncryptError::EncryptExhausted);
++            }
++        }
++
++        self.perhaps_write_key_update();
++
++        let prefix_len = self.sendable_tls.len();
++        let record_len = 5 + self.record_layer.encrypted_len(plain_len);
++        let required_size = prefix_len + record_len;
++        if required_size > outgoing_tls.len() {
++            return Err(EncryptError::InsufficientSize(InsufficientSizeError {
++                required_size,
++            }));
++        }
++
++        if prefix_len > 0 {
++            outgoing_tls.copy_within(5..5 + plain_len, prefix_len + 5);
++            let mut written = 0;
++            while let Some(message) = self.sendable_tls.pop() {
++                let len = message.len();
++                outgoing_tls[written..written + len].copy_from_slice(&message);
++                written += len;
++            }
++            debug_assert_eq!(written, prefix_len);
++        }
++
++        let encrypted = self.record_layer.encrypt_outgoing_in_place(
++            ContentType::ApplicationData,
++            &mut outgoing_tls[prefix_len..],
++            plain_len,
++        );
++        debug_assert_eq!(encrypted, record_len);
++        Ok(prefix_len + encrypted)
++    }
++
+     // Changing the keys must not span any fragmented handshake
+     // messages.  Otherwise the defragmented messages will have
+     // been protected with two different record layer protections,
+diff --git a/rustls/src/conn/unbuffered.rs b/rustls/src/conn/unbuffered.rs
+index a99e685..27780ac 100644
+--- a/rustls/src/conn/unbuffered.rs
++++ b/rustls/src/conn/unbuffered.rs
+@@ -488,6 +488,28 @@ impl<Data> WriteTraffic<'_, Data> {
+             .write_plaintext(application_data.into(), outgoing_tls)
+     }
+ 
++    /// Encrypts `plain_len` bytes of application data already placed at
++    /// `outgoing_tls[5..5 + plain_len]` in place.
++    ///
++    /// Returns the number of wire bytes written into `outgoing_tls`, or an error if
++    /// the provided buffer is too small. In the error case, `outgoing_tls` is not modified.
++    ///
++    /// If TLS 1.3 requires prepending `KeyUpdate` record(s) first, the plaintext is shifted
++    /// right in place to make room for them before sealing.
++    pub fn encrypt_in_place(
++        &mut self,
++        outgoing_tls: &mut [u8],
++        plain_len: usize,
++    ) -> Result<usize, EncryptError> {
++        self.conn
++            .core
++            .maybe_refresh_traffic_keys();
++        self.conn
++            .core
++            .common_state
++            .write_plaintext_in_place(outgoing_tls, plain_len)
++    }
++
+     /// Encrypts a close_notify warning alert in `outgoing_tls`
+     ///
+     /// Returns the number of bytes that were written into `outgoing_tls`, or an error if
+diff --git a/rustls/src/crypto/cipher.rs b/rustls/src/crypto/cipher.rs
+index b5a6046..8a007d8 100644
+--- a/rustls/src/crypto/cipher.rs
++++ b/rustls/src/crypto/cipher.rs
+@@ -154,6 +154,40 @@ pub trait MessageEncrypter: Send + Sync {
+         seq: u64,
+     ) -> Result<OutboundOpaqueMessage, Error>;
+ 
++    /// Encrypt `plain_len` bytes already placed at `buf[5..5 + plain_len]` in place,
++    /// writing the 5-byte TLS record header at `buf[0..5]` and ciphertext+tag at
++    /// `buf[5..5 + encrypted_payload_len(plain_len)]`.
++    ///
++    /// Returns the total wire bytes written (`5 + encrypted_payload_len(plain_len)`).
++    fn encrypt_in_place(
++        &mut self,
++        typ: ContentType,
++        buf: &mut [u8],
++        plain_len: usize,
++        seq: u64,
++    ) -> Result<usize, Error> {
++        let input_end = 5usize.saturating_add(plain_len);
++        let wire_len = 5usize.saturating_add(self.encrypted_payload_len(plain_len));
++        if buf.len() < wire_len || buf.len() < input_end {
++            return Err(Error::EncryptError);
++        }
++        let enc = self.encrypt(
++            OutboundPlainMessage {
++                typ,
++                version: ProtocolVersion::TLSv1_2,
++                payload: OutboundChunks::Single(&buf[5..input_end]),
++            },
++            seq,
++        )?;
++        let encoded = enc.encode();
++        let encoded_len = encoded.len();
++        if buf.len() < encoded_len {
++            return Err(Error::EncryptError);
++        }
++        buf[..encoded_len].copy_from_slice(&encoded);
++        Ok(encoded_len)
++    }
++
+     /// Return the length of the ciphertext that results from encrypting plaintext of
+     /// length `payload_len`
+     fn encrypted_payload_len(&self, payload_len: usize) -> usize;
+diff --git a/rustls/src/crypto/ring/tls13.rs b/rustls/src/crypto/ring/tls13.rs
+index ef488b6..15de861 100644
+--- a/rustls/src/crypto/ring/tls13.rs
++++ b/rustls/src/crypto/ring/tls13.rs
+@@ -227,6 +227,34 @@ impl MessageEncrypter for Tls13MessageEncrypter {
+         ))
+     }
+ 
++    fn encrypt_in_place(
++        &mut self,
++        typ: ContentType,
++        buf: &mut [u8],
++        plain_len: usize,
++        seq: u64,
++    ) -> Result<usize, Error> {
++        let total_len = self.encrypted_payload_len(plain_len);
++        let wire_len = 5 + total_len;
++        if buf.len() < wire_len || total_len > usize::from(u16::MAX) {
++            return Err(Error::EncryptError);
++        }
++
++        buf[5 + plain_len] = typ.into();
++
++        let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
++        let aad_bytes = make_tls13_aad(total_len);
++        let aad = aead::Aad::from(aad_bytes);
++        let tag = self
++            .enc_key
++            .seal_in_place_separate_tag(nonce, aad, &mut buf[5..5 + plain_len + 1])
++            .map_err(|_| Error::EncryptError)?;
++
++        buf[5 + plain_len + 1..wire_len].copy_from_slice(tag.as_ref());
++        buf[..5].copy_from_slice(&aad_bytes);
++        Ok(wire_len)
++    }
++
+     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+         payload_len + 1 + self.enc_key.algorithm().tag_len()
+     }
+diff --git a/rustls/src/msgs/fragmenter.rs b/rustls/src/msgs/fragmenter.rs
+index 4863677..ac9be20 100644
+--- a/rustls/src/msgs/fragmenter.rs
++++ b/rustls/src/msgs/fragmenter.rs
+@@ -68,6 +68,10 @@ impl MessageFragmenter {
+         };
+         Ok(())
+     }
++
++    pub(crate) fn max_frag(&self) -> usize {
++        self.max_frag
++    }
+ }
+ 
+ /// An iterator over borrowed fragments of a payload
+diff --git a/rustls/src/record_layer.rs b/rustls/src/record_layer.rs
+index 8c2ea6b..6f0c939 100644
+--- a/rustls/src/record_layer.rs
++++ b/rustls/src/record_layer.rs
+@@ -2,6 +2,7 @@ use alloc::boxed::Box;
+ use core::cmp::min;
+ 
+ use crate::crypto::cipher::{InboundOpaqueMessage, MessageDecrypter, MessageEncrypter};
++use crate::enums::ContentType;
+ use crate::error::Error;
+ use crate::log::trace;
+ use crate::msgs::message::{InboundPlainMessage, OutboundOpaqueMessage, OutboundPlainMessage};
+@@ -117,6 +118,24 @@ impl RecordLayer {
+             .unwrap()
+     }
+ 
++    /// Encrypt a TLS message in place: `plain_len` bytes of plaintext must already sit at
++    /// `buf[5..5 + plain_len]`. Writes the 5-byte TLS record header at `buf[0..5]` and
++    /// ciphertext+tag at `buf[5..5 + encrypted_len(plain_len)]`.
++    pub(crate) fn encrypt_outgoing_in_place(
++        &mut self,
++        typ: ContentType,
++        buf: &mut [u8],
++        plain_len: usize,
++    ) -> usize {
++        debug_assert!(self.encrypt_state == DirectionState::Active);
++        assert!(self.next_pre_encrypt_action() != PreEncryptAction::Refuse);
++        let seq = self.write_seq;
++        self.write_seq += 1;
++        self.message_encrypter
++            .encrypt_in_place(typ, buf, plain_len, seq)
++            .unwrap()
++    }
++
+     /// Prepare to use the given `MessageEncrypter` for future message encryption.
+     /// It is not used until you call `start_encrypting`.
+     pub(crate) fn prepare_message_encrypter(

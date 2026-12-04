@@ -1,6 +1,6 @@
 # WebSocket
 
-With the `ws` feature, a task can run WebSocket over a TCP stream as a client of `wss://` (over TLS 1.3) or `ws://` servers, and as a `ws://` server. A connection is a [`Wss`](crate::ws::net::Wss) or a [`Ws`](crate::ws::net::Ws). Both have the same `recv`, `send` and `close`, and each is used from one task.
+With the `ws` feature, a task can run WebSocket over a TCP stream as a client of `wss://` (over TLS 1.3) or `ws://` servers, and as a `ws://` server. A connection is a [`Wss`](crate::ws::net::Wss) or a [`Ws`](crate::ws::net::Ws). Both share the same `recv`, `recv_with_sender`, `recv_owned`, `send`, `send_text`, `send_binary` and `close` methods, and each is used from one task.
 
 ```toml
 [dependencies]
@@ -9,23 +9,21 @@ switch = { path = "<clone>/switch", features = ["ws"] }
 
 ## The TLS client config
 
-A `wss://` connection needs a `rustls::ClientConfig` holding the trust roots, built with the rustls that switch re-exports as `switch::tls::rustls`. Build it in `main` before the card is opened:
+A `wss://` connection needs a `rustls::ClientConfig` holding the trust roots. Load your root certificates into a `RootCertStore` and pass it to [`tls13_config`](crate::tls::tls13_config) in `main` before the card is opened:
 
 ```rust
 use std::sync::Arc;
 
 use switch::tls::rustls::pki_types::{CertificateDer, pem::PemObject};
-use switch::tls::rustls::{self, ClientConfig, RootCertStore};
+use switch::tls::rustls::{ClientConfig, RootCertStore};
+use switch::tls::tls13_config;
 
 fn tls_config(ca_file: &str) -> Result<Arc<ClientConfig>, Box<dyn std::error::Error>> {
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(ca_file)? {
         roots.add(cert?)?;
     }
-    let config = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
+    Ok(tls13_config(roots))
 }
 ```
 
@@ -39,9 +37,9 @@ Open the TCP connection as usual, then hand the stream to [`connect`](crate::ws:
 use std::sync::Arc;
 use std::time::Duration;
 
-use switch::tls::rustls::ClientConfig;
 use switch::Spawner;
-use switch::net::{tcp, within, IpEndpoint, IpListenEndpoint, NetHandle};
+use switch::net::{IpEndpoint, IpListenEndpoint, NetHandle, tcp, within};
+use switch::tls::rustls::ClientConfig;
 use switch::ws::Limits;
 use switch::ws::net::Wss;
 
@@ -71,18 +69,20 @@ async fn open(
 
 The host name is used for SNI, certificate verification and the `Host` header. The TCP connect, the TLS handshake and the upgrade each wait on the server, so the whole block goes inside one [`within`](crate::guide::timeouts).
 
-For a `ws://` server, [`connect_ws`](crate::ws::net::connect_ws) takes the same arguments without the config and returns a `Ws`.
+To attach custom HTTP headers to the upgrade request (such as `Authorization`, `Origin`, or exchange API keys), use [`connect_with_headers`](crate::ws::net::connect_with_headers) for `wss://` or [`connect_ws_with_headers`](crate::ws::net::connect_ws_with_headers) for `ws://`. Headers owned by the WebSocket handshake (`Host`, `Upgrade`, `Connection`, `Sec-WebSocket-*`) cannot be overridden and fail immediately with `Error::Upgrade(UpgradeError::Malformed(_))` before anything is sent.
+
+For a `ws://` server without custom headers, [`connect_ws`](crate::ws::net::connect_ws) takes the same arguments as `connect` without the TLS config and returns a `Ws`.
 
 A received message larger than `max_message` in [`Limits`](crate::ws::Limits) fails the connection, and a `send` larger than `max_send` is refused. `Limits::default()` allows 64 MiB each way.
 
 ## Receiving and sending
 
 ```rust
-use switch::ws::Kind;
 use switch::ws::net::{Error, Wss};
 
 async fn talk(ws: &mut Wss) -> Result<(), Error> {
-    ws.send(Kind::Text, b"{\"method\":\"SUBSCRIBE\"}").await?;
+    ws.send_text("{\"method\":\"SUBSCRIBE\"}").await?;
+    ws.send_binary(&[1, 2, 3]).await?;
     while let Some(message) = ws.recv().await? {
         match message.text() {
             Some(text) => println!("{text}"),
@@ -93,11 +93,28 @@ async fn talk(ws: &mut Wss) -> Result<(), Error> {
 }
 ```
 
-`recv` resolves to the next complete [`Message`](crate::ws::Message), or to `None` when the connection has been closed. `text()` is `Some` for a text message, and `bytes()` is the payload of either kind.
+- `recv` resolves to the next complete borrowed [`Message`](crate::ws::Message), or `None` when the connection has closed. `text()` is `Some` for a text message, and `bytes()` is the payload of either kind.
+- `send_text(&str)` skips the redundant UTF-8 scan that `send(Kind::Text, &[u8])` performs; `send_binary(&[u8])` is shorthand for `send(Kind::Binary, &[u8])`. All three return once the whole message has been handed to TCP.
+- `recv_with_sender` works on both [`Wss`](crate::ws::net::Wss::recv_with_sender) (returning a [`WssSender`](crate::ws::net::WssSender)) and [`Ws`](crate::ws::net::Ws::recv_with_sender) (returning a [`WsSender`](crate::ws::net::WsSender)), so a reply can borrow the received message directly without copying it out first.
+- `recv_owned` resolves to an owned (`'static`) [`OwnedMessage`](crate::ws::OwnedMessage) that does not borrow the connection. Single-frame messages backed by an RX buffer arrive zero-copy as [`Payload::Frame`](crate::ws::Payload::Frame); straddling, fragmented, or masked-coalesced messages fall back to [`Payload::Bytes`](crate::ws::Payload::Bytes):
 
-`send` sends one message of the given [`Kind`](crate::ws::Kind) and returns when all of it has been handed to TCP.
+```rust
+use switch::ws::{OwnedMessage, Payload};
+use switch::ws::net::{Error, Wss};
 
-The connection does its work only inside these calls. The pong for a peer's ping is queued only by `recv`, so a task that mostly sends must still call `recv` regularly.
+async fn next_owned(ws: &mut Wss) -> Result<Option<OwnedMessage>, Error> {
+    let Some(msg) = ws.recv_owned().await? else {
+        return Ok(None);
+    };
+    match msg.payload() {
+        Payload::Frame(frame) => println!("zero-copy {} B", frame.len()),
+        Payload::Bytes(bytes) => println!("copied {} B", bytes.len()),
+    }
+    Ok(Some(msg))
+}
+```
+
+The connection does its work only inside these calls. The pong for a peer's ping is queued only by `recv` / `recv_with_sender` / `recv_owned`, so a task that mostly sends must still receive regularly.
 
 ## Closing
 
@@ -134,7 +151,7 @@ An oversized outgoing message returns `Error::TooBig` and leaves the connection 
 
 ## Serving ws://
 
-A server accepts TCP connections as in [Opening sockets](crate::guide::sockets) and upgrades each with [`accept_ws`](crate::ws::net::accept_ws). This task, from the example `ws_echo_server`, echoes every message:
+A server accepts TCP connections as in [Opening sockets](crate::guide::sockets) and upgrades each with [`accept_ws`](crate::ws::net::accept_ws). This task, from the example `ws_echo_server`, echoes every message and logs per-connection failures without panicking the server:
 
 ```rust
 use switch::net::{NetHandle, TcpStream};
@@ -146,21 +163,35 @@ async fn echo(handle: NetHandle, stream: TcpStream) {
         max_message: 64 * 1024,
         max_send: 64 * 1024,
     };
-    let mut ws = switch::ws::net::accept_ws(&handle, stream, limits)
-        .await
-        .expect("upgrade WebSocket");
-    while let Some((message, mut sender)) = ws.recv_with_sender().await.expect("receive WebSocket")
-    {
-        sender
-            .send(message.kind(), message.bytes())
-            .await
-            .expect("echo WebSocket");
+    let mut ws = match switch::ws::net::accept_ws(&handle, stream, limits).await {
+        Ok(ws) => ws,
+        Err(error) => {
+            eprintln!("upgrade WebSocket: {error}");
+            return;
+        }
+    };
+    loop {
+        match ws.recv_with_sender().await {
+            Ok(Some((message, mut sender))) => {
+                if let Err(error) = sender.send(message.kind(), message.bytes()).await {
+                    eprintln!("echo WebSocket: {error}");
+                    return;
+                }
+            }
+            Ok(None) => {
+                println!("WebSocket closed");
+                return;
+            }
+            Err(error) => {
+                eprintln!("receive WebSocket: {error}");
+                return;
+            }
+        }
     }
-    println!("WebSocket closed");
 }
 ```
 
-`recv_with_sender` is `recv` that also lends a sender, so the reply can be written straight from the received message without copying it out first. It exists on `Ws` only.
+`recv_with_sender` is available on both `Ws` (`WsSender`) and `Wss` (`WssSender`), lending a sender alongside the message so a reply can be written straight from the received bytes without copying them out first.
 
 Run the server on the tap device:
 

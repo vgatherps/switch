@@ -14,6 +14,7 @@ e2e = ["switch-net", "switch-net/testkit", "dep:switch-test-support"]
 
 [dependencies]
 rustls = { workspace = true, features = ["std"] }
+switch-frame.workspace = true
 switch-net = { workspace = true, optional = true }
 switch-test-support = { workspace = true, optional = true }
 

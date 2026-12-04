@@ -13,14 +13,16 @@
 //! The peer is a Python UDP socket on the kernel side of the tap.
 
 use std::path::Path;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::Duration;
 
 use switch::Runtime;
-use switch::net::{Error, Instant, Net, NetConfig, NetHandle, UdpConfig};
+use switch::net::{Clock, Error, Net, NetConfig, NetHandle, UdpConfig};
 use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
 
+const IDLE_SLEEP: Duration = Duration::from_millis(1);
+
 #[switch::task]
-async fn echo(handle: NetHandle, port: u16) {
+async fn echo(handle: NetHandle, port: u16) -> Result<(), Error> {
     let socket = handle
         .udp_bind(UdpConfig {
             port,
@@ -29,8 +31,7 @@ async fn echo(handle: NetHandle, port: u16) {
             tx_checksum: true,
             broadcast: false,
         })
-        .await
-        .expect("bind UDP");
+        .await?;
     let (mut rx, mut tx) = socket.split();
     loop {
         let received = rx.recv().await;
@@ -46,7 +47,7 @@ async fn echo(handle: NetHandle, port: u16) {
                     frame = returned;
                     switch::yield_now().await;
                 }
-                Err((_, error)) => panic!("send UDP: {error}"),
+                Err((_, error)) => return Err(error),
             }
         }
     }
@@ -67,25 +68,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_pending: 32,
         neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
     };
-    let start = WallInstant::now();
+    let clock = Clock::new();
     // SAFETY: this thread owns the device and its packets; EAL outlives the port.
-    let opened = unsafe {
-        open(&config, &sizing, None, &mut || {
-            Instant::from_micros(i64::try_from(start.elapsed().as_micros()).unwrap())
-        })
-    }?;
+    let opened = unsafe { open(&config, &sizing, None, &mut || clock.now()) }?;
     println!("{}", opened.report);
     let _eal = opened.eal;
     let mut net = Net::new(opened.stack, NetConfig { ingress_budget: 32 });
-    let mut runtime = Runtime::new(0);
-    runtime.spawner().spawn(echo(net.handle(), port)).unwrap();
-    loop {
-        let tick = u64::try_from(start.elapsed().as_nanos())?;
-        let now = Instant::from_micros(i64::try_from(tick / 1_000)?);
-        if !switch::net::round(&mut net, &mut runtime, now, tick)
-            .map_err(|error| format!("round: {error:?}"))?
-        {
-            std::thread::sleep(Duration::from_millis(1));
+    let mut runtime = Runtime::new(clock.ns());
+    let mut job = runtime.spawner().spawn_join(echo(net.handle(), port))?;
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
+        if let Some(done) = job.try_take() {
+            break done
+                .map_err(|error| Box::<dyn std::error::Error>::from(error))
+                .and_then(|res| res.map_err(Into::into));
         }
-    }
+        let (now, tick) = clock.sample();
+        match switch::net::round(&mut net, &mut runtime, now, tick) {
+            Ok(false) => std::thread::sleep(IDLE_SLEEP),
+            Ok(true) => {}
+            Err(error) => break Err(error.into()),
+        }
+    };
+    runtime.shutdown();
+    let stack = net
+        .into_stack()
+        .map_err(|_| "a socket or handle outlived the task")?;
+    stack
+        .into_port()
+        .try_close()
+        .map_err(|(_, error)| format!("port close: {error}"))?;
+    result
 }

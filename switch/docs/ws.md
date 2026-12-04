@@ -2,11 +2,13 @@ WebSocket over a TCP stream, as a client of `wss://` and `ws://` servers and as 
 
 Each function in [`net`] takes a connected or accepted [`TcpStream`](crate::net::TcpStream), runs the upgrade, and returns a connection with `recv`, `send` and `close`.
 
-- [`net::connect`]: a `wss://` client connection, a [`net::Wss`]. TLS 1.3 comes from [`switch::tls`](crate::tls).
-- [`net::connect_ws`]: a `ws://` client connection, a [`net::Ws`].
+- [`net::connect`] / [`net::connect_with_headers`]: a `wss://` client connection, a [`net::Wss`]. TLS 1.3 comes from [`switch::tls`](crate::tls).
+- [`net::connect_ws`] / [`net::connect_ws_with_headers`]: a `ws://` client connection, a [`net::Ws`].
 - [`net::accept_ws`]: the server side of `ws://`, also a [`net::Ws`].
-- [`Message`]: one received message, text or binary.
-- [`Kind`]: text or binary, for `send`.
+- [`Message`]: one borrowed received message, text or binary.
+- [`OwnedMessage`] and [`Payload`]: an owned (`'static`) received message from `recv_owned`, zero-copy (`Payload::Frame`) for single-frame payloads.
+- [`net::WssSender`] and [`net::WsSender`]: send handles lent alongside a message by `recv_with_sender`.
+- [`Kind`]: text or binary, for `send` (or use `send_text` / `send_binary`).
 - [`Limits`]: the largest message accepted and sent.
 - [`net::Error`]: what can fail, during the upgrade and afterwards.
 

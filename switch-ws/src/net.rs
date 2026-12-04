@@ -18,7 +18,7 @@ use switch_net::{Error as NetError, NetHandle, TcpFrame, TcpRx, TcpStream};
 
 use crate::lower::{PlainRx, PlainTx};
 use crate::raw::Raw;
-use crate::rx::{Config, Kind, Limits, Message, Role, WsRx};
+use crate::rx::{Config, Kind, Limits, Message, OwnedMessage, Role, WsRx};
 use crate::session::{Input, InputEnd, Session};
 pub use crate::tx::Failure;
 use crate::tx::{TxCore, TxError, max_control_frame};
@@ -194,8 +194,30 @@ pub async fn connect(
     path: &str,
     limits: Limits,
 ) -> Result<Wss, Error> {
+    connect_with_headers(handle, stream, config, host, port, path, &[], limits).await
+}
+
+/// Like [`connect`], appending caller-supplied HTTP headers (such as `Authorization`, `Origin`,
+/// or API keys) to the WebSocket upgrade request.
+///
+/// Header names must be valid HTTP tokens, values must not contain CR/LF/NUL, and headers owned
+/// by the WebSocket handshake (`Host`, `Upgrade`, `Connection`, `Sec-WebSocket-*`) cannot be
+/// overridden; invalid headers fail immediately with `Error::Upgrade(UpgradeError::Malformed(_))`
+/// without sending anything.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_with_headers(
+    handle: &NetHandle,
+    stream: TcpStream,
+    config: Arc<ClientConfig>,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    limits: Limits,
+) -> Result<Wss, Error> {
+    let (request, key) = upgrade::request_with_headers(host, port, 443, path, rand::random(), headers)
+        .map_err(Error::Upgrade)?;
     let mut tls = tls_connect(handle, stream, config, host, max_control_frame(Role::Client)).await?;
-    let (request, key) = upgrade::request(host, port, 443, path, rand::random());
     send_bytes(&mut tls.tx, request.as_bytes()).await?;
     let mut head = Vec::new();
     loop {
@@ -209,7 +231,7 @@ pub async fn connect(
         }
     }
     upgrade::check(&head, &key).map_err(Error::Upgrade)?;
-    Ok(Wss(session(tls.rx, tls.tx, tls.tcp, Config::new(Role::Client, limits))))
+    Ok(Conn(session(tls.rx, tls.tx, tls.tcp, Config::new(Role::Client, limits))))
 }
 
 /// Opens a `ws://` connection on `stream`, a TCP stream connected from `handle`'s Net: the
@@ -227,14 +249,30 @@ pub async fn connect_ws(
     path: &str,
     limits: Limits,
 ) -> Result<Ws, Error> {
+    connect_ws_with_headers(handle, stream, host, port, path, &[], limits).await
+}
+
+/// Like [`connect_ws`], appending caller-supplied HTTP headers to the WebSocket upgrade request.
+/// See [`connect_with_headers`] for header validation rules.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_ws_with_headers(
+    handle: &NetHandle,
+    stream: TcpStream,
+    host: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    limits: Limits,
+) -> Result<Ws, Error> {
+    let (request, key) = upgrade::request_with_headers(host, port, 80, path, rand::random(), headers)
+        .map_err(Error::Upgrade)?;
     let (mut tcp, tcp_tx) = stream.split();
     let mut tx = SwitchTx::new(handle, tcp_tx, max_control_frame(Role::Client)).await?;
-    let (request, key) = upgrade::request(host, port, 80, path, rand::random());
     send_bytes(&mut tx, request.as_bytes()).await?;
     let mut rx = Raw::new();
     let head = read_head(&mut rx, &mut tx, &mut tcp).await?;
     upgrade::check(&head, &key).map_err(Error::Upgrade)?;
-    Ok(Ws(session(rx, tx, tcp, Config::new(Role::Client, limits))))
+    Ok(Conn(session(rx, tx, tcp, Config::new(Role::Client, limits))))
 }
 
 /// Serves the `ws://` upgrade on `stream`, a TCP stream accepted from `handle`'s Net: reads
@@ -254,7 +292,7 @@ pub async fn accept_ws(handle: &NetHandle, stream: TcpStream, limits: Limits) ->
     let head = read_head(&mut rx, &mut tx, &mut tcp).await?;
     let response = upgrade::accept(&head).map_err(Error::Upgrade)?;
     send_bytes(&mut tx, response.as_bytes()).await?;
-    Ok(Ws(session(rx, tx, tcp, Config::new(Role::Server, limits))))
+    Ok(Conn(session(rx, tx, tcp, Config::new(Role::Server, limits))))
 }
 
 /// Reads an HTTP head off plain TCP, through its blank line; what follows stays in `rx`.
@@ -263,7 +301,7 @@ async fn read_head(rx: &mut Raw<TcpFrame, SwitchTx>, tx: &mut SwitchTx, tcp: &mu
     loop {
         match rx.chunk(tx)? {
             Some(run) => {
-                let (taken, done) = upgrade::read_head(&mut head, run.bytes).map_err(Error::Upgrade)?;
+                let (taken, done) = upgrade::read_head(&mut head, run.bytes.as_slice()).map_err(Error::Upgrade)?;
                 rx.consume(taken);
                 if done {
                     return Ok(head);
@@ -274,63 +312,127 @@ async fn read_head(rx: &mut Raw<TcpFrame, SwitchTx>, tx: &mut SwitchTx, tcp: &mu
     }
 }
 
-/// An open `wss://` connection, from [`connect`]. Use it from one task.
+/// Transport marker for a `wss://` (TLS 1.3) WebSocket connection ([`Wss`]).
+pub enum Tls {}
+
+/// Transport marker for a plain `ws://` WebSocket connection ([`Ws`]).
+pub enum Plain {}
+
+mod sealed {
+    use super::{Failure, Infallible, PlainRx, PlainTx, Raw, SwitchTx, TcpFrame, TlsRx, TlsTx};
+
+    pub trait Transport {
+        type RxError: Into<Failure>;
+        type Rx: PlainRx<Frame = TcpFrame, Tx = Self::Tx, Error = Self::RxError>;
+        type Tx: PlainTx;
+    }
+
+    impl Transport for super::Tls {
+        type RxError = switch_tls::Error;
+        type Rx = TlsRx<TcpFrame, SwitchTx>;
+        type Tx = TlsTx<SwitchTx>;
+    }
+
+    impl Transport for super::Plain {
+        type RxError = Infallible;
+        type Rx = Raw<TcpFrame, SwitchTx>;
+        type Tx = SwitchTx;
+    }
+}
+
+/// An open WebSocket connection over transport `T` ([`Wss`] for `wss://`, [`Ws`] for `ws://`).
+/// Use it from one task.
 ///
 /// There is no background task: the connection sends and receives only while a call to
-/// `recv`, `send`, `close` or `linger` runs. What one call leaves goes out during the next: the
-/// pong for the newest ping (older ones go unanswered), the echo of the server's close, and the
-/// rest of a message whose `send` was dropped. A program that only sends must still call
-/// `recv`.
+/// `recv`, `recv_owned`, `recv_with_sender`, `send`, `send_text`, `send_binary`, `close` or
+/// `linger` runs.
+/// What one call leaves goes out during the next: the pong for the newest ping (older ones go
+/// unanswered), the echo of the peer's close, and the rest of a message whose `send` was
+/// dropped. A program that only sends must still call `recv`.
 ///
 /// `send` and `recv` take `&mut self`, so they cannot run at once. When owning the card, if
 /// both ends send more than the other's receive window before reading, both can wait forever;
 /// keep sends within the window or alternate them with reads. When sharing a card, `send`
 /// waits only while the session's send ring is full.
 ///
-/// To close, call [`close`](Wss::close), then `recv` until it returns `None`, both bounded with
-/// [`within`](switch_net::within). The ways a connection ends, as `recv` reports them:
+/// To close, call [`close`](Conn::close), then `recv` until it returns `None`, both bounded
+/// with [`within`](switch_net::within). The ways a connection ends, as `recv` reports them:
 ///
 /// | Event while receiving | Sent first | `recv` returns |
 /// |---|---|---|
-/// | The server's WebSocket close frame | The echo (unless our close went first), close_notify, FIN | `Ok(None)`, once local output is acknowledged or the connection ends |
-/// | The server breaks the protocol | close_notify, FIN | `Err(Failed(Protocol(e)))` |
-/// | A bad TLS record | The alert, FIN | `Err(Failed(Tls(Tls(e))))` |
-/// | FIN without close_notify, before a WebSocket close frame | FIN | `Err(Failed(Tls(Truncated)))` |
-/// | close_notify without a WebSocket close frame | close_notify, FIN | `Err(Failed(PeerEof))` |
-/// | A reset before the server's WebSocket close frame | Nothing | `Err(Failed(Dead))` |
-/// | A reset after the server's WebSocket close frame | Nothing | `Ok(None)` |
+/// | The peer's WebSocket close frame | The echo (unless our close went first), close_notify (TLS), FIN | `Ok(None)`, once local output is acknowledged or the connection ends |
+/// | The peer breaks the protocol | close_notify (TLS), FIN | `Err(Failed(Protocol(e)))` |
+/// | A bad TLS record (`wss://`) | The alert, FIN | `Err(Failed(Tls(Tls(e))))` |
+/// | FIN without close_notify (`wss://`), before a WebSocket close frame | FIN | `Err(Failed(Tls(Truncated)))` |
+/// | close_notify (`wss://`) or FIN (`ws://`) without a WebSocket close frame | close_notify (TLS), FIN | `Err(Failed(PeerEof))` |
+/// | A reset before the peer's WebSocket close frame | Nothing | `Err(Failed(Dead))` |
+/// | A reset after the peer's WebSocket close frame | Nothing | `Ok(None)` |
 ///
-/// `Ok(None)` does not wait for the server's close_notify or FIN. TLS parsing stops at its
+/// `Ok(None)` does not wait for the peer's close_notify or FIN. Parsing stops at its
 /// WebSocket close frame and later input is discarded. Dropping with unread TCP data can reset
-/// the connection; use [`linger`](Wss::linger) to drain until the server's FIN before dropping.
-pub struct Wss(Session<TlsRx<TcpFrame, SwitchTx>, TlsTx<SwitchTx>, TcpRx>);
+/// the connection; use [`linger`](Conn::linger) to drain until the peer's FIN before dropping.
+pub struct Conn<T: sealed::Transport>(Session<T::Rx, T::Tx, TcpRx>);
 
-/// An open `ws://` connection, client (from [`connect_ws`]) or server (from [`accept_ws`]). Use
-/// it from one task. It behaves as [`Wss`] without TLS: no close_notify is sent, the TLS rows of
-/// that table do not apply, and a peer's FIN before its WebSocket close frame is `PeerEof`.
-pub struct Ws(Session<Raw<TcpFrame, SwitchTx>, SwitchTx, TcpRx>);
+/// An open `wss://` connection, from [`connect`] or [`connect_with_headers`].
+pub type Wss = Conn<Tls>;
+
+/// An open `ws://` connection, client (from [`connect_ws`] / [`connect_ws_with_headers`]) or
+/// server (from [`accept_ws`]).
+pub type Ws = Conn<Plain>;
+
+/// A send handle held alongside a message returned by [`Conn::recv_with_sender`].
+/// It borrows the connection until both the handle and message are no longer used.
+pub struct Sender<'a, T: sealed::Transport>(&'a mut TxCore<T::Tx>);
 
 /// A send handle held alongside a message returned by [`Ws::recv_with_sender`].
-/// It borrows the connection until both the handle and message are no longer used.
-pub struct WsSender<'a>(&'a mut TxCore<SwitchTx>);
+pub type WsSender<'a> = Sender<'a, Plain>;
 
-impl WsSender<'_> {
-    /// Sends a message with the same ordering, errors and cancellation behavior as [`Ws::send`].
+/// A send handle held alongside a message returned by [`Wss::recv_with_sender`].
+pub type WssSender<'a> = Sender<'a, Tls>;
+
+impl<T: sealed::Transport> Sender<'_, T> {
+    /// Sends a message with the same ordering, errors and cancellation behavior as [`Conn::send`].
     /// The payload may borrow the message returned with this handle.
     pub async fn send(&mut self, kind: Kind, payload: &[u8]) -> Result<(), Error> {
         Ok(self.0.send(kind, payload).await?)
     }
+
+    /// Sends a UTF-8 text message without re-validating `text`, as [`Conn::send_text`].
+    pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        Ok(self.0.send_text(text).await?)
+    }
+
+    /// Sends a binary message, as [`Conn::send_binary`].
+    pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
+        Ok(self.0.send_binary(data).await?)
+    }
 }
 
-impl Wss {
-    /// The next message. `Ok(None)` after the server's WebSocket close frame, once local output
-    /// is acknowledged or the connection ends; it does not wait for the server's close_notify or
+impl<T: sealed::Transport> Conn<T> {
+    /// The next message. `Ok(None)` after the peer's WebSocket close frame, once local output
+    /// is acknowledged or the connection ends; it does not wait for the peer's close_notify or
     /// FIN. A stored failure is returned once owed output is delivered or the connection ends.
     /// After send-side `Failed(Dead)`, buffered input can still contain the peer's WebSocket
     /// close frame and produce `Ok(None)` instead. Messages crossing our WebSocket close frame
-    /// are returned until the server's arrives; later bytes are discarded. Cancellation loses no data.
+    /// are returned until the peer's arrives; later bytes are discarded. Cancellation loses no data.
     pub async fn recv(&mut self) -> Result<Option<Message<'_>>, Error> {
         self.0.recv().await.map_err(Error::Failed)
+    }
+
+    /// Receives as [`Conn::recv`], and also lends a sender, so the message's bytes can be sent
+    /// (for an echo or reply) without copying them into a buffer of the caller's. Sending still
+    /// copies them into the outgoing frame, or into the send buffer for a message longer than a
+    /// frame.
+    pub async fn recv_with_sender(&mut self) -> Result<Option<(Message<'_>, Sender<'_, T>)>, Error> {
+        Ok(self.0.recv_with_sender().await.map_err(Error::Failed)?.map(|(message, tx)| (message, Sender(tx))))
+    }
+
+    /// Receives the next message as an owned (`'static`) [`OwnedMessage`], without borrowing
+    /// the connection. Single-frame messages backed by an RX buffer arrive zero-copy as
+    /// [`Payload::Frame`](crate::Payload::Frame); straddling, fragmented, or masked-coalesced
+    /// messages fall back to [`Payload::Bytes`](crate::Payload::Bytes).
+    pub async fn recv_owned(&mut self) -> Result<Option<OwnedMessage>, Error> {
+        self.0.recv_owned().await.map_err(Error::Failed)
     }
 
     /// Sends `payload` as one message, after what earlier calls left, and returns once all of
@@ -345,9 +447,21 @@ impl Wss {
         Ok(self.0.send(kind, payload).await?)
     }
 
-    /// The server's close status and reason once its WebSocket close frame arrived (at the latest when
+    /// Sends a UTF-8 text message, skipping the redundant UTF-8 scan that `send(Kind::Text, ..)`
+    /// performs on `&[u8]`. Same ordering, errors (other than `InvalidText`) and cancellation
+    /// behavior as [`Conn::send`].
+    pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        Ok(self.0.send_text(text).await?)
+    }
+
+    /// Sends a binary message, as [`Conn::send`] with [`Kind::Binary`].
+    pub async fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
+        Ok(self.0.send_binary(data).await?)
+    }
+
+    /// The peer's close status and reason once its WebSocket close frame arrived (at the latest when
     /// `recv` returned `None`); `None` if it sent none. A close without a status reads as 1005.
-    /// A status a server may not send reads as 1002: the close handshake still completes, and
+    /// A status a peer may not send reads as 1002: the close handshake still completes, and
     /// 1002 is what was echoed.
     pub fn peer_close(&self) -> Option<(u16, &str)> {
         peer_close(self.0.rx.peer_close()?)
@@ -355,14 +469,14 @@ impl Wss {
 
     /// Sends a WebSocket close frame (`code`, `reason`), after any message in progress, and returns
     /// once it is handed to TCP. Receiving goes on: `recv` returns messages that crossed it,
-    /// then `None` after the server's echo and local-output completion or connection end.
-    /// It does not wait for the server's FIN. A server that never echoes keeps `recv` waiting:
+    /// then `None` after the peer's echo and local-output completion or connection end.
+    /// It does not wait for the peer's FIN. A peer that never echoes keeps `recv` waiting:
     /// bound it.
     ///
     /// `code` must be one a peer may send (1000 to 1003, 1007 to 1014, 3000 to 4999) and
     /// `reason` at most 123 B; otherwise `InvalidClose`, with nothing sent. A second `close`, or
-    /// one after the server's close arrived, returns `Ok` and sends no WebSocket close frame
-    /// of its own; any queued echo of the server's close frame still goes out.
+    /// one after the peer's close arrived, returns `Ok` and sends no WebSocket close frame
+    /// of its own; any queued echo of the peer's close frame still goes out.
     /// If the future is dropped once started, the WebSocket close frame stays queued and the next
     /// `recv` sends it.
     pub async fn close(&mut self, code: u16, reason: &str) -> Result<(), Error> {
@@ -370,49 +484,13 @@ impl Wss {
     }
 
     /// Ends without our own WebSocket close frame: one already sealed still goes out, but one only
-    /// queued, and the unsent rest of a dropped `send`, are dropped. Sends close_notify (unless
-    /// TLS failed) and FIN, then reads and drops what the server sends until its FIN, so
-    /// dropping the `Wss` afterwards sends no reset. Use it after a failure while the server may
+    /// queued, and the unsent rest of a dropped `send`, are dropped. Sends close_notify (over TLS,
+    /// unless TLS failed) and FIN, then reads and drops what the peer sends until its FIN, so
+    /// dropping the connection afterwards sends no reset. Use it after a failure while the peer may
     /// still be sending.
     ///
-    /// `Err(Failed(Dead))` if the socket reset before the server's close; other failures are not
-    /// reported. Waits for the server's FIN: bound it. Afterwards `send` and `close` fail.
-    pub async fn linger(&mut self) -> Result<(), Error> {
-        self.0.linger().await.map_err(Error::Failed)
-    }
-}
-
-impl Ws {
-    /// The next message, as [`Wss::recv`]; `Ok(None)` after the peer's WebSocket close frame and
-    /// local-output completion or connection end, without waiting for the peer's FIN.
-    pub async fn recv(&mut self) -> Result<Option<Message<'_>>, Error> {
-        self.0.recv().await.map_err(Error::Failed)
-    }
-
-    /// Receives as [`Ws::recv`], and also lends a sender, so the message's bytes can be sent
-    /// (for an echo) without copying them into a buffer of the caller's. Sending still copies
-    /// them into the outgoing frame, or into the send buffer for a message longer than a frame.
-    pub async fn recv_with_sender(&mut self) -> Result<Option<(Message<'_>, WsSender<'_>)>, Error> {
-        Ok(self.0.recv_with_sender().await.map_err(Error::Failed)?.map(|(message, tx)| (message, WsSender(tx))))
-    }
-
-    /// Sends `payload` as one message, as [`Wss::send`].
-    pub async fn send(&mut self, kind: Kind, payload: &[u8]) -> Result<(), Error> {
-        Ok(self.0.send(kind, payload).await?)
-    }
-
-    /// The peer's close status and reason, as [`Wss::peer_close`].
-    pub fn peer_close(&self) -> Option<(u16, &str)> {
-        peer_close(self.0.rx.peer_close()?)
-    }
-
-    /// Sends a WebSocket close frame (`code`, `reason`), as [`Wss::close`]; `recv` returns `None`
-    /// after the peer's echo and local-output completion or connection end.
-    pub async fn close(&mut self, code: u16, reason: &str) -> Result<(), Error> {
-        Ok(self.0.close(code, reason).await?)
-    }
-
-    /// Ends without our own WebSocket close frame, as [`Wss::linger`], with FIN alone.
+    /// `Err(Failed(Dead))` if the socket reset before the peer's close; other failures are not
+    /// reported. Waits for the peer's FIN: bound it. Afterwards `send` and `close` fail.
     pub async fn linger(&mut self) -> Result<(), Error> {
         self.0.linger().await.map_err(Error::Failed)
     }
@@ -435,7 +513,7 @@ fn session<R, T>(rx: R, tx: T, tcp: TcpRx, config: Config) -> Session<R, T, TcpR
 where
     R: PlainRx<Frame = TcpFrame, Tx = T>,
     T: PlainTx,
-    Failure: From<R::Error>,
+    R::Error: Into<Failure>,
 {
     Session::new(WsRx::new(rx, config), TxCore::new(tx, &config), tcp)
 }

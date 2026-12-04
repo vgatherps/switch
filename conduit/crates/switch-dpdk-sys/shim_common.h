@@ -9,7 +9,9 @@
 #define SWITCH_SHIM_COMMON_H
 
 #include <rte_config.h>
-#undef RTE_MBUF_REFCNT_ATOMIC // Non-atomic refcount for single-threaded
+#ifdef RTE_MBUF_REFCNT_ATOMIC
+#error "switch requires DPDK built with -Dmbuf_refcnt_atomic=false"
+#endif
 
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
@@ -111,16 +113,28 @@ switch_cache_try_put(struct rte_mempool_cache *cache, struct rte_mbuf *m) {
   return false;
 }
 
-// Flush cache and put mbuf. Cold path.
+// Flush excess entries from cache and put mbuf at the top of the warm cache. Cold path.
 __attribute__((noinline)) static inline void
 switch_cache_flush_and_put(struct rte_mempool_cache *cache, struct rte_mbuf *m) {
   ASSUME(cache != NULL);
   ASSUME(m != NULL);
   ASSUME(m->pool != NULL);
-  rte_mempool_ops_enqueue_bulk(m->pool, cache->objs, cache->len);
-  m->next = NULL;
-  cache->len = 1;
-  cache->objs[0] = m;
+  if (__builtin_expect(cache->len > cache->size && cache->size > 1, 1)) {
+    uint32_t keep =
+        (cache->size + 1 < cache->flushthresh) ? cache->size : (cache->size - 1);
+    uint32_t to_flush = cache->len - keep;
+    rte_mempool_ops_enqueue_bulk(m->pool, &cache->objs[keep], to_flush);
+    m->next = NULL;
+    cache->objs[keep] = m;
+    cache->len = keep + 1;
+  } else {
+    if (cache->len > 0) {
+      rte_mempool_ops_enqueue_bulk(m->pool, cache->objs, cache->len);
+    }
+    m->next = NULL;
+    cache->objs[0] = m;
+    cache->len = 1;
+  }
 }
 
 // Pop from cache, returns NULL if empty

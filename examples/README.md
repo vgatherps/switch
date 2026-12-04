@@ -6,7 +6,7 @@ These are the programs the guide in the `switch` crate documentation walks throu
 cargo run -p switch-examples --example first_task
 ```
 
-The others open a network card and need Linux with DPDK, as the guide chapter Setting up for network programs describes. They are built with `--features net`, or `--features ws` for `tls_client`, `ws_echo_server` and `wss_client`.
+The others open a network card and need Linux with DPDK, as the guide chapter Setting up for network programs describes. Build the TCP and UDP examples with `--features net`, `tls_client` with `--features tls`, and `ws_echo_server` and `wss_client` with `--features ws`.
 
 ## Running wss_client in a container
 

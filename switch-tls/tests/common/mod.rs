@@ -27,20 +27,32 @@ pub const FRAME_ROOM: usize = 1460;
 
 pub struct VecFrame {
     pub data: Vec<u8>,
+    pub pos: usize,
     pub stamp: u64,
+}
+
+impl VecFrame {
+    pub fn new(data: Vec<u8>, stamp: u64) -> Self {
+        Self { data, pos: 0, stamp }
+    }
 }
 
 impl RxFrame for VecFrame {
     fn payload(&self) -> &[u8] {
-        &self.data
+        &self.data[self.pos..]
     }
 
     fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        &mut self.data[self.pos..]
     }
 
     fn rx_timestamp(&self) -> u64 {
         self.stamp
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        assert!(self.pos + cnt <= self.data.len());
+        self.pos += cnt;
     }
 }
 
@@ -375,11 +387,7 @@ pub fn receive(tx: &mut TlsTx<TestTx>, frames: Vec<Vec<u8>>) -> Received {
     let mut rx = TlsRx::new();
     let mut got = Vec::new();
     for (index, data) in frames.into_iter().enumerate() {
-        rx.push(
-            VecFrame {
-                data,
-                stamp: index as u64,
-            });
+        rx.push(VecFrame::new(data, index as u64));
         loop {
             match rx.chunk(tx) {
                 Ok(Some(chunk)) => {

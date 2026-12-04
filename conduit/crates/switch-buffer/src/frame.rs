@@ -42,13 +42,22 @@ impl FramePool {
 
     /// An empty frame: one reference, payload offset `FRAME_DATA_OFF`, length
     /// 0. `None` when the pool is empty.
-    #[inline]
+    #[inline(always)]
     pub fn alloc(&self) -> Option<NonNull<rte_mbuf>> {
-        let mbuf = self.pool.alloc_with_len(0)?.into_raw();
         // SAFETY: a fresh mbuf of this pool, owned only here; its data room
-        // holds FRAME_DATA_OFF + room bytes (`new`).
-        unsafe { (*mbuf.as_ptr()).set_data_off(FRAME_DATA_OFF) };
-        Some(mbuf)
+        // holds FRAME_DATA_OFF + room bytes (`new`). Every hot field is initialized once.
+        unsafe {
+            let mbuf = self.pool.alloc_raw()?;
+            let m = &mut *mbuf.as_ptr();
+            m.set_next(std::ptr::null_mut());
+            m.set_data_off(FRAME_DATA_OFF);
+            m.set_data_len(0);
+            m.set_pkt_len(0);
+            m.set_nb_segs(1);
+            m.set_ol_flags(0);
+            m.set_tx_offload(0);
+            Some(mbuf)
+        }
     }
 
     /// Payload room of every frame.

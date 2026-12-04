@@ -16,7 +16,7 @@ use core::pin::pin;
 use core::task::Poll;
 
 use crate::lower::{PlainRx, PlainTx};
-use crate::rx::{Message, WsError, WsRx};
+use crate::rx::{Message, OwnedMessage, WsError, WsRx};
 use crate::tx::{End, Failure, Job, TxCore, TxError};
 
 /// How the input ended.
@@ -58,7 +58,7 @@ where
     R: PlainRx<Tx = T>,
     T: PlainTx,
     I: Input<Frame = R::Frame>,
-    Failure: From<R::Error>,
+    R::Error: Into<Failure>,
 {
     pub(crate) fn new(rx: WsRx<R>, tx: TxCore<T>, input: I) -> Self {
         Session { rx, tx, input, rx_in: RxIn::Reading }
@@ -91,6 +91,14 @@ where
         }
     }
 
+    pub(crate) async fn recv_owned(&mut self) -> Result<Option<OwnedMessage>, Failure> {
+        if self.message_ready().await? {
+            Ok(self.rx.take_owned_message())
+        } else {
+            Ok(None)
+        }
+    }
+
     async fn message_ready(&mut self) -> Result<bool, Failure> {
         // Parsing stops only where it needs input, so it runs again only once input came.
         let mut parse = true;
@@ -116,6 +124,14 @@ where
 
     pub(crate) async fn send(&mut self, kind: crate::rx::Kind, payload: &[u8]) -> Result<(), TxError> {
         self.tx.send(kind, payload).await
+    }
+
+    pub(crate) async fn send_text(&mut self, text: &str) -> Result<(), TxError> {
+        self.tx.send_text(text).await
+    }
+
+    pub(crate) async fn send_binary(&mut self, data: &[u8]) -> Result<(), TxError> {
+        self.tx.send_binary(data).await
     }
 
     pub(crate) async fn close(&mut self, code: u16, reason: &str) -> Result<(), TxError> {

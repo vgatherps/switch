@@ -1035,25 +1035,43 @@ impl PoolManager {
         self.cache
     }
 
+    /// Pop a raw mbuf from this pool's per-lcore cache without resetting metadata fields.
+    ///
+    /// # Safety
+    /// Callers must initialize `next`, `data_off`, `data_len`, `pkt_len`, `nb_segs`,
+    /// `ol_flags`, and `tx_offload` before exposing the mbuf.
+    #[inline(always)]
+    pub unsafe fn alloc_raw(&self) -> Option<NonNull<rte_mbuf>> {
+        NonNull::new(switch_dpdk_sys::alloc_raw_fast(self.pool, self.cache))
+    }
+
     /// Allocate an mbuf from this pool.
-    #[inline]
+    #[inline(always)]
     pub fn alloc(&self) -> Option<Mbuf> {
-        let mbuf = unsafe { switch_dpdk_sys::switch_pktmbuf_alloc_fast(self.pool, self.cache) };
+        let mbuf = unsafe { switch_dpdk_sys::alloc_fast(self.pool, self.cache) };
         NonNull::new(mbuf).map(|p| unsafe { Mbuf::from_raw(p) })
     }
 
     /// Allocate an mbuf with initial data length. Returns None if len exceeds available space.
-    #[inline]
+    #[inline(always)]
     pub fn alloc_with_len(&self, len: u16) -> Option<Mbuf> {
-        let mbuf = unsafe { switch_dpdk_sys::switch_pktmbuf_alloc_fast(self.pool, self.cache) };
-        NonNull::new(mbuf).and_then(|p| {
-            let m = unsafe { &*p.as_ptr() };
-            if len > m.buf_len() - m.data_off() {
-                unsafe { switch_dpdk_sys::rte_pktmbuf_free(p.as_ptr()) };
+        let headroom = switch_dpdk_sys::RTE_PKTMBUF_HEADROOM as u16;
+        let p = unsafe { self.alloc_raw()? };
+        unsafe {
+            let m = &mut *p.as_ptr();
+            if len > m.buf_len().saturating_sub(headroom) {
+                switch_dpdk_sys::free_minimal(p.as_ptr());
                 return None;
             }
-            Some(unsafe { Mbuf::from_raw_with_len(p, len) })
-        })
+            m.set_next(std::ptr::null_mut());
+            m.set_data_off(headroom);
+            m.set_data_len(len);
+            m.set_pkt_len(u32::from(len));
+            m.set_nb_segs(1);
+            m.set_ol_flags(0);
+            m.set_tx_offload(0);
+            Some(Mbuf::from_raw(p))
+        }
     }
 
     /// Number of buffers currently in use.

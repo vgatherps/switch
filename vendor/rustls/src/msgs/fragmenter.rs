@@ -68,6 +68,10 @@ impl MessageFragmenter {
         };
         Ok(())
     }
+
+    pub(crate) fn max_frag(&self) -> usize {
+        self.max_frag
+    }
 }
 
 /// An iterator over borrowed fragments of a payload

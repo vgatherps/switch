@@ -13,66 +13,45 @@
 //! `taskset -c 0 target/debug/switch-junctiond --config examples/tap.json --dir /tmp/example-junction --control-cpus 1`,
 //! then assign `192.0.2.1/24` to `cdnic0` and bring it up before starting the client.
 
-use std::cell::Cell;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::rc::Rc;
 use std::time::{Duration, Instant as WallInstant};
 
 use switch::Runtime;
 use switch::junction::session::Session;
-use switch::net::{tcp, Error, Instant, IpEndpoint, IpListenEndpoint, Net, NetHandle, RemoteConfig};
+use switch::net::{Clock, Error, IpEndpoint, IpListenEndpoint, Net, NetHandle, RemoteConfig, tcp};
 
 const BUFFER: usize = 64 * 1024;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
 const LIMIT: Duration = Duration::from_secs(30);
 /// Socket slots this session asks the daemon for.
 const MAX_SOCKETS: u16 = 1;
-
-/// Monotonic time since `start`: Stack time in microseconds and runtime ticks in nanoseconds.
-struct Clock {
-    start: WallInstant,
-}
-
-impl Clock {
-    fn ns(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time fits u64 nanoseconds")
-    }
-
-    /// Stack time and runtime tick from the same clock sample.
-    fn sample(&self) -> (Instant, u64) {
-        let nanos = self.ns();
-        let micros = i64::try_from(nanos / 1_000).expect("elapsed time fits i64 microseconds");
-        (Instant::from_micros(micros), nanos)
-    }
-}
-
 /// There is no ephemeral port allocator; the local port must be nonzero.
 const LOCAL_PORT: u16 = 40000;
 
-/// Runs the conversation and leaves its result in `done` for the drive loop.
+/// Runs the conversation and returns its result through the task's `JoinHandle`.
 #[switch::task]
-async fn hello(
-    handle: NetHandle,
-    server: IpEndpoint,
-    socket: tcp::Config,
-    done: Rc<Cell<Option<Result<(), Error>>>>,
-) {
-    done.set(Some(talk(&handle, server, socket).await));
-}
-
-async fn talk(handle: &NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
+async fn talk(handle: NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
     let local = IpListenEndpoint { addr: None, port: LOCAL_PORT };
     let stream = handle.tcp_connect(socket, server, local).await?;
     let (mut rx, mut tx) = stream.split();
 
     let line = b"hello\n";
+    tx.room(line.len()).await?;
     let mut frame = handle.tx_frame().await;
     frame.as_mut()[..line.len()].copy_from_slice(line);
     frame.truncate(line.len());
-    let frame = frame.freeze();
-    tx.room(line.len()).await?;
-    tx.try_send(frame).map_err(|(_frame, error)| error)?;
+    let mut frame = frame.freeze();
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => break,
+            Err((returned, Error::Full)) => {
+                frame = returned;
+                tx.room(frame.len()).await?;
+            }
+            Err((_returned, error)) => return Err(error),
+        }
+    }
 
     loop {
         match rx.recv().await {
@@ -103,26 +82,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mtu = session.frame_capacity() as usize + 28;
     let mut net = Net::remote(session, RemoteConfig { tx_frames: tcp::tx_mbuf_budget(&socket, mtu) });
 
-    let clock = Clock { start: WallInstant::now() };
+    let clock = Clock::new();
     let mut rt = Runtime::new(clock.ns());
-    let done = Rc::new(Cell::new(None));
     let server = IpEndpoint::new((*server.ip()).into(), server.port());
-    rt.spawner()
-        .spawn(hello(net.handle(), server, socket, Rc::clone(&done)))
-        .map_err(|error| format!("spawn: {:?}", error.reason))?;
+    let mut job = rt.spawner().spawn_join(talk(net.handle(), server, socket))?;
 
-    let result = loop {
-        if let Some(result) = done.take() {
-            break result;
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
+        if let Some(done) = job.try_take() {
+            break done
+                .map_err(|error| Box::<dyn std::error::Error>::from(error))
+                .and_then(|res| res.map_err(|error| format!("connection: {error}").into()));
         }
-        if clock.start.elapsed() > LIMIT {
-            return Err(format!("not finished after {LIMIT:?}").into());
+        if clock.elapsed() > LIMIT {
+            break Err(format!("not finished after {LIMIT:?}").into());
         }
         let (now, tick) = clock.sample();
-        let moved = switch::net::round(&mut net, &mut rt, now, tick)
-            .map_err(|error| format!("round: {error:?}"))?;
-        if !moved {
-            std::thread::sleep(IDLE_SLEEP);
+        match switch::net::round(&mut net, &mut rt, now, tick) {
+            Ok(false) => std::thread::sleep(IDLE_SLEEP),
+            Ok(true) => {}
+            Err(error) => break Err(error.into()),
         }
     };
 
@@ -132,12 +110,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while !session.closed() {
         // Until the end of the session can be sent, `finish` fails: poll and try again.
         let _ = session.finish();
-        session.poll(|_, _| {}, |_, _, _| {}).map_err(|error| format!("finish session: {error}"))?;
+        if let Err(error) = session.poll(|_, _| {}, |_, _, _| {}) {
+            return result.and(Err(format!("finish session: {error}").into()));
+        }
         if WallInstant::now() >= deadline {
-            return Err("session finish timed out".into());
+            return result.and(Err("session finish timed out".into()));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     println!("session finished");
-    result.map_err(|error| format!("connection: {error}").into())
+    result
 }

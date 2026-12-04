@@ -488,6 +488,28 @@ impl<Data> WriteTraffic<'_, Data> {
             .write_plaintext(application_data.into(), outgoing_tls)
     }
 
+    /// Encrypts `plain_len` bytes of application data already placed at
+    /// `outgoing_tls[5..5 + plain_len]` in place.
+    ///
+    /// Returns the number of wire bytes written into `outgoing_tls`, or an error if
+    /// the provided buffer is too small. In the error case, `outgoing_tls` is not modified.
+    ///
+    /// If TLS 1.3 requires prepending `KeyUpdate` record(s) first, the plaintext is shifted
+    /// right in place to make room for them before sealing.
+    pub fn encrypt_in_place(
+        &mut self,
+        outgoing_tls: &mut [u8],
+        plain_len: usize,
+    ) -> Result<usize, EncryptError> {
+        self.conn
+            .core
+            .maybe_refresh_traffic_keys();
+        self.conn
+            .core
+            .common_state
+            .write_plaintext_in_place(outgoing_tls, plain_len)
+    }
+
     /// Encrypts a close_notify warning alert in `outgoing_tls`
     ///
     /// Returns the number of bytes that were written into `outgoing_tls`, or an error if
