@@ -289,29 +289,8 @@ impl Reserved<'_> {
 }
 
 struct Shared {
-    header: Mapping,
-    data: DoubleMapping,
-    size: usize,
-}
-
-impl Shared {
-    fn header(&self) -> &RingHeader {
-        // SAFETY: open validated this page and initialization precedes open.
-        unsafe { &*self.header.as_ptr().cast::<RingHeader>() }
-    }
-
-    fn record(&self, pos: u64) -> NonNull<RecordHeader> {
-        // SAFETY: positions are eight-byte aligned; masking selects a mapped
-        // record start, and a second alias covers any crossing record.
-        unsafe {
-            NonNull::new_unchecked(
-                self.data
-                    .as_ptr()
-                    .add(pos as usize & (self.size - 1))
-                    .cast::<RecordHeader>(),
-            )
-        }
-    }
+    _header: Mapping,
+    _data: DoubleMapping,
 }
 
 /// The only reader of a ring, and the frames it hands out.
@@ -322,6 +301,9 @@ impl Shared {
 /// [`next`](Self::next) and [`reclaim`](Self::reclaim) panic.
 pub struct RingReader {
     shared: Rc<Shared>,
+    header: *const RingHeader,
+    data: *mut u8,
+    mask: usize,
     read: u64,
     tail: u64,
     cached_head: u64,
@@ -335,8 +317,9 @@ impl RingReader {
     pub fn open(backing: &Backing) -> io::Result<RingReader> {
         let page = backing.page_size()?;
         let header = Mapping::new(backing.fd(), 0, page)?;
+        let header_ptr = header.as_ptr().cast::<RingHeader>();
         // SAFETY: the page fits an aligned RingHeader, initialized before open.
-        let raw = unsafe { &*header.as_ptr().cast::<RingHeader>() };
+        let raw = unsafe { &*header_ptr };
         if raw.magic != MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -352,6 +335,7 @@ impl RingReader {
             ));
         }
         let data = DoubleMapping::new(backing.fd(), page, size, true)?;
+        let data_ptr = data.as_ptr();
         let tail = raw.tail.0.load(Ordering::Acquire);
         let head = raw.head.0.load(Ordering::Acquire);
         if !tail.is_multiple_of(8) || head.wrapping_sub(tail) > size as u64 {
@@ -371,11 +355,32 @@ impl RingReader {
             ));
         }
         Ok(Self {
-            shared: Rc::new(Shared { header, data, size }),
+            shared: Rc::new(Shared {
+                _header: header,
+                _data: data,
+            }),
+            header: header_ptr,
+            data: data_ptr,
+            mask: size - 1,
             read: tail,
             tail,
             cached_head: tail,
         })
+    }
+
+    #[inline]
+    fn header(&self) -> &RingHeader {
+        // SAFETY: `self.shared` keeps `_header` mapped for the life of `self`.
+        unsafe { &*self.header }
+    }
+
+    #[inline]
+    fn record(&self, pos: u64) -> NonNull<RecordHeader> {
+        // SAFETY: positions are eight-byte aligned; masking selects a mapped record start inside
+        // the double-mapped buffer kept alive by `self.shared`.
+        unsafe {
+            NonNull::new_unchecked(self.data.add(pos as usize & self.mask).cast::<RecordHeader>())
+        }
     }
 
     /// Number of records still retained by frames, including leaked clones.
@@ -389,19 +394,20 @@ impl RingReader {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(PacketMeta, OwnedFrame)> {
         if self.read == self.cached_head {
-            self.cached_head = self.shared.header().head.0.load(Ordering::Acquire);
+            self.cached_head = self.header().head.0.load(Ordering::Acquire);
             if self.read == self.cached_head {
                 return None;
             }
         }
+        let size = self.mask + 1;
         let avail = self.cached_head.wrapping_sub(self.read);
-        assert!(avail <= self.shared.size as u64, "corrupt published cursor");
+        assert!(avail <= size as u64, "corrupt published cursor");
         assert!(avail >= HEADER_SIZE as u64, "unpublished record header");
-        let record = self.shared.record(self.read);
+        let record = self.record(self.read);
         // SAFETY: head Acquire published this header and payload, tail has not reclaimed it,
         // its count starts at one, and the retained Rc keeps the mapping alive through release.
         let (meta, frame, stride) = unsafe {
-            read_record(record, avail, self.shared.size, ring_release, || {
+            read_record(record, avail, size, ring_release, || {
                 Rc::into_raw(Rc::clone(&self.shared)).cast_mut().cast()
             })
         };
@@ -417,8 +423,7 @@ impl RingReader {
         while self.tail != self.read {
             // SAFETY: this record was read and has not yet been reclaimed. Its
             // length is immutable; only this thread accesses the published count.
-            let Some(stride) = (unsafe { reclaimable_stride(self.shared.record(self.tail)) })
-            else {
+            let Some(stride) = (unsafe { reclaimable_stride(self.record(self.tail)) }) else {
                 break;
             };
             assert!(
@@ -428,11 +433,7 @@ impl RingReader {
             self.tail = self.tail.wrapping_add(stride);
         }
         if self.tail != old_tail {
-            self.shared
-                .header()
-                .tail
-                .0
-                .store(self.tail, Ordering::Release);
+            self.header().tail.0.store(self.tail, Ordering::Release);
         }
     }
 }

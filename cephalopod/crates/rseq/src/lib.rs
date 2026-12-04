@@ -85,6 +85,17 @@ pub fn registered() -> bool {
     unsafe { ptr::read_volatile(ptr::addr_of!(__rseq_size)) != 0 }
 }
 
+/// Returns glibc's process-wide offset from the thread pointer to `struct rseq`,
+/// or `None` when glibc did not register rseq for this process.
+#[cfg(target_os = "linux")]
+pub fn rseq_offset() -> Option<isize> {
+    if !registered() {
+        return None;
+    }
+    // SAFETY: glibc initializes `__rseq_offset` before `main` and never changes it.
+    Some(unsafe { ptr::read_volatile(ptr::addr_of!(__rseq_offset)) })
+}
+
 /// The calling thread's `struct rseq`. This value is neither `Send` nor `Sync`.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
@@ -96,10 +107,18 @@ pub struct ThreadArea {
 impl ThreadArea {
     /// Returns this thread's rseq area, or `None` when glibc did not register it.
     pub fn current() -> Option<ThreadArea> {
-        if !registered() {
-            return None;
-        }
+        let offset = rseq_offset()?;
+        // SAFETY: `offset` came from `rseq_offset()` in this process.
+        Some(unsafe { Self::from_offset(offset) })
+    }
 
+    /// Returns this thread's rseq area using a cached offset from [`rseq_offset`].
+    ///
+    /// # Safety
+    ///
+    /// `offset` must be the value returned by [`rseq_offset`] in this process.
+    #[inline(always)]
+    pub unsafe fn from_offset(offset: isize) -> ThreadArea {
         let thread_pointer: *mut u8;
         // SAFETY: this reads the architecture thread pointer without changing machine state.
         unsafe {
@@ -117,12 +136,10 @@ impl ThreadArea {
             );
         }
 
-        // SAFETY: glibc exports the offset from its thread pointer to this thread's rseq area.
-        let offset = unsafe { ptr::read_volatile(ptr::addr_of!(__rseq_offset)) };
-        Some(ThreadArea {
+        ThreadArea {
             // SAFETY: glibc's offset identifies this thread's rseq area within its TLS allocation.
             ptr: unsafe { thread_pointer.offset(offset) },
-        })
+        }
     }
 
     /// Returns a volatile read of `cpu_id`; a negative value means this thread is not registered.
@@ -136,8 +153,8 @@ impl ThreadArea {
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Push {
-    /// The record is committed in the ring.
-    Done,
+    /// The record is committed in the ring of the returned CPU id.
+    Committed(u32),
     /// The record does not fit after refreshing the cached tail. No record bytes were written.
     Full,
     /// The attempt was cut short because registration failed, or the thread was preempted,
@@ -192,17 +209,17 @@ pub enum Push {
 /// | 40 | end of the critical section, right after the tag store |
 /// | 50 | cached-head committed-record check |
 /// | 51 | cached-head walk exit |
-/// | 52 | aarch64 payload-copy join and commit |
-/// | 53 | aarch64 32-byte copy loop |
+/// | 52 | aarch64 payload-copy join |
+/// | 53 | aarch64 32-byte payload loop |
 /// | 54 | aarch64 optional 16-byte remainder |
 /// | 55 | aarch64 trailing overlapping copy |
 /// | 56 | aarch64 setup for payloads of at least 16 bytes |
 /// | 57 | header-word copy loop |
 /// | 58 | header copy done |
 /// | 59 | room is available |
-/// | 60 | abort handler: result 2, `Aborted` |
-/// | 70 | ring full: result 1, `Full` |
-/// | 90 | common exit; success leaves result 0, `Done` |
+/// | 60 | abort handler: result `-2`, `Aborted` |
+/// | 70 | ring full: result `-1`, `Full` |
+/// | 90 | common exit; success leaves non-negative committed `cpu_id` |
 ///
 /// # Safety
 ///
@@ -215,8 +232,8 @@ pub enum Push {
 /// must not wrap. `record` must be live and must not overlap a destination. `header_len` must be a
 /// multiple of 8, at most 32, and no greater than `len`; its first `header_len` bytes are copied from
 /// `header` before the payload. Its `src` must not overlap a destination or private metadata and
-/// must be readable for 16 bytes when `0 < len - header_len < 16`, and for `len - header_len` bytes
-/// otherwise. The combined length and its padded record size must not overflow.
+/// must be readable for `len - header_len` bytes (and on `aarch64`, for 16 bytes when
+/// `0 < len - header_len < 16`). The combined length and its padded record size must not overflow.
 #[cfg(target_os = "linux")]
 #[inline(never)]
 pub unsafe fn push_record(
@@ -248,6 +265,7 @@ pub unsafe fn push_record(
             "30:",
             // Select this CPU's 32-byte RingArgs. A negative cpu_id means registration failed.
             "movslq 4({rseq}), {ring}",
+            "movd {ring:e}, {cpu_save}",
             "shlq $5, {ring}",
             "js 60f",
             "addq {rings}, {ring}",
@@ -318,38 +336,40 @@ pub unsafe fn push_record(
             // Clear the next record's tag word after the payload copy.
             "leaq -8({calc}), %rdi",
             "andq {mask}, %rdi",
-            "movq $0, ({base},%rdi)",
+            "addq {base}, %rdi",
+            "movq $0, (%rdi)",
             // Commit with the position tag; last instruction of the section.
             "orq $1, {cur}",
             "movq {cur}, ({ring})",
             "40:",
-            "movq $0, {result}",
+            "movd {cpu_save}, {result:e}",
             "jmp 90f",
             // RSEQ_SIG 0x53053053 is the tail of a `ud1` instruction so
             // disassemblers stay in sync. The kernel reads the 4 bytes before label 60.
             ".byte 0x0f, 0xb9, 0x3d",
             ".long 0x53053053",
             "60:",
-            "movq $2, {result}",
+            "movq $-2, {result}",
             "jmp 90f",
             "70:",
-            "movq $1, {result}",
+            "movq $-1, {result}",
             "90:",
             rseq = in(reg) area.ptr,
             rings = in(reg) rings,
             record = in(reg) record,
-            out("rsi") _,
-            out("rcx") _,
-            out("rdi") _,
-            desc = out(reg) _,
             ring = out(reg) _,
-            base = out(reg) _,
             private = out(reg) _,
             mask = out(reg) _,
+            base = out(reg) _,
+            desc = out(reg) _,
             cur = out(reg) _,
             calc = out(reg) _,
             header = out(xmm_reg) _,
+            cpu_save = out(xmm_reg) _,
             result = lateout(reg) result,
+            out("rdi") _,
+            out("rsi") _,
+            out("rcx") _,
             options(att_syntax, nostack),
         );
 
@@ -475,16 +495,16 @@ pub unsafe fn push_record(
             "orr {cur}, {cur}, #1",
             "stlr {cur}, [{tag_ptr}]",
             "40:",
-            "mov {result}, #0",
+            "mov {result:w}, {cpu_now:w}",
             "b 90f",
             // RSEQ_SIG is the `brk #0x45e0` instruction. The kernel reads the 4 bytes
             // before label 60.
             ".inst 0xd428bc00",
             "60:",
-            "mov {result}, #2",
+            "mov {result}, #-2",
             "b 90f",
             "70:",
-            "mov {result}, #1",
+            "mov {result}, #-1",
             "90:",
             rseq = in(reg) area.ptr,
             rings = in(reg) rings,
@@ -515,10 +535,10 @@ pub unsafe fn push_record(
         );
     }
 
-    match result {
-        0 => Push::Done,
-        1 => Push::Full,
-        _ => Push::Aborted,
+    match result as i64 {
+        -1 => Push::Full,
+        -2 => Push::Aborted,
+        cpu => Push::Committed(cpu as u32),
     }
 }
 
@@ -615,13 +635,17 @@ mod tests {
         stream: u64,
         seq: u64,
     ) -> Push {
+        #[cfg(target_arch = "aarch64")]
         let mut small = [0_u8; 16];
-        let source = if src.len() < 16 {
+        #[cfg(target_arch = "aarch64")]
+        let source = if (1..16).contains(&src.len()) {
             small[..src.len()].copy_from_slice(src);
             small.as_ptr()
         } else {
             src.as_ptr()
         };
+        #[cfg(not(target_arch = "aarch64"))]
+        let source = src.as_ptr();
         let record = RecordArgs {
             len: src.len() as u64,
             stream,
@@ -652,7 +676,7 @@ mod tests {
     #[test]
     /// Walks one committed record, then tries one byte too little capacity and exact capacity.
     fn full_boundaries_do_not_write() {
-        let (area, _) = pinned_area();
+        let (area, cpu) = pinned_area();
         let payload = [0x35; 17];
         let record = RecordArgs {
             len: 24 + payload.len() as u64,
@@ -682,7 +706,7 @@ mod tests {
 
         // SAFETY: the allocation covers the record, its cleared word, and this CPU owns `private`.
         let first = unsafe { push_retrying_record(area, &rings, &record) };
-        assert_eq!(first, Push::Done);
+        assert_eq!(first, Push::Committed(cpu));
         assert_eq!(private.head.load(Ordering::Relaxed), head0);
 
         let original = buffer.clone();
@@ -701,7 +725,7 @@ mod tests {
         shared_tail.store(exact_tail, Ordering::Release);
         // SAFETY: the allocation covers the fitting record, its cleared word, and this CPU owns it.
         let exact = unsafe { push_retrying_record(area, &rings, &record) };
-        assert_eq!(exact, Push::Done);
+        assert_eq!(exact, Push::Committed(cpu));
         assert_eq!(private.head.load(Ordering::Relaxed), head1);
         let bytes =
             unsafe { slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len() * 8) };
@@ -719,7 +743,7 @@ mod tests {
     /// An over-read inside the section faults. The first fault enters the abort handler and the
     /// retry faults again, so the test fails, most likely by the process dying on the second fault.
     fn layout_and_no_source_over_read() {
-        let (area, _) = pinned_area();
+        let (area, cpu) = pinned_area();
         // SAFETY: the mapping is checked for failure, then split into one readable and one guard page.
         unsafe {
             let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
@@ -739,9 +763,13 @@ mod tests {
                 .into_iter()
                 .flat_map(|header_len| (0..=100).map(move |len| (header_len, len)))
             {
-                let readable = if (1..16).contains(&len) { 16 } else { len };
+                let readable = if cfg!(target_arch = "aarch64") && (1..16).contains(&len) {
+                    16
+                } else {
+                    len
+                };
                 let src = guard.sub(readable);
-                ptr::write_bytes(src, if (1..16).contains(&len) { 0xff } else { 0 }, readable);
+                ptr::write_bytes(src, if readable > len { 0xff } else { 0 }, readable);
                 for index in 0..len {
                     src.add(index).write(index as u8 ^ 0xa6);
                 }
@@ -816,7 +844,7 @@ mod tests {
                         &buffer[payload + header_len..payload + header_len + len],
                         src
                     );
-                    if !(1..16).contains(&len) {
+                    if cfg!(not(target_arch = "aarch64")) || !(1..16).contains(&len) {
                         assert_eq!(
                             &buffer[payload + header_len + len..offset + total(header_len + len)],
                             vec![
@@ -838,18 +866,18 @@ mod tests {
                 };
 
                 let result = push_retrying_record(area, &rings, &record);
-                assert_eq!(result, Push::Done);
+                assert_eq!(result, Push::Committed(cpu));
                 check(&buffer, 0);
 
                 let second = total(header_len + len) as u64;
                 let result = push_retrying_record(area, &rings, &record);
-                assert_eq!(result, Push::Done);
+                assert_eq!(result, Push::Committed(cpu));
                 check(&buffer, second);
 
                 let empty = 4096_u64;
                 private.head.store(empty, Ordering::Relaxed);
                 let result = push_retrying_record(area, &rings, &record);
-                assert_eq!(result, Push::Done);
+                assert_eq!(result, Push::Committed(cpu));
                 check(&buffer, empty);
             }
 
@@ -860,7 +888,7 @@ mod tests {
     #[test]
     /// Clears a payload word that would otherwise look like a future record's tag.
     fn stale_payload_is_not_a_tag() {
-        let (area, _) = pinned_area();
+        let (area, cpu) = pinned_area();
         let mut payload = [0_u8; 32];
         payload[..8].copy_from_slice(&tag_for(96).to_ne_bytes());
         let mut buffer = vec![0_u64; (64 + total(payload.len()) + 8) / 8];
@@ -870,26 +898,26 @@ mod tests {
 
         // SAFETY: the allocation covers each record and cleared word, and this CPU owns `private`.
         let first = unsafe { push_retrying(area, &rings, &payload, 7, 11) };
-        assert_eq!(first, Push::Done);
+        assert_eq!(first, Push::Committed(cpu));
 
         tails.store(64, Ordering::Release);
         // SAFETY: the allocation covers each record and cleared word, and this CPU owns `private`.
         let second = unsafe { push_retrying(area, &rings, &[], 7, 12) };
-        assert_eq!(second, Push::Done);
+        assert_eq!(second, Push::Committed(cpu));
 
         tails.store(96, Ordering::Release);
         assert_eq!(buffer[4], 0);
 
         // SAFETY: the allocation covers each record and cleared word, and this CPU owns `private`.
         let third = unsafe { push_retrying(area, &rings, &[], 7, 13) };
-        assert_eq!(third, Push::Done);
+        assert_eq!(third, Push::Committed(cpu));
         assert_eq!(private.head.load(Ordering::Relaxed), 96);
         assert_eq!(buffer[4], tag_for(96));
     }
 
     #[test]
     fn refresh_only_when_full() {
-        let (area, _) = pinned_area();
+        let (area, cpu) = pinned_area();
         let mut buffer = vec![0_u64; RING_SIZE / 8];
         let private = private(0, 128);
         let shared_tail = AtomicU64::new(256);
@@ -904,7 +932,7 @@ mod tests {
         // SAFETY: the table and record storage remain live and cover each attempted write.
         assert_eq!(
             unsafe { push_retrying(area, &rings, &payload, 1, 0) },
-            Push::Done
+            Push::Committed(cpu)
         );
         assert_eq!(private.tail.load(Ordering::Relaxed), 128);
 
@@ -914,7 +942,7 @@ mod tests {
         // SAFETY: the stale tail rejects this position, while the acquired shared tail admits it.
         assert_eq!(
             unsafe { push_retrying(area, &rings, &payload, 1, 1) },
-            Push::Done
+            Push::Committed(cpu)
         );
         assert_eq!(private.tail.load(Ordering::Relaxed), 256);
 
@@ -1041,7 +1069,10 @@ mod tests {
                         // SAFETY: the allocation covers wrapped records and rseq serializes writers.
                         let result = unsafe { push_record(area, rings.as_ptr(), &args) };
                         match result {
-                            Push::Done => records += 1,
+                            Push::Committed(cpu) => {
+                                assert_eq!(cpu, writer_cpu as u32);
+                                records += 1;
+                            }
                             Push::Full => {
                                 thread::yield_now();
                             }
@@ -1141,7 +1172,7 @@ mod tests {
     /// commit store immediately before `post_commit_offset`, catching a missing signature or stores
     /// outside the declared critical section.
     fn descriptor_brackets_arming_and_commit() {
-        let (area, _) = pinned_area();
+        let (area, cpu) = pinned_area();
         let payload = [0x5a; 8];
         let mut buffer = vec![AA_WORD; (RING_SIZE + total(payload.len()) + 8) / 8];
         let private = private(0, 0);
@@ -1159,7 +1190,7 @@ mod tests {
             buffer[0] = AA_WORD;
             // SAFETY: the test allocations cover the record and only this CPU writes `private`.
             let result = unsafe { push_retrying(area, &rings, &payload, 7, 11) };
-            assert_eq!(result, Push::Done);
+            assert_eq!(result, Push::Committed(cpu));
             // SAFETY: offset 8 is the registered thread area's aligned `rseq_cs` field.
             descriptor_address = unsafe { ptr::read_volatile(area.ptr.add(8).cast::<u64>()) };
             if descriptor_address != 0 {
@@ -1252,5 +1283,165 @@ mod tests {
             let store_register = ((commit_modrm >> 3) & 0x07) | ((commit_rex & 0x04) << 1);
             assert_eq!(store_register, tag_register);
         }
+    }
+
+    #[test]
+    /// Exercises header words + `< 16 B` payloads under continuous `SIGUSR1` aborts.
+    fn short_payloads_with_header_under_signals() {
+        // SAFETY: the handler has C ABI and remains valid for the process lifetime.
+        unsafe {
+            let mut action: libc::sigaction = mem::zeroed();
+            action.sa_sigaction = ignore_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, ptr::null_mut()), 0);
+        }
+        let cpus = available_cpus();
+        assert!(cpus.len() >= 2, "test requires at least two available CPUs");
+        let writer_cpu = cpus[0];
+        let other_cpu = cpus[1];
+        let private = private(0, 0);
+        let tails = AtomicU64::new(0);
+        let bytes = (0..(RING_SIZE + total(64)) / 8)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>();
+        let active = AtomicBool::new(true);
+        let signal_stop = AtomicBool::new(false);
+        let (tid_tx, tid_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let private = &private;
+            let tails = &tails;
+            let bytes = &bytes;
+            let active = &active;
+            let signal_stop = &signal_stop;
+            let _guard = SignalStopGuard(signal_stop);
+
+            let writer = scope.spawn(move || {
+                let base = bytes.as_ptr() as *mut u8;
+                pin_to(writer_cpu);
+                let offset = rseq_offset().expect("glibc did not register rseq");
+                // SAFETY: `offset` was obtained from `rseq_offset()`.
+                let area = unsafe { ThreadArea::from_offset(offset) };
+                assert_eq!(area.cpu_id(), writer_cpu as i32);
+                let rings = ring_table(base, private, RING_SIZE as u64, tails);
+                tid_tx.send(thread_id()).unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let mut seq = 0_u64;
+                let mut aborts = 0_u64;
+                let mut buf = [0_u8; 16];
+                while Instant::now() < deadline {
+                    let header_len = ((seq as usize) % 5) * 8; // 0, 8, 16, 24, 32
+                    let payload_len = (seq as usize) % 16; // 0..=15
+                    for (i, b) in buf[..payload_len].iter_mut().enumerate() {
+                        *b = ((seq as u8).wrapping_mul(29)) ^ (i as u8);
+                    }
+                    let header = [
+                        seq.wrapping_add(1),
+                        seq.wrapping_add(2),
+                        seq.wrapping_add(3),
+                        seq.wrapping_add(4),
+                    ];
+                    let args = RecordArgs {
+                        len: (header_len + payload_len) as u64,
+                        stream: header_len as u64,
+                        seq,
+                        src: buf.as_ptr(),
+                        header_len: header_len as u64,
+                        header,
+                    };
+                    // SAFETY: allocation covers wrapped records; single writer on this CPU.
+                    match unsafe { push_record(area, rings.as_ptr(), &args) } {
+                        Push::Committed(cpu) => {
+                            assert_eq!(cpu, writer_cpu as u32);
+                            seq += 1;
+                        }
+                        Push::Full => thread::yield_now(),
+                        Push::Aborted => aborts += 1,
+                    }
+                }
+                active.store(false, Ordering::Release);
+                (seq, aborts)
+            });
+
+            let tid = tid_rx.recv().unwrap();
+            let signaler = scope.spawn(move || {
+                pin_to(other_cpu);
+                while !signal_stop.load(Ordering::Acquire) {
+                    send_signal(tid);
+                }
+            });
+
+            let consumer = scope.spawn(move || {
+                let base = bytes.as_ptr() as *mut u8;
+                pin_to(other_cpu);
+                let mut tail_value = 0_u64;
+                let mut expected_seq = 0_u64;
+
+                loop {
+                    let offset = (tail_value as usize) & (RING_SIZE - 1);
+                    // SAFETY: record positions are 8-byte aligned inside `bytes`.
+                    let tag = unsafe { &*base.add(offset).cast::<AtomicU64>() };
+                    if tag.load(Ordering::Acquire) == tag_for(tail_value) {
+                        // SAFETY: acquired tag publishes the header and payload.
+                        let len = unsafe {
+                            ptr::read_unaligned(base.add(offset + LEN_OFFSET).cast::<u64>())
+                                as usize
+                        };
+                        let stream = unsafe {
+                            ptr::read_unaligned(base.add(offset + STREAM_OFFSET).cast::<u64>())
+                        };
+                        let seq = unsafe {
+                            ptr::read_unaligned(base.add(offset + SEQ_OFFSET).cast::<u64>())
+                        };
+                        assert_eq!(seq, expected_seq);
+                        let header_len = ((seq as usize) % 5) * 8;
+                        let payload_len = (seq as usize) % 16;
+                        assert_eq!(stream, header_len as u64);
+                        assert_eq!(len, header_len + payload_len);
+                        let record = unsafe {
+                            slice::from_raw_parts(base.add(offset + HEADER_LEN as usize), len)
+                        };
+                        let expected_header = [
+                            seq.wrapping_add(1),
+                            seq.wrapping_add(2),
+                            seq.wrapping_add(3),
+                            seq.wrapping_add(4),
+                        ];
+                        let expected_header_bytes = unsafe {
+                            slice::from_raw_parts(
+                                expected_header.as_ptr().cast::<u8>(),
+                                header_len,
+                            )
+                        };
+                        assert_eq!(&record[..header_len], expected_header_bytes);
+                        for (i, &b) in record[header_len..].iter().enumerate() {
+                            assert_eq!(b, ((seq as u8).wrapping_mul(29)) ^ (i as u8));
+                        }
+                        expected_seq += 1;
+                        tail_value += total(len) as u64;
+                        tails.store(tail_value, Ordering::Release);
+                        continue;
+                    }
+                    if !active.load(Ordering::Acquire)
+                        && tag.load(Ordering::Acquire) != tag_for(tail_value)
+                    {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                expected_seq
+            });
+
+            let (pushed, aborts) = writer.join().unwrap();
+            let consumed = consumer.join().unwrap();
+            signal_stop.store(true, Ordering::Release);
+            signaler.join().unwrap();
+
+            assert_eq!(consumed, pushed);
+            assert!(pushed >= 1000, "pushed={pushed}, aborts={aborts}");
+            assert!(aborts > 0, "expected SIGUSR1 aborts, pushed={pushed}");
+        });
     }
 }
