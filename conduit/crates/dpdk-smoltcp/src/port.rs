@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use smoltcp::phy::{RxBuf, TxSource};
-use switch_buffer::{FramePool, Mbuf, PoolConfig, PoolCreateError, PoolManager};
+use switch_buffer::{FramePool, Mbuf, PoolConfig, PoolCreateError, PoolManager, FRAME_DATA_OFF};
 use switch_dpdk_sys::*;
 
 use crate::eal::Eal;
@@ -450,7 +450,7 @@ impl Drop for TxPacket {
     fn drop(&mut self) {
         // SAFETY: this value owns one reference to a direct, single-segment
         // mbuf whose pool's cache slot is set; it returns with its last reference.
-        unsafe { switch_pktmbuf_free_seg(self.as_ptr()) };
+        unsafe { switch_dpdk_sys::free_seg(self.as_ptr()) };
     }
 }
 
@@ -479,7 +479,7 @@ unsafe fn release_packet(owner: NonNull<()>) {
     // (refcnt 1, one segment, no next, direct, no external buffer); the
     // mbuf's pool is a production pool with its cache slot set, on this
     // owner thread. TX preparation changes only offload metadata and bytes.
-    unsafe { switch_pktmbuf_free_minimal(raw) };
+    unsafe { switch_dpdk_sys::free_minimal(raw) };
 }
 
 #[derive(Clone, Copy)]
@@ -577,6 +577,27 @@ impl From<&PortConfig<'_>> for QueueSetup {
 /// n + 3. `tx_scratch` holds `tx_burst + TX_LOOKAHEAD` pointers, the tail always null.
 const TX_LOOKAHEAD: usize = 4;
 
+/// Lifecycle state of a [`Port`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortState {
+    /// Started and accepting RX/TX operations.
+    Ready,
+    /// Not accepting RX/TX; device not yet stopped (initial open, failed
+    /// `recover`, or `cleanup` entry).
+    NotReady,
+    /// `rte_eth_dev_stop` succeeded; `rte_eth_dev_close` has not invalidated
+    /// the port yet.
+    Stopped,
+    /// `rte_eth_dev_close` succeeded and invalidated the port; waiting for
+    /// outstanding buffers to return before dropping pools.
+    Closed,
+    /// `rte_eth_dev_close` returned an error and left the port invalid;
+    /// pools are permanently retained and future closes repeat this error.
+    CloseFailed(PortError),
+    /// Device closed and all pools dropped.
+    Released,
+}
+
 /// One exclusively controlled ethdev and its separate RX/TX pool backing.
 pub struct Port {
     port_id: u16,
@@ -605,11 +626,7 @@ pub struct Port {
     /// it is freed only after unregistering (and leaked if that never succeeded).
     reset: ManuallyDrop<Box<AtomicBool>>,
     reset_registered: bool,
-    ready: bool,
-    stopped: bool,
-    closed: bool,
-    close_error: Option<PortError>,
-    released: bool,
+    state: PortState,
     cleanup_attempted: bool,
 }
 
@@ -618,10 +635,7 @@ impl fmt::Debug for Port {
         f.debug_struct("Port")
             .field("port_id", &self.port_id)
             .field("descriptors", &self.descriptors)
-            .field("ready", &self.ready)
-            .field("stopped", &self.stopped)
-            .field("closed", &self.closed)
-            .field("close_error", &self.close_error)
+            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -670,6 +684,11 @@ impl Port {
         if config.mtu < info.min_mtu || config.mtu > info.max_mtu {
             return Err(PortError::InvalidSettings("MTU is outside device limits").into());
         }
+        if config.mtu > u16::MAX - 14 {
+            return Err(
+                PortError::InvalidSettings("MTU exceeds Ethernet frame u16 limit").into(),
+            );
+        }
         let rx_offloads = config.offloads.rx_flags() & !RX_OFFLOAD_TIMESTAMP;
         if info.rx_offload_capa & rx_offloads != rx_offloads {
             return Err(PortError::InvalidSettings(
@@ -715,7 +734,12 @@ impl Port {
         {
             return Err(PortError::InvalidSettings("pool room cannot hold the frame").into());
         }
-        if u64::from(config.frame_pool.data_room_size) < headroom + frame {
+        // The largest UDP payload; FRAME_DATA_OFF + frame_room must fit data_room_size
+        // even when mtu < 28 (where frame_room saturates to 0).
+        let frame_room = (config.mtu + 14).saturating_sub(42);
+        if u64::from(config.frame_pool.data_room_size)
+            < u64::from(FRAME_DATA_OFF) + u64::from(frame_room)
+        {
             return Err(PortError::InvalidSettings("frame pool room cannot hold the frame").into());
         }
         let rx = PoolManager::new_production(config.rx_pool).map_err(|error| PortError::Pool {
@@ -726,8 +750,6 @@ impl Port {
             direction: "TX",
             error,
         })?;
-        // The largest UDP payload; `data_room_size` >= headroom + frame was checked above.
-        let frame_room = (config.mtu + 14).saturating_sub(42);
         let frame_pool =
             FramePool::new(config.frame_pool, frame_room).map_err(|error| PortError::Pool {
                 direction: "frame",
@@ -755,11 +777,7 @@ impl Port {
             queue_setup: QueueSetup::from(&config),
             reset: ManuallyDrop::new(Box::new(AtomicBool::new(false))),
             reset_registered: false,
-            ready: false,
-            stopped: false,
-            closed: false,
-            close_error: None,
-            released: false,
+            state: PortState::NotReady,
             cleanup_attempted: false,
         };
         if let Err(cause) = port.register_reset().and_then(|()| port.setup()) {
@@ -773,7 +791,7 @@ impl Port {
                 },
             });
         }
-        port.ready = true;
+        port.state = PortState::Ready;
         Ok(port)
     }
 
@@ -907,7 +925,7 @@ impl Port {
     /// Fails, leaving the Port not ready for cleanup, if a step fails or the negotiated
     /// descriptor counts change (the Stack sized its pools from them).
     pub(crate) fn recover(&mut self) -> Result<(), PortError> {
-        self.ready = false;
+        self.state = PortState::NotReady;
         check_owner(self.owner_lcore)?;
         // Cleared first: an event raised from here on asks for another recovery.
         self.reset.store(false, Ordering::Relaxed);
@@ -927,7 +945,7 @@ impl Port {
                 "device reset changed the negotiated descriptor counts",
             ));
         }
-        self.ready = true;
+        self.state = PortState::Ready;
         PORT_RESETS.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1009,6 +1027,15 @@ impl Port {
         self.rx_timestamp
     }
 
+    #[inline]
+    pub(crate) fn check_ready(&self) -> Result<(), PortError> {
+        if self.state == PortState::Ready {
+            Ok(())
+        } else {
+            Err(PortError::NotReady)
+        }
+    }
+
     pub(crate) fn port_id(&self) -> u16 {
         self.port_id
     }
@@ -1079,7 +1106,7 @@ impl Port {
         if let Some(mbuf) = self.tx.alloc_with_len(len) {
             return Some(unsafe { Packet::from_restricted(mbuf) });
         }
-        if !self.ready {
+        if self.state != PortState::Ready {
             return None;
         }
         // free_cnt 0: reclaim every completed descriptor.
@@ -1111,9 +1138,7 @@ impl Port {
     /// appending them in arrival order. Every other packet is released with
     /// standard DPDK free before any Rust owner exists and is counted.
     pub fn rx_burst(&mut self, staged: &mut VecDeque<Packet>) -> Result<RxBurst, PortError> {
-        if !self.ready {
-            return Err(PortError::NotReady);
-        }
+        self.check_ready()?;
         let count = (staged.capacity() - staged.len()).min(self.rx_scratch.len());
         if count == 0 {
             return Ok(RxBurst { accepted: 0, rejected: 0 });
@@ -1156,9 +1181,7 @@ impl Port {
     /// An empty `pending` returns 0 without calling the PMD: memif's copy-mode
     /// TX in DPDK 25.11.3 reads the first packet pointer even for an empty burst.
     pub fn tx_burst(&mut self, pending: &mut VecDeque<TxPacket>) -> Result<usize, PortError> {
-        if !self.ready {
-            return Err(PortError::NotReady);
-        }
+        self.check_ready()?;
         if pending.is_empty() {
             return Ok(0);
         }
@@ -1166,6 +1189,9 @@ impl Port {
         for (slot, packet) in self.tx_scratch[..count].iter_mut().zip(pending.iter()) {
             *slot = packet.as_ptr();
         }
+        // Clear the lookahead tail after short bursts so PMDs that prefetch
+        // `tx_pkts[i + 4]` (e.g. ENA) never dereference freed/recycled mbufs.
+        self.tx_scratch[count..count + TX_LOOKAHEAD].fill(null_mut());
         // `count` fits: it is at most the configured u16 `tx_burst`.
         let accepted =
             unsafe { eth_tx_burst(self.port_id, 0, self.tx_scratch.as_mut_ptr(), count as u16) };
@@ -1182,40 +1208,48 @@ impl Port {
     }
 
     fn cleanup(&mut self) -> Result<(), PortError> {
-        self.ready = false;
+        if self.state == PortState::Ready {
+            self.state = PortState::NotReady;
+        }
         check_owner(self.owner_lcore)?;
-        if self.released {
-            return Ok(());
-        }
-        if let Some(error) = self.close_error {
-            return Err(error);
-        }
-        if !self.closed {
-            if self.reset_registered {
-                let flag: *const AtomicBool = &**self.reset;
-                // SAFETY: the registration `register_reset` made with these arguments.
-                checked("rte_eth_dev_callback_unregister", unsafe {
-                    rte_eth_dev_callback_unregister(
-                        self.port_id,
-                        rte_eth_event_type_RTE_ETH_EVENT_INTR_RESET,
-                        Some(on_reset),
-                        flag.cast_mut().cast(),
-                    )
-                })?;
-                self.reset_registered = false;
-            }
-            if !self.stopped {
-                checked("rte_eth_dev_stop", unsafe { stop(self.port_id) })?;
-                self.stopped = true;
-            }
-            let _clock = clock_lock();
-            let result = unsafe { close(self.port_id) };
-            self.closed = unsafe { rte_eth_dev_is_valid_port(self.port_id) } == 0;
-            if let Err(error) = checked("rte_eth_dev_close", result) {
-                if self.closed {
-                    self.close_error = Some(error);
+        match self.state {
+            PortState::Released => return Ok(()),
+            PortState::CloseFailed(error) => return Err(error),
+            PortState::Closed => {}
+            PortState::Ready | PortState::NotReady | PortState::Stopped => {
+                if self.reset_registered {
+                    let flag: *const AtomicBool = &**self.reset;
+                    // SAFETY: the registration `register_reset` made with these arguments.
+                    checked("rte_eth_dev_callback_unregister", unsafe {
+                        rte_eth_dev_callback_unregister(
+                            self.port_id,
+                            rte_eth_event_type_RTE_ETH_EVENT_INTR_RESET,
+                            Some(on_reset),
+                            flag.cast_mut().cast(),
+                        )
+                    })?;
+                    self.reset_registered = false;
                 }
-                return Err(error);
+                if self.state != PortState::Stopped {
+                    checked("rte_eth_dev_stop", unsafe { stop(self.port_id) })?;
+                    self.state = PortState::Stopped;
+                }
+                let _clock = clock_lock();
+                let result = unsafe { close(self.port_id) };
+                let closed = unsafe { rte_eth_dev_is_valid_port(self.port_id) } == 0;
+                match checked("rte_eth_dev_close", result) {
+                    Ok(()) => {
+                        if closed {
+                            self.state = PortState::Closed;
+                        }
+                    }
+                    Err(error) => {
+                        if closed {
+                            self.state = PortState::CloseFailed(error);
+                        }
+                        return Err(error);
+                    }
+                }
             }
         }
         let (rx, tx, frame) = (
@@ -1226,7 +1260,7 @@ impl Port {
         if rx != 0 || tx != 0 || frame != 0 {
             return Err(PortError::OutstandingBuffers { rx, tx, frame });
         }
-        self.released = true;
+        self.state = PortState::Released;
         unsafe {
             ManuallyDrop::drop(&mut self.rx);
             ManuallyDrop::drop(&mut self.tx);
@@ -1244,7 +1278,7 @@ impl Drop for Port {
                 use std::io::Write;
                 let _ = writeln!(std::io::stderr(), "switch retained port backing: {error}");
             }
-        } else if !self.released {
+        } else if self.state != PortState::Released {
             use std::io::Write;
             let _ = writeln!(
                 std::io::stderr(),

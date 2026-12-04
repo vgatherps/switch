@@ -227,6 +227,34 @@ impl MessageEncrypter for Tls13MessageEncrypter {
         ))
     }
 
+    fn encrypt_in_place(
+        &mut self,
+        typ: ContentType,
+        buf: &mut [u8],
+        plain_len: usize,
+        seq: u64,
+    ) -> Result<usize, Error> {
+        let total_len = self.encrypted_payload_len(plain_len);
+        let wire_len = 5 + total_len;
+        if buf.len() < wire_len || total_len > usize::from(u16::MAX) {
+            return Err(Error::EncryptError);
+        }
+
+        buf[5 + plain_len] = typ.into();
+
+        let nonce = aead::Nonce::assume_unique_for_key(Nonce::new(&self.iv, seq).0);
+        let aad_bytes = make_tls13_aad(total_len);
+        let aad = aead::Aad::from(aad_bytes);
+        let tag = self
+            .enc_key
+            .seal_in_place_separate_tag(nonce, aad, &mut buf[5..5 + plain_len + 1])
+            .map_err(|_| Error::EncryptError)?;
+
+        buf[5 + plain_len + 1..wire_len].copy_from_slice(tag.as_ref());
+        buf[..5].copy_from_slice(&aad_bytes);
+        Ok(wire_len)
+    }
+
     fn encrypted_payload_len(&self, payload_len: usize) -> usize {
         payload_len + 1 + self.enc_key.algorithm().tag_len()
     }

@@ -154,6 +154,40 @@ pub trait MessageEncrypter: Send + Sync {
         seq: u64,
     ) -> Result<OutboundOpaqueMessage, Error>;
 
+    /// Encrypt `plain_len` bytes already placed at `buf[5..5 + plain_len]` in place,
+    /// writing the 5-byte TLS record header at `buf[0..5]` and ciphertext+tag at
+    /// `buf[5..5 + encrypted_payload_len(plain_len)]`.
+    ///
+    /// Returns the total wire bytes written (`5 + encrypted_payload_len(plain_len)`).
+    fn encrypt_in_place(
+        &mut self,
+        typ: ContentType,
+        buf: &mut [u8],
+        plain_len: usize,
+        seq: u64,
+    ) -> Result<usize, Error> {
+        let input_end = 5usize.saturating_add(plain_len);
+        let wire_len = 5usize.saturating_add(self.encrypted_payload_len(plain_len));
+        if buf.len() < wire_len || buf.len() < input_end {
+            return Err(Error::EncryptError);
+        }
+        let enc = self.encrypt(
+            OutboundPlainMessage {
+                typ,
+                version: ProtocolVersion::TLSv1_2,
+                payload: OutboundChunks::Single(&buf[5..input_end]),
+            },
+            seq,
+        )?;
+        let encoded = enc.encode();
+        let encoded_len = encoded.len();
+        if buf.len() < encoded_len {
+            return Err(Error::EncryptError);
+        }
+        buf[..encoded_len].copy_from_slice(&encoded);
+        Ok(encoded_len)
+    }
+
     /// Return the length of the ciphertext that results from encrypting plaintext of
     /// length `payload_len`
     fn encrypted_payload_len(&self, payload_len: usize) -> usize;

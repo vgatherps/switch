@@ -148,7 +148,7 @@ impl Wss {
         self.frame_starts.push(self.framed);
         self.framed += len;
         self.frame_bytes.push(data.as_ptr_range());
-        self.rx.push(VecFrame { data, stamp });
+        self.rx.push(VecFrame::new(data, stamp));
     }
 
     /// Pushes `to_client` in frames of `frame_len`, reading every message.
@@ -391,4 +391,111 @@ fn small_max_fragment_size_keeps_each_seal_one_record() {
     w.client_send(Kind::Binary, &message(4, 1384));
     assert!(records(&w.wire.sent.borrow()).iter().all(|r| r.len() <= 5 + 251 + 17));
     assert_eq!(w.server_read(), [TMessage::Binary(message(4, 1384).into())]);
+}
+
+/// Over TLS 1.3 (`wss://`) backed by `OwnedFrame`s, `Session::recv_owned` returns a `'static`
+/// zero-copy `Payload::Frame` message that can be passed straight back to `Session::send`
+/// without `recv_with_sender` (and with multiple coalesced WS messages in one TLS record).
+#[test]
+#[cfg_attr(miri, ignore)]
+fn wss_recv_owned_echo_without_recv_with_sender() {
+    use core::cell::Cell;
+    use core::ptr::{NonNull, addr_of_mut};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use crate::session::{Input, InputEnd, Session};
+    use switch_frame::OwnedFrame;
+
+    #[repr(C)]
+    struct HeapBuf {
+        refs: u16,
+        data: [u8; 4096],
+        releases: Rc<Cell<usize>>,
+    }
+    unsafe extern "C" fn release(rc: NonNull<u16>, _: *mut ()) {
+        let b = unsafe { Box::from_raw(rc.as_ptr().cast::<HeapBuf>()) };
+        b.releases.set(b.releases.get() + 1);
+    }
+
+    fn make_frame(bytes: &[u8], releases: &Rc<Cell<usize>>) -> OwnedFrame {
+        let mut buf = Box::new(HeapBuf { refs: 1, data: [0; 4096], releases: releases.clone() });
+        buf.data[..bytes.len()].copy_from_slice(bytes);
+        let ptr = Box::into_raw(buf);
+        unsafe {
+            let rc = NonNull::new_unchecked(addr_of_mut!((*ptr).refs));
+            let data_off = (core::mem::offset_of!(HeapBuf, data) - core::mem::offset_of!(HeapBuf, refs)) as u32;
+            OwnedFrame::from_raw_parts(
+                rc,
+                data_off,
+                u32::try_from(bytes.len()).unwrap(),
+                release,
+                core::ptr::null_mut(),
+            )
+        }
+    }
+
+    struct QueueInput(VecDeque<OwnedFrame>);
+    impl Input for QueueInput {
+        type Frame = OwnedFrame;
+        async fn recv(&mut self) -> Result<OwnedFrame, InputEnd> {
+            self.0.pop_front().ok_or(InputEnd::Fin)
+        }
+    }
+
+    let Peer { tx, wire, mut server } = connect();
+    server.set_buffer_limit(None);
+    let mut server_ws = WebSocket::from_raw_socket(ServerIo(server), TRole::Server, None);
+    let releases = Rc::new(Cell::new(0));
+    let mut queue = VecDeque::new();
+
+    // Flush initial server session tickets as first frame.
+    let mut tickets = Vec::new();
+    while server_ws.get_mut().0.wants_write() {
+        server_ws.get_mut().0.write_tls(&mut tickets).unwrap();
+    }
+    queue.push_back(make_frame(&tickets, &releases));
+
+    // Server sends two messages; flush them inside a single TLS record / OwnedFrame.
+    server_ws.write(TMessage::Text("hello wss €".into())).unwrap();
+    server_ws.write(TMessage::Binary(b"bin-payload".to_vec().into())).unwrap();
+    server_ws.flush().unwrap();
+    let mut record = Vec::new();
+    while server_ws.get_mut().0.wants_write() {
+        server_ws.get_mut().0.write_tls(&mut record).unwrap();
+    }
+    // Both messages landed in one TLS record inside one OwnedFrame.
+    assert_eq!(records(&record).len(), 1);
+    queue.push_back(make_frame(&record, &releases));
+
+    let cfg = Config::new(Role::Client, Limits::default());
+    let mut session = Session::new(WsRx::new(TlsRx::new(), cfg), TxCore::new(tx, &cfg), QueueInput(queue));
+
+    // Receive both owned messages and echo each directly via `session.send` while holding them.
+    let m1 = ready(session.recv_owned()).unwrap().expect("first message");
+    assert_eq!(m1.text(), Some("hello wss €"));
+    assert!(matches!(m1.payload(), crate::Payload::Frame(_)));
+    ready(session.send(m1.kind(), m1.bytes())).unwrap();
+
+    let m2 = ready(session.recv_owned()).unwrap().expect("second message");
+    assert_eq!(m2.bytes(), b"bin-payload");
+    assert!(matches!(m2.payload(), crate::Payload::Frame(_)));
+    ready(session.send_binary(m2.bytes())).unwrap();
+
+    // Tickets frame released (1), data record frame still pinned by m1 + m2.
+    assert_eq!(releases.get(), 1);
+    drop(m1);
+    assert_eq!(releases.get(), 1);
+    drop(m2);
+    assert_eq!(releases.get(), 2);
+
+    // Server decrypts and reads both echoed messages!
+    let sent = wire.sent.take();
+    let mut tls = &sent[..];
+    while !tls.is_empty() {
+        server_ws.get_mut().0.read_tls(&mut tls).unwrap();
+        server_ws.get_mut().0.process_new_packets().unwrap();
+    }
+    assert_eq!(server_ws.read().unwrap(), TMessage::Text("hello wss €".into()));
+    assert_eq!(server_ws.read().unwrap(), TMessage::Binary(b"bin-payload".to_vec().into()));
 }

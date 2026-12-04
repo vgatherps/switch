@@ -415,10 +415,7 @@ fn sealing_while_a_handshake_message_is_half_received() {
     let cut = tickets[0].end;
 
     let mut rx = TlsRx::<VecFrame, TestTx>::new();
-    let first = VecFrame {
-        data: stream.bytes[..cut].to_vec(),
-        stamp: 0,
-    };
+    let first = VecFrame::new(stream.bytes[..cut].to_vec(), 0);
     rx.push(first);
     assert!(rx.chunk(&mut peer.tx).unwrap().is_none());
 
@@ -426,10 +423,7 @@ fn sealing_while_a_handshake_message_is_half_received() {
     assert_eq!(peer.deliver().unwrap(), b"mid");
     assert!(!peer.tx.has_pending());
 
-    let rest = VecFrame {
-        data: stream.bytes[cut..].to_vec(),
-        stamp: 1,
-    };
+    let rest = VecFrame::new(stream.bytes[cut..].to_vec(), 1);
     rx.push(rest);
     let chunk = rx.chunk(&mut peer.tx).unwrap().unwrap();
     assert_eq!(chunk.bytes, b"after the ticket");
@@ -461,3 +455,113 @@ fn default_fragment_limit_caps_the_room_at_one_record() {
     std::io::Read::read_exact(&mut peer.server.reader(), &mut got).unwrap();
     assert_eq!(got, payload);
 }
+
+/// `WriteTraffic::encrypt_in_place` with `plain_len > max_frag` (both with and without a queued
+/// KeyUpdate) reports the exact multi-fragment wire size when `outgoing_tls` is undersized —
+/// whether `outgoing_tls.len() < 5 + plain_len` or `5 + plain_len <= outgoing_tls.len() < required`
+/// — and encrypts all fragments cleanly once given a buffer of `required_size`.
+#[test]
+fn encrypt_in_place_multi_fragment_required_size() {
+    use rustls::unbuffered::{ConnectionState, EncryptError, UnbufferedStatus};
+    use rustls::ServerConnection;
+    use std::io::Read as _;
+
+    let (client_config, server_config) = configs(default_provider(), None);
+    let mut client =
+        UnbufferedClientConnection::new(client_config, ServerName::try_from(HOST).unwrap())
+            .unwrap();
+    let mut server = ServerConnection::new(server_config).unwrap();
+    let mut to_client = Vec::new();
+    loop {
+        let UnbufferedStatus { discard, state } = client.process_tls_records(&mut to_client);
+        let done = match state.unwrap() {
+            ConnectionState::EncodeTlsData(mut data) => {
+                let mut buf = vec![0; 1 << 15];
+                let len = data.encode(&mut buf).unwrap();
+                let mut tls = &buf[..len];
+                while !tls.is_empty() {
+                    server.read_tls(&mut tls).unwrap();
+                }
+                false
+            }
+            ConnectionState::TransmitTlsData(data) => {
+                data.done();
+                server.process_new_packets().unwrap();
+                false
+            }
+            ConnectionState::BlockedHandshake => {
+                while server.wants_write() {
+                    server.write_tls(&mut to_client).unwrap();
+                }
+                false
+            }
+            ConnectionState::WriteTraffic(_) => true,
+            other => panic!("unexpected state {other:?}"),
+        };
+        to_client.drain(..discard);
+        if done {
+            break;
+        }
+    }
+
+    // Queue a peer-requested KeyUpdate on the client so `queued_key_update_message` is populated.
+    server.refresh_traffic_keys().unwrap();
+    while server.wants_write() {
+        server.write_tls(&mut to_client).unwrap();
+    }
+    while !to_client.is_empty() {
+        let UnbufferedStatus { discard, state } = client.process_tls_records(&mut to_client);
+        match state.unwrap() {
+            ConnectionState::ReadTraffic(_) | ConnectionState::WriteTraffic(_) => {}
+            other => panic!("unexpected post-handshake state {other:?}"),
+        }
+        to_client.drain(..discard);
+    }
+
+    // 2 full 16 KiB fragments + 10 B remainder = 3 TLS records, plus 1 queued KeyUpdate record.
+    let plain_len = 2 * (1 << 14) + 10;
+    let expected_wire = KEY_UPDATE + 3 * RECORD + plain_len;
+    let payload = message(9, plain_len);
+
+    let UnbufferedStatus { state, .. } = client.process_tls_records(&mut []);
+    let ConnectionState::WriteTraffic(mut wt) = state.unwrap() else {
+        panic!("expected WriteTraffic");
+    };
+
+    // Case 1: buffer smaller than 5 + plain_len (cannot even hold the plaintext slice).
+    let mut tiny = vec![0u8; 16];
+    match wt.encrypt_in_place(&mut tiny, plain_len) {
+        Err(EncryptError::InsufficientSize(e)) => assert_eq!(e.required_size, expected_wire),
+        other => panic!("expected InsufficientSize({expected_wire}), got {other:?}"),
+    }
+
+    // Case 2: extreme plain_len does not overflow.
+    match wt.encrypt_in_place(&mut tiny, usize::MAX) {
+        Err(EncryptError::InsufficientSize(e)) => assert_eq!(e.required_size, usize::MAX),
+        other => panic!("expected saturating InsufficientSize, got {other:?}"),
+    }
+
+    // Case 3: buffer >= 5 + plain_len but 1 B short of the exact wire length.
+    let mut almost = vec![0u8; expected_wire - 1];
+    almost[5..5 + plain_len].copy_from_slice(&payload);
+    match wt.encrypt_in_place(&mut almost, plain_len) {
+        Err(EncryptError::InsufficientSize(e)) => assert_eq!(e.required_size, expected_wire),
+        other => panic!("expected InsufficientSize({expected_wire}), got {other:?}"),
+    }
+
+    // Case 4: exact required_size succeeds and the server decrypts the full plaintext.
+    let mut exact = vec![0u8; expected_wire];
+    exact[5..5 + plain_len].copy_from_slice(&payload);
+    let written = wt.encrypt_in_place(&mut exact, plain_len).unwrap();
+    assert_eq!(written, expected_wire);
+
+    let mut tls = &exact[..written];
+    while !tls.is_empty() {
+        server.read_tls(&mut tls).unwrap();
+        server.process_new_packets().unwrap();
+    }
+    let mut got = vec![0u8; plain_len];
+    server.reader().read_exact(&mut got).unwrap();
+    assert_eq!(got, payload);
+}
+

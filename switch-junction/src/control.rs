@@ -106,7 +106,8 @@
 //! - sends an operation other than an open with a generation that is not the slot's last opened one;
 //! - sends `ShutdownTcp` or `AbortTcp` for a UDP socket;
 //! - commits a send record that is malformed, names a slot at or above `max_sockets`, a slot
-//!   never opened, a later generation than the slot's last open, or a socket of the other kind.
+//!   never opened, a later generation than the slot's last open, or a socket of the other kind;
+//! - overflows a TCP socket's host send backlog beyond `max(4 MiB, 2 * tx_capacity)`.
 //!
 //! A send record for an earlier generation of a slot is dropped. An operation or send record
 //! whose socket the daemon already removed (rejected, or freed after a close) is ignored.
@@ -330,7 +331,8 @@ pub enum EndReason {
     /// The session's send stream had a gap the daemon could not fill: a record was committed
     /// with a sequence number ahead of one that never arrived.
     Kicked = 1,
-    /// The client broke a rule of the protocol (see the module documentation).
+    /// The client broke a rule of the protocol (see the module documentation), including
+    /// exceeding a TCP socket's host send backlog cap of `max(4 MiB, 2 * tx_capacity)`.
     ProtocolError = 2,
     /// The daemon is stopping.
     HostShutdown = 3,

@@ -218,3 +218,69 @@ fn graceful_finish_limits_retries_and_frees_silent_backlogged_socket() {
         f.close();
     });
 }
+
+#[switch_test_support::pinned_test]
+fn iteration_advancing_across_rto_does_not_retransmit_and_rejects_backwards_time() {
+    with_eal(|eal| {
+        let mut f = Fixture::new(eal, ["jrrtoa", "jrrtob"], 1, 0, 64);
+        let mut client = f.client(1);
+        let mut events = Vec::new();
+        let (id, peer) = connect(&mut f, &mut client, &mut events, LOCAL_PORT);
+
+        // Settle any trailing handshake ACK so the wire is quiet before our send.
+        f.round(&mut client, &mut events);
+        assert_eq!(f.to_peer.forward(), 0);
+        assert_eq!(f.to_net.forward(), 0);
+
+        // Queue TX and advance `now` across an RTO gap in a single iteration.
+        // `stack.receive(now)` must advance `stack.now` before egress runs so the new
+        // segment is sent once at fresh `now` with zero same-iteration retransmission.
+        client.send_tcp(id, b"after rto gap").unwrap();
+        f.now += Duration::from_secs(5);
+        let turn = f.network.iteration(f.now).unwrap();
+        assert_eq!(turn.tx_accepted, 1, "spurious same-iteration retransmission");
+        assert_eq!(f.to_peer.forward(), 1, "expected exactly one segment on wire");
+        f.peer.turn(f.now, switch_test_kit::pair::BUDGET).unwrap();
+        let frame = f.peer.tcp_mut(&peer).recv().unwrap().unwrap();
+        assert_eq!(frame.payload(), b"after rto gap");
+        drop(frame);
+        // Deliver peer's ACK so the connection returns to idle.
+        f.to_net.forward();
+        f.network.iteration(f.now).unwrap();
+        assert_eq!(f.to_peer.forward(), 0);
+
+        // Queue TX and call iteration() with backwards time: must return exact
+        // TimeWentBackwards without transmitting or draining the queued FIFO send.
+        client.send_tcp(id, b"after backwards").unwrap();
+        let earlier = f.now - Duration::from_millis(1);
+        let err = f.network.iteration(earlier).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                dpdk_smoltcp::StackError::TimeWentBackwards { last, now }
+                    if last == f.now && now == earlier
+            ),
+            "expected TimeWentBackwards {{ last: {:?}, now: {:?} }}, got {err:?}",
+            f.now,
+            earlier
+        );
+        assert_eq!(
+            f.to_peer.forward(),
+            0,
+            "backwards-time iteration transmitted queued TX"
+        );
+
+        // Next valid iteration transmits the preserved FIFO send cleanly.
+        let turn = f.network.iteration(f.now).unwrap();
+        assert_eq!(turn.tx_accepted, 1);
+        assert_eq!(f.to_peer.forward(), 1);
+        f.peer.turn(f.now, switch_test_kit::pair::BUDGET).unwrap();
+        let frame = f.peer.tcp_mut(&peer).recv().unwrap().unwrap();
+        assert_eq!(frame.payload(), b"after backwards");
+        drop(frame);
+
+        f.peer.remove_tcp(peer);
+        drop(client);
+        f.close();
+    });
+}

@@ -490,3 +490,79 @@ fn result_returning_tasks_in_both_forms() {
         ]
     );
 }
+
+#[test]
+fn try_recv_takes_ready_value_or_canceled_outside_a_task() {
+    let (sender, mut receiver) = oneshot::channel::<u32>();
+    assert_eq!(receiver.try_recv(), None);
+    sender.send(19).unwrap();
+    assert_eq!(receiver.try_recv(), Some(Ok(19)));
+    assert_eq!(receiver.try_recv(), Some(Err(Canceled)));
+
+    let (sender, mut canceled) = oneshot::channel::<u32>();
+    assert_eq!(canceled.try_recv(), None);
+    drop(sender);
+    assert_eq!(canceled.try_recv(), Some(Err(Canceled)));
+}
+
+#[test]
+fn try_take_polls_outside_a_task_until_ready_and_consumes_once() {
+    let mut runtime = Runtime::new(0);
+    let spawner = runtime.spawner();
+    let drops = Rc::new(Cell::new(0));
+    let (open, gate) = oneshot::channel();
+    let mut handle = spawner
+        .spawn_join(gated(gate, Counted(drops.clone())))
+        .unwrap();
+
+    // Calling try_take outside a switch task while running returns None without panicking.
+    assert!(handle.try_take().is_none());
+    runtime.poll(0).unwrap();
+    assert!(handle.try_take().is_none());
+
+    open.send(()).unwrap();
+    runtime.poll(0).unwrap();
+    assert_eq!(drops.get(), 0);
+
+    let taken = handle.try_take().expect("task completed").expect("ok");
+    assert_eq!(drops.get(), 0);
+    // A second try_take sees the result already consumed.
+    assert!(matches!(handle.try_take(), Some(Err(Canceled))));
+    drop(handle);
+    assert_eq!(drops.get(), 0);
+    drop(taken);
+    assert_eq!(drops.get(), 1);
+}
+
+#[test]
+fn try_take_reports_canceled_on_shutdown_drop_and_panic() {
+    // Runtime shutdown before task completion.
+    let mut runtime = Runtime::new(0);
+    let (_open, gate) = oneshot::channel();
+    let mut handle = runtime.spawner().spawn_join(gated(gate, 1u32)).unwrap();
+    runtime.poll(0).unwrap();
+    assert_eq!(handle.try_take(), None);
+    runtime.shutdown();
+    assert_eq!(handle.try_take(), Some(Err(Canceled)));
+
+    // Runtime dropped before task completion.
+    let runtime = Runtime::new(0);
+    let (_open, gate) = oneshot::channel();
+    let mut handle = runtime.spawner().spawn_join(gated(gate, 2u32)).unwrap();
+    assert_eq!(handle.try_take(), None);
+    drop(runtime);
+    assert_eq!(handle.try_take(), Some(Err(Canceled)));
+
+    // Task panics during poll.
+    let mut runtime = Runtime::new(0);
+    let drops = Rc::new(Cell::new(0));
+    let mut handle = runtime
+        .spawner()
+        .spawn_join(panics(Counted(drops.clone())))
+        .unwrap();
+    assert_eq!(handle.try_take(), None);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.poll(0))).is_err());
+    assert_eq!(handle.try_take(), Some(Err(Canceled)));
+    runtime.shutdown();
+    assert_eq!(drops.get(), 1);
+}

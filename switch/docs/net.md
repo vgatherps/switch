@@ -3,7 +3,7 @@ TCP and UDP sockets for tasks, and the loop that moves their packets.
 The loop owns a [`Net`] and calls [`round`] on it to receive packets, run tasks and send what they queued. Tasks hold a [`NetHandle`], which opens sockets and hands out the frames they send.
 
 - [`Net`]: the network as the loop sees it. Made with [`Net::new`] from an opened card, or [`Net::remote`] from a session with the sharing daemon.
-- [`round`]: one trip through the loop.
+- [`round`] and [`Clock`]: one trip through the loop, and the monotonic clock that produces matching stack `Instant`s and nanosecond ticks.
 - [`NetHandle`]: `tcp_connect`, `tcp_listen`, `udp_bind` and `tx_frame`, for tasks.
 - [`TcpListener`]: a listening TCP port; `accept` returns its connections.
 - [`TcpStream`], with its halves [`TcpRx`] and [`TcpTx`]: an open TCP connection.
@@ -17,11 +17,21 @@ use switch::net::{Error, NetHandle, TcpTx};
 
 /// Sends `line`, which must fit in one frame, on an open connection.
 async fn send_line(handle: &NetHandle, tx: &mut TcpTx, line: &[u8]) -> Result<(), Error> {
+    tx.room(line.len()).await?;
     let mut frame = handle.tx_frame().await;
     frame.as_mut()[..line.len()].copy_from_slice(line);
     frame.truncate(line.len());
-    tx.room(line.len()).await?;
-    tx.try_send(frame.freeze()).map_err(|(_frame, error)| error)
+    let mut frame = frame.freeze();
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => return Ok(()),
+            Err((returned, Error::Full)) => {
+                frame = returned;
+                tx.room(frame.len()).await?;
+            }
+            Err((_returned, error)) => return Err(error),
+        }
+    }
 }
 ```
 
