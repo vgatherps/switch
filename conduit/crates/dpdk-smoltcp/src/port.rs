@@ -1017,6 +1017,11 @@ impl Port {
         self.rx_timestamp
     }
 
+    #[inline]
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready
+    }
+
     pub(crate) fn port_id(&self) -> u16 {
         self.port_id
     }

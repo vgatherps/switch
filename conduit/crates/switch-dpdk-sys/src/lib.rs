@@ -353,8 +353,14 @@ pub unsafe fn alloc_raw_fast(
 
 /// Pop an mbuf directly from `cache` and reset its hot metadata fields once.
 ///
+/// Only the hot TX/packet-framing metadata fields (`next`, `data_off`,
+/// `data_len`, `pkt_len`, `nb_segs`, `ol_flags`, `tx_offload`) are reset;
+/// non-hot RX metadata fields (`port`, `packet_type`, `vlan_tci`,
+/// `vlan_tci_outer`) are left uncleared and must not be assumed zeroed.
+///
 /// # Safety
-/// Same as [`alloc_raw_fast`].
+/// Same as [`alloc_raw_fast`], and every mbuf in `mp` must have
+/// `buf_len >= RTE_PKTMBUF_HEADROOM`.
 #[inline(always)]
 pub unsafe fn alloc_fast(
     mp: *mut rte_mempool,
