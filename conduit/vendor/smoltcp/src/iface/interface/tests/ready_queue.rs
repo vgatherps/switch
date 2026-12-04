@@ -1319,7 +1319,7 @@ fn unqueued_future_deadline_stays_on_wheel_after_device_refusal() {
 }
 
 #[test]
-fn queued_future_deadline_stays_exact_after_device_refusal() {
+fn queued_future_deadline_rounds_to_wheel_tick_after_device_refusal() {
     let (mut iface, mut sockets, mut device) = setup_eth();
     let a = establish(&mut iface, &mut sockets, &mut device, 1234).0;
     let (b, seq) = establish(&mut iface, &mut sockets, &mut device, 1235);

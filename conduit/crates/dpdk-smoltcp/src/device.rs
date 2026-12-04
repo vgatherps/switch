@@ -57,7 +57,11 @@ impl Device {
     #[inline]
     pub(crate) fn flush(&mut self) -> Result<usize, PortError> {
         if self.tx.is_empty() {
-            return Ok(0);
+            return if self.port.is_ready() {
+                Ok(0)
+            } else {
+                Err(PortError::NotReady)
+            };
         }
         if self.port.tx_tcp_checksum() || self.port.tx_udp_checksum() {
             return self.prepare_and_offer();
