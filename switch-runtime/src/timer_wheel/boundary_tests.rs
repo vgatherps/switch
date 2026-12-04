@@ -211,3 +211,51 @@ fn empty_max_jump_has_no_bucket_to_process() {
     assert!(wheel.levels.iter().flatten().all(ListHead::is_empty));
     assert!(expired.is_empty());
 }
+
+#[test]
+fn advancing_ns_polls_with_zero_and_distant_timer_stay_on_fast_path() {
+    // 0 timers: next_boundary is u64::MAX, advancing nanosecond ticks never enters slow path.
+    let mut empty = TimerWheel::new(1_000_000_000);
+    let mut none: Vec<Entry> = Vec::new();
+    let mut expired = Vec::new();
+    assert_eq!(empty.active_levels, 0);
+    assert_eq!(empty.next_boundary, u64::MAX);
+    for step in 1..=100_000u64 {
+        let now = 1_000_000_000 + step;
+        empty.advance_to(&mut none, now, &mut expired);
+        assert_eq!(empty.current_tick(), now);
+    }
+    assert!(expired.is_empty());
+    assert_eq!(empty.active_levels, 0);
+    assert_eq!(empty.next_boundary, u64::MAX);
+
+    // 1 distant timer (10 s ahead in ns): nanosecond advances before next_boundary leave the
+    // timer untouched in its original bucket without cascading, then fire exactly at deadline.
+    let start = 1_000_000_000u64;
+    let deadline = start + 10_000_000_000;
+    let mut entries = super::benchmark_workloads::entries([deadline]);
+    let mut wheel = TimerWheel::new(start);
+    wheel.insert(&mut entries, 0);
+    let initial_pos = entries[0].wheel_position();
+    let initial_boundary = wheel.next_boundary;
+    let initial_active = wheel.active_levels;
+    assert!(initial_boundary > start + 100_000);
+    assert!(initial_boundary <= deadline);
+    for step in 1..=100_000u64 {
+        wheel.advance_to(&mut entries, start + step, &mut expired);
+    }
+    assert!(expired.is_empty());
+    assert_eq!(wheel.current_tick(), start + 100_000);
+    assert_eq!(entries[0].wheel_position(), initial_pos);
+    assert_eq!(wheel.next_boundary, initial_boundary);
+    assert_eq!(wheel.active_levels, initial_active);
+
+    wheel.advance_to(&mut entries, deadline - 1, &mut expired);
+    assert!(expired.is_empty());
+    assert_eq!(wheel.next_boundary, deadline);
+
+    wheel.advance_to(&mut entries, deadline, &mut expired);
+    assert_eq!(expired, [0]);
+    assert_eq!(wheel.active_levels, 0);
+    assert_eq!(wheel.next_boundary, u64::MAX);
+}

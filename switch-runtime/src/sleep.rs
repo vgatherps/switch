@@ -64,6 +64,8 @@ pub struct Sleep {
     result: Option<Result<(), SleepError>>,
 }
 
+const _: () = assert!(std::mem::size_of::<Sleep>() == 24);
+
 impl Sleep {
     pub(crate) fn new(deadline: u64, control: Rc<Control>) -> Self {
         Self {
@@ -107,7 +109,7 @@ impl Future for Sleep {
             if task.is_null() || !crate::waker::is_task_waker(cx.waker(), task) {
                 return this.complete(Err(SleepError::WrongRuntime));
             }
-            if let Some(token) = this.token
+            if let Some(ref token) = this.token
                 && (*root).timers.refresh(token, task)
             {
                 return Poll::Pending;

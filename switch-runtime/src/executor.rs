@@ -58,8 +58,9 @@ pub struct Executor {
     deferred: Vec<*const TaskHeader>,
     /// Number of live tasks.
     task_count: usize,
-    /// One pool per task function this executor has spawned.
-    pools: Vec<*mut RuntimePool>,
+    /// One pool per task function this executor has spawned; key stored inline to avoid
+    /// pointer-chasing each pool on spawn lookup.
+    pools: Vec<(TypeId, *mut RuntimePool)>,
     /// Spawns between slot reservation and commit (user factory code runs between).
     spawning: usize,
     active: bool,
@@ -139,13 +140,12 @@ impl Executor {
             let pool = match (*this)
                 .pools
                 .iter()
-                .copied()
-                .find(|&pool| RuntimePool::key(pool) == key)
+                .find_map(|&(pool_key, pool)| (pool_key == key).then_some(pool))
             {
                 Some(pool) => pool,
                 None => {
-                    let pool = RuntimePool::new(this, key);
-                    (*this).pools.push(pool);
+                    let pool = RuntimePool::new(this);
+                    (*this).pools.push((key, pool));
                     pool
                 }
             };
@@ -165,8 +165,7 @@ impl Executor {
     #[inline]
     pub(crate) unsafe fn wake(header: *const TaskHeader) {
         unsafe {
-            let flags = TaskHeader::flags(header);
-            let current = flags.get();
+            let current = TaskHeader::get_flags(header);
             if current & (LIVE | QUEUED | DEFERRED) != LIVE {
                 // Laid out off the fresh-wake path.
                 unlikely();
@@ -180,7 +179,7 @@ impl Executor {
             // A Panicked or Closing executor still takes the wake: its queues are
             // never polled again and are freed with it.
             let this = Meta::executor(TaskHeader::meta(header));
-            flags.set(current | QUEUED);
+            TaskHeader::set_flags(header, current | QUEUED);
             (*this).incoming.push(header);
         }
     }
@@ -203,8 +202,7 @@ impl Executor {
                 return;
             };
             deferred.remove(position);
-            let flags = TaskHeader::flags(header);
-            flags.set(flags.get() & !DEFERRED);
+            TaskHeader::set_flags(header, TaskHeader::get_flags(header) & !DEFERRED);
             (*this).incoming.push(header);
         }
     }
@@ -217,14 +215,13 @@ impl Executor {
     #[inline]
     pub(crate) unsafe fn wake_deferred(header: *const TaskHeader) {
         unsafe {
-            let flags = TaskHeader::flags(header);
-            let current = flags.get();
+            let current = TaskHeader::get_flags(header);
             if current & (LIVE | QUEUED) != LIVE {
                 return;
             }
             // Alive, and any lifecycle takes the wake, as in `wake`.
             let this = Meta::executor(TaskHeader::meta(header));
-            flags.set(current | QUEUED | DEFERRED);
+            TaskHeader::set_flags(header, current | QUEUED | DEFERRED);
             (*this).deferred.push(header);
         }
     }
@@ -244,12 +241,18 @@ impl Executor {
         }
     }
 
-    /// Stable owner-thread pointer to a live executor; rejects before mutation.
+    /// Stable owner-thread pointer to a live executor; rejects reentrancy before mutation.
+    #[inline]
     pub(crate) unsafe fn check_turn(this: *mut Self) {
         unsafe {
             assert!(!(*this).active, "executor reentrancy");
-            assert!((*this).lifecycle == Lifecycle::Open, "executor unavailable");
         }
+    }
+
+    /// Whether any task is queued to poll. Stable owner-thread pointer.
+    #[inline]
+    pub(crate) unsafe fn has_ready(this: *mut Self) -> bool {
+        unsafe { !(*this).run_queue.is_empty() || !(*this).incoming.is_empty() }
     }
 
     /// Caller checked inactive state and the operation's lifecycle preconditions.
@@ -307,9 +310,8 @@ impl Executor {
                 // Wakes and spawns go to `incoming`, never to this Vec; still, no
                 // buffer pointer spans user code.
                 let header = *(*this).run_queue.as_ptr().add(index);
-                let flags = TaskHeader::flags(header);
-                let current = flags.get() & !(QUEUED | DEFERRED);
-                flags.set(current);
+                let current = TaskHeader::get_flags(header) & !(QUEUED | DEFERRED);
+                TaskHeader::set_flags(header, current);
                 if current & LIVE == 0 {
                     RuntimePool::release(header);
                     continue;
@@ -342,8 +344,7 @@ impl Executor {
             Self::terminal(this, header);
             // A self-wake during the final poll keeps the slot until its entry drains.
             let _slot = SlotGuard { header };
-            let flags = TaskHeader::flags(header);
-            flags.set(flags.get() | DROP_STARTED);
+            TaskHeader::set_flags(header, TaskHeader::get_flags(header) | DROP_STARTED);
             Meta::drop_fn(TaskHeader::meta(header))(header);
         }
     }
@@ -351,10 +352,9 @@ impl Executor {
     #[inline]
     unsafe fn terminal(this: *mut Self, header: *const TaskHeader) {
         unsafe {
-            let flags = TaskHeader::flags(header);
-            let current = flags.get();
+            let current = TaskHeader::get_flags(header);
             if current & LIVE != 0 {
-                flags.set(current & !LIVE);
+                TaskHeader::set_flags(header, current & !LIVE);
                 (*this).task_count -= 1;
             }
         }
@@ -378,27 +378,28 @@ impl Executor {
             (*this).deferred.clear();
             // No spawn succeeds while Closing, and no reservation is open.
             for header in Self::slots(this) {
-                if TaskHeader::flags(header).get() & TAKEN != 0 {
+                if TaskHeader::get_flags(header) & TAKEN != 0 {
                     Self::terminal(this, header);
-                    let flags = TaskHeader::flags(header);
-                    flags.set(flags.get() & !(QUEUED | DEFERRED));
+                    TaskHeader::set_flags(
+                        header,
+                        TaskHeader::get_flags(header) & !(QUEUED | DEFERRED),
+                    );
                 }
             }
             for header in Self::slots(this) {
-                let flags = TaskHeader::flags(header);
-                let current = flags.get();
+                let current = TaskHeader::get_flags(header);
                 if current & TAKEN == 0 {
                     continue;
                 }
                 let _slot = SlotGuard { header };
                 if current & DROP_STARTED == 0 {
-                    flags.set(current | DROP_STARTED);
+                    TaskHeader::set_flags(header, current | DROP_STARTED);
                     Meta::drop_fn(TaskHeader::meta(header))(header);
                 }
             }
             // Every slot's flags are now clear, so wakes of the leaked blocks
             // stop at the flags check and never read the freed executor or pool.
-            for pool in std::mem::take(&mut (*this).pools) {
+            for (_, pool) in std::mem::take(&mut (*this).pools) {
                 RuntimePool::free(pool);
             }
             turn.finish();
@@ -409,7 +410,7 @@ impl Executor {
     unsafe fn slots(this: *mut Self) -> impl Iterator<Item = *const TaskHeader> {
         unsafe {
             (0..(*this).pools.len())
-                .flat_map(move |pool| RuntimePool::headers((&(*this).pools)[pool]))
+                .flat_map(move |pool| RuntimePool::headers((&(*this).pools)[pool].1))
         }
     }
 
@@ -490,7 +491,7 @@ impl Reservation {
     pub(crate) unsafe fn commit(self) {
         let this = ManuallyDrop::new(self);
         unsafe {
-            TaskHeader::flags(this.header).set(TAKEN | LIVE | QUEUED);
+            TaskHeader::set_flags(this.header, TAKEN | LIVE | QUEUED);
             let executor = this.executor;
             (*executor).spawning -= 1;
             (*executor).task_count += 1;
@@ -517,7 +518,7 @@ struct SlotGuard {
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         unsafe {
-            if TaskHeader::flags(self.header).get() & QUEUED == 0 {
+            if TaskHeader::get_flags(self.header) & QUEUED == 0 {
                 RuntimePool::release(self.header);
             }
         }

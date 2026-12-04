@@ -22,27 +22,32 @@ pub trait WheelEntry: Timed + ListLinked {
 }
 
 pub struct TimerWheel {
-    levels: [[ListHead; DEFAULT_SLOTS]; DEFAULT_LEVELS],
-    pending: [u32; DEFAULT_LEVELS],
     current_tick: u64,
+    next_boundary: u64,
+    active_levels: u16,
+    pending: [u32; DEFAULT_LEVELS],
+    levels: [[ListHead; DEFAULT_SLOTS]; DEFAULT_LEVELS],
 }
 
 impl TimerWheel {
     pub const fn new(initial_tick: u64) -> Self {
         Self {
-            levels: [[ListHead::new(); DEFAULT_SLOTS]; DEFAULT_LEVELS],
-            pending: [0; DEFAULT_LEVELS],
             current_tick: initial_tick,
+            next_boundary: u64::MAX,
+            active_levels: 0,
+            pending: [0; DEFAULT_LEVELS],
+            levels: [[ListHead::new(); DEFAULT_SLOTS]; DEFAULT_LEVELS],
         }
     }
 
+    #[inline]
     pub const fn current_tick(&self) -> u64 {
         self.current_tick
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(miri)))]
     pub fn has_pending(&self) -> bool {
-        self.pending.iter().any(|&bits| bits != 0)
+        self.active_levels != 0
     }
 
     /// The entry's deadline must be after the current tick.
@@ -59,6 +64,10 @@ impl TimerWheel {
         debug_assert!(deadline > self.current_tick, "timer is due");
         let (level, slot) = Self::place(self.current_tick, deadline);
         self.link(entries, idx, level, slot);
+        let boundary = Self::bucket_boundary(self.current_tick, level, slot as u32);
+        if boundary < self.next_boundary {
+            self.next_boundary = boundary;
+        }
     }
 
     pub fn remove<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32) -> bool {
@@ -75,11 +84,16 @@ impl TimerWheel {
         entries[idx as usize].set_wheel_position(WheelPosition::Unlinked);
         if self.levels[level][slot].is_empty() {
             self.pending[level] &= !(1 << slot);
+            if self.pending[level] == 0 {
+                self.active_levels &= !(1 << level);
+            }
+            self.next_boundary = self.compute_next_boundary();
         }
         true
     }
 
     /// `now_tick` must not be before the current tick.
+    #[inline]
     pub fn advance_to<T: WheelEntry>(
         &mut self,
         entries: &mut [T],
@@ -87,46 +101,50 @@ impl TimerWheel {
         expired: &mut Vec<u32>,
     ) {
         debug_assert!(now_tick >= self.current_tick, "timer tick regressed");
-        if now_tick == self.current_tick {
+        if now_tick < self.next_boundary {
+            self.current_tick = now_tick;
             return;
         }
-        loop {
-            let Some(boundary) = self.next_boundary() else {
-                self.current_tick = now_tick;
-                return;
-            };
-            if boundary > now_tick {
-                self.current_tick = now_tick;
-                return;
-            }
+        self.advance_slow(entries, now_tick, expired);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn advance_slow<T: WheelEntry>(
+        &mut self,
+        entries: &mut [T],
+        now_tick: u64,
+        expired: &mut Vec<u32>,
+    ) {
+        while self.active_levels != 0 && self.next_boundary <= now_tick {
+            let boundary = self.next_boundary;
+            let level = self.active_levels.trailing_zeros() as usize;
+            let slot = self.pending[level].trailing_zeros() as usize;
+            debug_assert_eq!(
+                Self::bucket_boundary(self.current_tick, level, slot as u32),
+                boundary
+            );
             self.current_tick = boundary;
-            for level in (0..DEFAULT_LEVELS).rev() {
-                let shift = 5 * level;
-                let width = 1u64 << shift;
-                if boundary & (width - 1) != 0 {
-                    continue;
-                }
-                let slot = ((boundary >> shift) & 31) as usize;
-                if self.pending[level] & (1 << slot) == 0 {
-                    continue;
-                }
-                let mut detached =
-                    std::mem::replace(&mut self.levels[level][slot], ListHead::new());
-                self.pending[level] &= !(1 << slot);
-                while let Some(idx) = detached.pop_front(entries) {
-                    entries[idx as usize].set_wheel_position(WheelPosition::Unlinked);
-                    let deadline = entries[idx as usize].deadline();
-                    if deadline <= boundary {
-                        debug_assert!(deadline == boundary, "timer passed its deadline");
-                        expired.push(idx);
-                    } else {
-                        let (new_level, new_slot) = Self::place(boundary, deadline);
-                        debug_assert!(new_level < level, "cascade did not descend");
-                        self.link(entries, idx, new_level, new_slot);
-                    }
+            let mut detached = std::mem::replace(&mut self.levels[level][slot], ListHead::new());
+            self.pending[level] &= !(1 << slot);
+            if self.pending[level] == 0 {
+                self.active_levels &= !(1 << level);
+            }
+            while let Some(idx) = detached.pop_front(entries) {
+                entries[idx as usize].set_wheel_position(WheelPosition::Unlinked);
+                let deadline = entries[idx as usize].deadline();
+                if deadline <= boundary {
+                    debug_assert!(deadline == boundary, "timer passed its deadline");
+                    expired.push(idx);
+                } else {
+                    let (new_level, new_slot) = Self::place(boundary, deadline);
+                    debug_assert!(new_level < level, "cascade did not descend");
+                    self.link(entries, idx, new_level, new_slot);
                 }
             }
+            self.next_boundary = self.compute_next_boundary();
         }
+        self.current_tick = now_tick;
     }
 
     fn link<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32, level: usize, slot: usize) {
@@ -136,6 +154,7 @@ impl TimerWheel {
         });
         self.levels[level][slot].push_back(entries, idx);
         self.pending[level] |= 1 << slot;
+        self.active_levels |= 1 << level;
     }
 
     fn place(current: u64, deadline: u64) -> (usize, usize) {
@@ -144,13 +163,27 @@ impl TimerWheel {
         (level, ((deadline >> (5 * level)) & 31) as usize)
     }
 
-    fn next_boundary(&self) -> Option<u64> {
-        let mut next = None;
-        for level in 0..DEFAULT_LEVELS {
-            let pending = self.pending[level];
-            if pending == 0 {
-                continue;
-            }
+    #[inline]
+    fn bucket_boundary(current_tick: u64, level: usize, slot: u32) -> u64 {
+        let shift = 5 * level;
+        let prefix = if level == 12 {
+            0
+        } else {
+            (current_tick >> (shift + 5)) << (shift + 5)
+        };
+        prefix | (u64::from(slot) << shift)
+    }
+
+    #[inline]
+    fn compute_next_boundary(&self) -> u64 {
+        if self.active_levels == 0 {
+            return u64::MAX;
+        }
+        let level = self.active_levels.trailing_zeros() as usize;
+        let pending = self.pending[level];
+        debug_assert!(pending != 0, "active level has no pending buckets");
+        #[cfg(debug_assertions)]
+        {
             let shift = 5 * level;
             let digit = ((self.current_tick >> shift) & 31) as u32;
             let above = if digit == 31 {
@@ -166,20 +199,23 @@ impl TimerWheel {
                 level != 12 || pending & 0xffff0000 == 0,
                 "invalid top-level bucket"
             );
-            let slot = pending.trailing_zeros();
-            let prefix = if level == 12 {
-                0
-            } else {
-                (self.current_tick >> (shift + 5)) << (shift + 5)
-            };
-            let boundary = prefix | (u64::from(slot) << shift);
-            debug_assert!(
-                boundary > self.current_tick,
-                "bucket boundary is not future"
-            );
-            next = Some(next.map_or(boundary, |previous: u64| previous.min(boundary)));
         }
-        next
+        let slot = pending.trailing_zeros();
+        let boundary = Self::bucket_boundary(self.current_tick, level, slot);
+        debug_assert!(
+            boundary > self.current_tick,
+            "bucket boundary is not future"
+        );
+        boundary
+    }
+
+    #[cfg(all(test, not(miri)))]
+    fn next_boundary(&self) -> Option<u64> {
+        if self.active_levels == 0 {
+            None
+        } else {
+            Some(self.next_boundary)
+        }
     }
 }
 

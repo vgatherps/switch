@@ -10,8 +10,6 @@
 //! All access is on the owning thread, through raw pointers, with no reference
 //! held across user code (a task factory may spawn recursively).
 
-use std::any::TypeId;
-
 use switch_depot::DynDepot;
 
 use super::block::{BlockSpec, Meta};
@@ -22,7 +20,6 @@ use crate::executor::Executor;
 /// block `s / slots`. Slots are handed out lowest first, so a block is added only
 /// once every slot of the blocks before it is in use.
 pub(crate) struct RuntimePool {
-    key: TypeId,
     executor: *mut Executor,
     depot: DynDepot,
     /// One past the highest slot handed out so far; higher slots were never used.
@@ -34,12 +31,11 @@ pub(crate) struct RuntimePool {
 impl RuntimePool {
     #[cold]
     #[inline(never)]
-    pub(crate) fn new(executor: *mut Executor, key: TypeId) -> *mut Self {
+    pub(crate) fn new(executor: *mut Executor) -> *mut Self {
         // Issue the thread tag (it may panic once tags are exhausted) before any
         // pool or reservation state exists; block allocation reuses it.
         crate::waker::this_thread_tag();
         Box::into_raw(Box::new(Self {
-            key,
             executor,
             depot: DynDepot::new(),
             high: 0,
@@ -84,7 +80,7 @@ impl RuntimePool {
     pub(crate) unsafe fn release(header: *const TaskHeader) {
         unsafe {
             let meta = TaskHeader::meta(header);
-            TaskHeader::flags(header).set(0);
+            TaskHeader::set_flags(header, 0);
             let slot = Meta::block(meta) * Meta::slots(meta) + Meta::position(meta, header);
             (*Meta::pool(meta)).depot.free(slot);
         }
@@ -103,13 +99,6 @@ impl RuntimePool {
                 Meta::header(block, index % slots)
             })
         }
-    }
-
-    /// # Safety
-    /// `this` is live.
-    #[inline]
-    pub(crate) unsafe fn key(this: *mut Self) -> TypeId {
-        unsafe { (*this).key }
     }
 
     /// Free this pool; its blocks are leaked, with every slot's flags clear, so

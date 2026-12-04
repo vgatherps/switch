@@ -344,7 +344,7 @@ fn wake_after_shutdown_or_drop_has_no_effect() {
         // The executor is freed (or closed); the flags check stops the wake
         // before `Meta::executor` is read.
         for waker in &stale {
-            assert_eq!(unsafe { TaskHeader::flags(header(waker)).get() }, 0);
+            assert_eq!(unsafe { TaskHeader::get_flags(header(waker)) }, 0);
             waker.wake_by_ref();
             let by_value = waker.clone();
             by_value.wake();
@@ -393,7 +393,7 @@ fn stale_wake_into_a_reserved_slot_returns_before_any_executor_access() {
     fn wake_while_reserved(state: Rc<State>, stale: Option<Waker>) -> impl Future<Output = ()> {
         // Factory code runs with this call's slot reserved but not yet LIVE.
         if let Some(stale) = stale {
-            assert_eq!(unsafe { TaskHeader::flags(header(&stale)).get() }, 0);
+            assert_eq!(unsafe { TaskHeader::get_flags(header(&stale)) }, 0);
             stale.wake_by_ref();
         }
         Parked(state)
@@ -479,7 +479,7 @@ fn foreign_thread_ops_after_owner_thread_exits_do_nothing() {
             2 => waker.wake(),
             _ => drop(waker),
         }
-        assert_eq!(unsafe { TaskHeader::flags(target).get() }, 0);
+        assert_eq!(unsafe { TaskHeader::get_flags(target) }, 0);
     }
 }
 
@@ -1026,7 +1026,7 @@ fn stale_stored_waker_after_shutdown_or_drop_has_no_effect() {
         }
         // Only the flags check stands before the freed (or closed) executor.
         assert_eq!(
-            unsafe { TaskHeader::flags(Meta::header(block, 0)).get() },
+            unsafe { TaskHeader::get_flags(Meta::header(block, 0)) },
             0
         );
         stale.wake();
@@ -1051,19 +1051,22 @@ fn stale_stored_waker_after_dropping_a_panicked_runtime_with_queued_wakes() {
         .unwrap();
     runtime.poll(0).unwrap();
     let stale = stored.get().unwrap();
-    let flags = unsafe { TaskHeader::flags(header(&waker(&state))) };
+    let task = header(&waker(&state));
     runtime.spawner().spawn(panics()).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| runtime.poll(0))).is_err());
     // The panicked executor queues the wakes: deferred, then upgraded.
     stale.wake_deferred();
     stale.wake();
-    assert_eq!(flags.get() & !TAKEN, LIVE | QUEUED);
+    assert_eq!(unsafe { TaskHeader::get_flags(task) } & !TAKEN, LIVE | QUEUED);
     drop(runtime);
     // Cleanup cleared every flag before freeing the executor and its queues.
-    assert_eq!(flags.get(), 0);
+    assert_eq!(unsafe { TaskHeader::get_flags(task) }, 0);
     stale.wake();
     stale.wake_deferred();
-    assert_eq!((state.polls.get(), flags.get()), (1, 0));
+    assert_eq!(
+        (state.polls.get(), unsafe { TaskHeader::get_flags(task) }),
+        (1, 0)
+    );
 }
 
 #[test]
