@@ -456,14 +456,19 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
         }
         match &mut self.frame {
             FrameSlot::Frozen(frame) => {
-                let out = frame.split_to(len);
                 self.run.at.start += len;
-                if frame.is_empty() {
-                    self.frame = FrameSlot::Empty;
+                if len == frame.len() {
+                    let FrameSlot::Frozen(out) =
+                        core::mem::replace(&mut self.frame, FrameSlot::Empty)
+                    else {
+                        unreachable!()
+                    };
                     self.returned = 0;
                     self.run = Run::NONE;
+                    Some(out)
+                } else {
+                    Some(frame.split_to(len))
                 }
-                Some(out)
             }
             FrameSlot::Owned(f) => {
                 // Only freeze if no undecrypted TLS bytes follow this record in `f`.
@@ -482,14 +487,16 @@ impl<F: RxFrame, L: FrameTx> TlsRx<F, L> {
                     }
                 };
                 let mut frozen = owned.freeze().slice(self.run.at.clone());
-                let out = frozen.split_to(len);
                 self.run.at.start += len;
-                if frozen.is_empty() {
+                let out = if len == frozen.len() {
                     self.returned = 0;
                     self.run = Run::NONE;
+                    frozen
                 } else {
+                    let out = frozen.split_to(len);
                     self.frame = FrameSlot::Frozen(frozen);
-                }
+                    out
+                };
                 Some(out)
             }
             FrameSlot::Empty => None,

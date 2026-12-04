@@ -33,7 +33,8 @@ pub trait PlainRx {
     /// bytes, unchanged, until the next `chunk` or `push`: text validated at receipt is read
     /// back through this without validating again.
     fn current(&self) -> &[u8];
-    /// Mark the first `n` bytes of `current()` consumed. Frees nothing.
+    /// Mark the first `n` bytes of `current()` consumed, releasing the backing frame
+    /// immediately when empty.
     fn consume(&mut self, n: usize);
     /// Drop everything held (frame, run, buffered bytes); nothing is read or pushed after.
     fn discard(&mut self);

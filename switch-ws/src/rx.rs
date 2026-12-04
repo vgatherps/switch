@@ -573,7 +573,10 @@ impl<R: PlainRx> WsRx<R> {
     /// bytes; falls back to [`Payload::Bytes`] otherwise.
     pub(crate) fn take_owned_message(&mut self) -> Option<OwnedMessage> {
         let at = self.ready.take()?;
-        let payload = if at.direct {
+        let payload = if at.len == 0 {
+            self.pending = 0;
+            Payload::Bytes(Vec::new())
+        } else if at.direct {
             let allow_freeze_tail = self.core.role == Role::Client;
             self.pending = 0;
             if let Some(frame) = self.lower.take_frame(at.len, allow_freeze_tail) {
@@ -1044,5 +1047,38 @@ mod tests {
         assert!(matches!(m.payload(), Payload::Bytes(_)));
         assert_eq!(m.into_payload().into_vec(), "split 𝄞".as_bytes());
         assert_eq!(releases.get(), 3);
+    }
+
+    /// An empty message coalesced in front of a non-empty message returns `Payload::Bytes(vec![])`
+    /// without pinning the RX frame, so dropping the second message releases the backing RX frame
+    /// even while the empty `OwnedMessage` is still held.
+    #[test]
+    fn coalesced_empty_message_does_not_pin_rx_frame() {
+        let releases = Rc::new(Cell::new(0));
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&[0x81, 0x00]);
+        wire.extend_from_slice(&frame(0x81, b"hello"));
+
+        let mut rx = WsRx::new(Raw::new(), Config::new(Role::Client, Limits::default()));
+        rx.push(heap_frame(&wire, 99, &releases));
+
+        let empty = rx.recv_owned(&mut ()).unwrap().expect("empty message");
+        assert_eq!(empty.kind(), Kind::Text);
+        assert_eq!(empty.text(), Some(""));
+        assert_eq!(empty.rx_timestamp(), 99);
+        assert!(matches!(empty.payload(), Payload::Bytes(b) if b.is_empty()));
+
+        let hello = rx.recv_owned(&mut ()).unwrap().expect("second message");
+        assert_eq!(hello.kind(), Kind::Text);
+        assert_eq!(hello.text(), Some("hello"));
+        assert_eq!(hello.rx_timestamp(), 99);
+        assert!(matches!(hello.payload(), Payload::Frame(_)));
+        assert!(rx.recv_owned(&mut ()).unwrap().is_none());
+        assert_eq!(releases.get(), 0);
+
+        drop(hello);
+        assert_eq!(releases.get(), 1, "dropping hello must release the RX frame while empty is still held");
+        drop(empty);
+        assert_eq!(releases.get(), 1);
     }
 }
