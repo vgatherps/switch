@@ -10,10 +10,12 @@ mod remote;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use drive::{RoundError, first, round, within};
+pub use drive::{Clock, RoundError, first, round, within};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
+use std::ops::RangeBounds;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
@@ -131,10 +133,10 @@ struct Local {
     stack: Stack,
     entries: Vec<Entry>,
     free: Vec<u32>,
-    /// Tasks waiting for a TX frame, oldest first; each listed once. A wait
-    /// dropped while queued leaves its entry: a free frame's wake then goes to it,
-    /// and the waiters behind it are woken one `receive` later.
-    frame_waiters: VecDeque<StoredWaker>,
+    next_waiter_id: u64,
+    /// Tasks waiting for a TX frame, oldest first; canceled waits remove themselves on drop.
+    frame_waiters: VecDeque<(NonZeroU64, StoredWaker)>,
+    frame_capacity: usize,
     ingress_budget: usize,
     /// Frames handed to the network stack since the last successful send.
     tx_handed: usize,
@@ -197,10 +199,7 @@ impl Local {
         }
     }
 
-    fn park(&mut self, index: u32, interest: Interest, cx: &Context<'_>) {
-        // A stale handle (a leaked future's) is memory-safe: switch never frees task
-        // blocks. Its wake polls whatever task then holds the slot: a spurious poll.
-        let waker = StoredWaker::new(cx);
+    fn park_waker(&mut self, index: u32, interest: Interest, waker: StoredWaker) {
         let side = interest.side();
         let entry = &mut self.entries[index as usize];
         entry.parked[side] = Some((waker, interest));
@@ -211,8 +210,36 @@ impl Local {
         }
     }
 
+    fn park(&mut self, index: u32, interest: Interest, cx: &Context<'_>) {
+        // A stale handle (a leaked future's) is memory-safe: switch never frees task
+        // blocks. Its wake polls whatever task then holds the slot: a spurious poll.
+        self.park_waker(index, interest, StoredWaker::new(cx));
+    }
+
     fn unpark(&mut self, index: u32, side: usize) {
         self.entries[index as usize].parked[side] = None;
+    }
+
+    fn next_waiter_id(&mut self) -> NonZeroU64 {
+        self.next_waiter_id = self.next_waiter_id.wrapping_add(1);
+        if self.next_waiter_id == 0 {
+            self.next_waiter_id = 1;
+        }
+        NonZeroU64::new(self.next_waiter_id).unwrap()
+    }
+
+    fn park_frame_waiter(&mut self, id: NonZeroU64, waker: StoredWaker) {
+        if let Some((_, existing)) = self.frame_waiters.iter_mut().find(|(wid, _)| *wid == id) {
+            *existing = waker;
+        } else {
+            self.frame_waiters.push_back((id, waker));
+        }
+    }
+
+    fn unpark_frame_waiter(&mut self, id: NonZeroU64) {
+        if let Some(pos) = self.frame_waiters.iter().position(|(wid, _)| *wid == id) {
+            self.frame_waiters.remove(pos);
+        }
     }
 }
 
@@ -224,6 +251,13 @@ enum Inner {
 }
 
 impl Inner {
+    fn park_waker(&mut self, index: u32, interest: Interest, waker: StoredWaker) {
+        match self {
+            Self::Local(local) => local.park_waker(index, interest, waker),
+            Self::Remote(remote) => remote.park_waker(index, interest, waker),
+        }
+    }
+
     fn park(&mut self, index: u32, interest: Interest, cx: &Context<'_>) {
         match self {
             Self::Local(local) => local.park(index, interest, cx),
@@ -235,6 +269,34 @@ impl Inner {
         match self {
             Self::Local(local) => local.unpark(index, side),
             Self::Remote(remote) => remote.unpark(index, side),
+        }
+    }
+
+    fn try_tx_frame(&mut self) -> Option<OwnedFrame> {
+        match self {
+            Self::Local(local) => local.stack.tx_frame(),
+            Self::Remote(remote) => remote.try_tx_frame(),
+        }
+    }
+
+    fn next_waiter_id(&mut self) -> NonZeroU64 {
+        match self {
+            Self::Local(local) => local.next_waiter_id(),
+            Self::Remote(remote) => remote.next_waiter_id(),
+        }
+    }
+
+    fn park_frame_waiter(&mut self, id: NonZeroU64, waker: StoredWaker) {
+        match self {
+            Self::Local(local) => local.park_frame_waiter(id, waker),
+            Self::Remote(remote) => remote.park_frame_waiter(id, waker),
+        }
+    }
+
+    fn unpark_frame_waiter(&mut self, id: NonZeroU64) {
+        match self {
+            Self::Local(local) => local.unpark_frame_waiter(id),
+            Self::Remote(remote) => remote.unpark_frame_waiter(id),
         }
     }
 
@@ -321,9 +383,9 @@ fn wake_fired(stack: &mut Stack, entries: &mut [Entry], mut token: u32) {
 /// Wakes as many of the oldest tasks waiting for a TX frame as the pool has free
 /// frames. A woken task that finds none (another took it) queues again at the back.
 #[inline(never)]
-fn wake_frame_waiters(stack: &Stack, waiters: &mut VecDeque<StoredWaker>) {
+fn wake_frame_waiters(stack: &Stack, waiters: &mut VecDeque<(NonZeroU64, StoredWaker)>) {
     let woken = stack.free_frames().min(waiters.len());
-    for waker in waiters.drain(..woken) {
+    for (_, waker) in waiters.drain(..woken) {
         waker.wake();
     }
 }
@@ -408,17 +470,23 @@ impl Net {
     /// # Panics
     ///
     /// If twice the total socket count does not fit in `u32`.
-    pub fn new(stack: Stack, config: NetConfig) -> Net {
+    pub fn new(mut stack: Stack, config: NetConfig) -> Net {
         let slots = stack.max_sockets() + stack.max_udp_sockets();
         assert!(u32::try_from(2 * slots).is_ok(), "socket slots exceed the readiness tokens");
         let entries =
             (0..slots).map(|_| Entry { socket: None, parked: [None; 2], halves: 0, token_out: [false; 2] }).collect();
         let tx_burst = stack.tx_burst();
+        let frame_capacity = stack
+            .tx_frame()
+            .expect("stack frame pool has at least one free frame")
+            .len();
         let inner = Local {
             stack,
             entries,
             free: (0..slots as u32).rev().collect(),
+            next_waiter_id: 0,
             frame_waiters: VecDeque::new(),
+            frame_capacity,
             ingress_budget: config.ingress_budget,
             tx_handed: 0,
             tx_burst,
@@ -434,7 +502,8 @@ impl Net {
     ///
     /// # Panics
     ///
-    /// If `session.frame_capacity()` exceeds `u32::MAX - 2`.
+    /// If `config.tx_frames == 0`, `config.tx_frames >= u32::MAX`, or `session.frame_capacity()`
+    /// exceeds `u32::MAX - 2`.
     pub fn remote(session: switch_junction::session::Session, config: RemoteConfig) -> Net {
         Net { shared: Rc::new(RefCell::new(Inner::Remote(Remote::new(session, config)))) }
     }
@@ -801,12 +870,13 @@ impl NetHandle {
             }
         };
         if let Some(index) = index {
-            return Connecting { opening: Some(index.map(|index| self.opening(index))) };
+            return Connecting { opening: Some(index.map(|index| self.opening(index))), parked: false };
         }
         Connecting {
             opening: Some(self.open_tcp(config, |stack, handle| {
                 stack.connect(handle, remote, local).map_err(Error::from)
             })),
+            parked: false,
         }
     }
 
@@ -892,7 +962,7 @@ impl NetHandle {
     /// all-IP, already bound on the port), `SocketsFull`. Sharing a card returns the same
     /// kinds, plus `HostLost`.
     pub fn udp_bind(&self, config: UdpConfig) -> Binding {
-        Binding { socket: Some(self.open_udp(config)) }
+        Binding { socket: Some(self.open_udp(config)), parked: false }
     }
 
     fn open_udp(&self, config: UdpConfig) -> Result<UdpSocket, Error> {
@@ -911,6 +981,16 @@ impl NetHandle {
         })
     }
 
+    /// The initial byte length of each frame returned by [`tx_frame`](Self::tx_frame):
+    /// IP MTU − 28 when owning the card, or [`Session::frame_capacity`](switch_junction::session::Session::frame_capacity)
+    /// when sharing a card.
+    pub fn frame_capacity(&self) -> usize {
+        match &*self.shared.borrow() {
+            Inner::Local(local) => local.frame_capacity,
+            Inner::Remote(remote) => remote.frame_capacity(),
+        }
+    }
+
     /// Waits for an empty frame to fill and send: write through `as_mut()`, `truncate` to the
     /// length, then `freeze` for [`TcpTx::try_send`] or [`UdpTx::send`]. Dropping a frame
     /// returns it to its pool.
@@ -923,56 +1003,64 @@ impl NetHandle {
     /// While the pool is empty the task waits in line. Each [`Net::receive`] wakes as many
     /// waiting tasks, oldest first, as the pool has free frames.
     pub fn tx_frame(&self) -> TxFrameWait<'_> {
-        TxFrameWait { handle: self }
+        TxFrameWait { handle: self, waiter_id: None }
     }
 }
 
 /// Future from [`NetHandle::tx_frame`]; resolves to an [`OwnedFrame`].
 pub struct TxFrameWait<'a> {
     handle: &'a NetHandle,
+    waiter_id: Option<NonZeroU64>,
 }
 
 impl Future for TxFrameWait<'_> {
     type Output = OwnedFrame;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<OwnedFrame> {
-        let mut inner = self.handle.shared.borrow_mut();
-        let Inner::Local(inner) = &mut *inner else {
-            let Inner::Remote(remote) = &mut *inner else { unreachable!() };
-            return remote.tx_frame(cx);
-        };
-        if let Some(frame) = inner.stack.tx_frame() {
+        let this = self.get_mut();
+        let mut inner = this.handle.shared.borrow_mut();
+        if let Some(frame) = inner.try_tx_frame() {
+            if let Some(id) = this.waiter_id.take() {
+                inner.unpark_frame_waiter(id);
+            }
             return Poll::Ready(frame);
         }
-        // Stale handles are memory-safe as in `Inner::park`. A dropped future's handle
-        // stays until the next free frame wakes it, which spuriously polls its task, or
-        // the task that reused the slot once its task finished. Entries are unique per task
-        // slot (a reused slot has the same header), so the list holds at most one entry per
-        // switch task slot however many waits are dropped.
         let waker = StoredWaker::new(cx);
-        if !inner.frame_waiters.contains(&waker) {
-            inner.frame_waiters.push_back(waker);
-        }
+        let id = *this.waiter_id.get_or_insert_with(|| inner.next_waiter_id());
+        inner.park_frame_waiter(id, waker);
         Poll::Pending
     }
 }
 
-/// Runs `op`; on `None` parks `cx`'s task on `index`, on `Some` clears the park.
+impl Drop for TxFrameWait<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            self.handle.shared.borrow_mut().unpark_frame_waiter(id);
+        }
+    }
+}
+
+/// Runs `op`; on `None` parks `cx`'s task on `index`, on `Some` clears the park if parked.
 fn poll_op<R>(
     shared: &Shared,
     index: u32,
     interest: Interest,
+    parked: &mut bool,
     cx: &Context<'_>,
     op: impl FnOnce(&mut Inner) -> Option<R>,
 ) -> Poll<R> {
     let mut inner = shared.borrow_mut();
     match op(&mut inner) {
         Some(out) => {
-            inner.unpark(index, interest.side());
+            if *parked {
+                inner.unpark(index, interest.side());
+                *parked = false;
+            }
             Poll::Ready(out)
         }
         None => {
             inner.park(index, interest, cx);
+            *parked = true;
             Poll::Pending
         }
     }
@@ -1013,6 +1101,7 @@ impl Opening {
 /// If polled again after it resolved.
 pub struct Connecting {
     opening: Option<Result<Opening, Error>>,
+    parked: bool,
 }
 
 impl Future for Connecting {
@@ -1030,7 +1119,7 @@ impl Future for Connecting {
         };
         let half = &opening.rx.0;
         let index = half.index;
-        let state = poll_op(&half.shared, index, Interest::Connect, cx, |inner| {
+        let state = poll_op(&half.shared, index, Interest::Connect, &mut this.parked, cx, |inner| {
             let Inner::Local(inner) = inner else {
                 let Inner::Remote(remote) = inner else { unreachable!() };
                 return remote.opened(index, false);
@@ -1039,7 +1128,9 @@ impl Future for Connecting {
             let socket = stack.tcp(handle);
             match socket.state() {
                 state if connecting(state) => None,
-                tcp::State::Closed => Some(Err(if socket.reset_by_peer() { Error::Refused } else { Error::Closed })),
+                tcp::State::Closed => {
+                    Some(Err(if socket.reset_by_peer() { Error::Refused } else { Error::Closed }))
+                }
                 _ => Some(Ok(socket.max_segment_payload())),
             }
         });
@@ -1050,36 +1141,15 @@ impl Future for Connecting {
     }
 }
 
-/// One listening socket of a [`TcpListener`]; resolves to `Result<TcpStream, Error>` once its
-/// connection leaves the handshake. Dropping it drops the socket.
-///
-/// # Panics
-///
-/// If polled again after it resolved.
-struct Accepting {
-    opening: Option<Opening>,
-}
-
-impl Future for Accepting {
-    type Output = Result<TcpStream, Error>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let half = &this.opening.as_ref().expect("Accepting polled after completion").rx.0;
-        let index = half.index;
-        let state = poll_op(&half.shared, index, Interest::Accept, cx, |inner| {
-            let Inner::Local(inner) = inner else {
-                let Inner::Remote(remote) = inner else { unreachable!() };
-                return remote.opened(index, true);
-            };
-            let (stack, handle) = inner.tcp(index);
+/// Checks whether a listening socket at `index` has left the handshake without parking.
+fn try_accept(inner: &mut Inner, index: u32) -> Option<Result<Option<usize>, Error>> {
+    match inner {
+        Inner::Remote(remote) => remote.opened(index, true),
+        Inner::Local(local) => {
+            let (stack, handle) = local.tcp(index);
             let socket = stack.tcp(handle);
             (!accepting(socket.state())).then(|| Ok(socket.max_segment_payload()))
-        });
-        state.map(|result| {
-            let opening = this.opening.take().expect("opening present until completion");
-            result.map(|mss| opening.finish(mss))
-        })
+        }
     }
 }
 
@@ -1105,7 +1175,7 @@ pub struct TcpListener {
     local: IpListenEndpoint,
     backlog: usize,
     /// Each holds an open socket; an accept that resolves is removed.
-    queue: VecDeque<Accepting>,
+    queue: VecDeque<Opening>,
 }
 
 impl TcpListener {
@@ -1128,12 +1198,11 @@ impl TcpListener {
     ///
     /// Dropping the future leaves the waiting connections in the listener.
     pub fn accept(&mut self) -> Accept<'_> {
-        Accept { listener: self }
+        Accept { listener: self, parked: false }
     }
 
-    fn open(&self) -> Result<Accepting, Error> {
-        let opening = self.handle.open_listening(self.config, self.local)?;
-        Ok(Accepting { opening: Some(opening) })
+    fn open(&self) -> Result<Opening, Error> {
+        self.handle.open_listening(self.config, self.local)
     }
 }
 
@@ -1143,8 +1212,7 @@ impl Drop for TcpListener {
         if let Inner::Local(local) = &mut *inner {
             local.stack.remove_listener_port(self.local);
         }
-        for accepting in &self.queue {
-            let opening = accepting.opening.as_ref().expect("a queued accept holds an open socket");
+        for opening in &self.queue {
             inner.abort(opening.rx.0.index);
         }
     }
@@ -1153,35 +1221,66 @@ impl Drop for TcpListener {
 /// Future from [`TcpListener::accept`]; resolves to `Result<TcpStream, Error>`.
 pub struct Accept<'a> {
     listener: &'a mut TcpListener,
+    parked: bool,
 }
 
 impl Future for Accept<'_> {
     type Output = Result<TcpStream, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let listener = &mut *self.get_mut().listener;
+        let this = self.get_mut();
+        let listener = &mut *this.listener;
         let mut failed = None;
         while listener.queue.len() < listener.backlog {
             match listener.open() {
-                Ok(accepting) => listener.queue.push_back(accepting),
+                Ok(opening) => listener.queue.push_back(opening),
                 Err(error) => {
                     failed = Some(error);
                     break;
                 }
             }
         }
+        if listener.queue.is_empty() {
+            this.parked = false;
+            return Poll::Ready(Err(failed.expect("backlog is nonzero")));
+        }
+        let mut inner = listener.handle.shared.borrow_mut();
         for position in 0..listener.queue.len() {
-            if let Poll::Ready(result) = Pin::new(&mut listener.queue[position]).poll(cx) {
-                listener.queue.remove(position);
-                if let Ok(accepting) = listener.open() {
-                    listener.queue.push_back(accepting);
+            let index = listener.queue[position].rx.0.index;
+            if let Some(result) = try_accept(&mut inner, index) {
+                if this.parked {
+                    for opening in &listener.queue {
+                        inner.unpark(opening.rx.0.index, RX);
+                    }
+                    this.parked = false;
                 }
-                return Poll::Ready(result);
+                let opening = listener.queue.remove(position).expect("position in range");
+                drop(inner);
+                if result.is_ok()
+                    && let Ok(next) = listener.open()
+                {
+                    listener.queue.push_back(next);
+                }
+                return Poll::Ready(result.map(|mss| opening.finish(mss)));
             }
         }
-        match failed {
-            Some(error) if listener.queue.is_empty() => Poll::Ready(Err(error)),
-            _ => Poll::Pending,
+        let waker = StoredWaker::new(cx);
+        for opening in &listener.queue {
+            inner.park_waker(opening.rx.0.index, Interest::Accept, waker);
+        }
+        this.parked = true;
+        Poll::Pending
+    }
+}
+
+impl Drop for Accept<'_> {
+    fn drop(&mut self) {
+        if !self.parked {
+            return;
+        }
+        let mut inner = self.listener.handle.shared.borrow_mut();
+        for opening in &self.listener.queue {
+            inner.unpark(opening.rx.0.index, RX);
         }
     }
 }
@@ -1194,6 +1293,7 @@ impl Future for Accept<'_> {
 /// If polled again after it resolved.
 pub struct Binding {
     socket: Option<Result<UdpSocket, Error>>,
+    parked: bool,
 }
 
 impl Future for Binding {
@@ -1204,7 +1304,7 @@ impl Future for Binding {
         if let Some(Ok(socket)) = &this.socket {
             let half = &socket.rx.0;
             let index = half.index;
-            let bound = poll_op(&half.shared, index, Interest::Bind, cx, |inner| {
+            let bound = poll_op(&half.shared, index, Interest::Bind, &mut this.parked, cx, |inner| {
                 match inner {
                     Inner::Local(_) => Some(Ok(())),
                     Inner::Remote(remote) => remote.bound(index),
@@ -1268,22 +1368,24 @@ impl TcpRx {
     ///
     /// Dropping the future loses no data.
     pub fn recv(&mut self) -> Recv<'_> {
-        Recv { rx: self }
+        Recv { rx: self, parked: false }
     }
 }
 
 /// Future from [`TcpRx::recv`]; resolves to `Result<TcpFrame, Error>`.
 pub struct Recv<'a> {
     rx: &'a mut TcpRx,
+    parked: bool,
 }
 
 impl Future for Recv<'_> {
     type Output = Result<TcpFrame, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let half = &self.rx.0;
+        let this = self.get_mut();
+        let half = &this.rx.0;
         let index = half.index;
-        poll_op(&half.shared, index, Interest::TcpRecv, cx, |inner| {
+        poll_op(&half.shared, index, Interest::TcpRecv, &mut this.parked, cx, |inner| {
             let Inner::Local(inner) = inner else {
                 let Inner::Remote(remote) = inner else { unreachable!() };
                 return remote.recv(index);
@@ -1308,7 +1410,9 @@ impl Future for Recv<'_> {
 
 impl Drop for Recv<'_> {
     fn drop(&mut self) {
-        self.rx.0.shared.borrow_mut().unpark(self.rx.0.index, RX);
+        if self.parked {
+            self.rx.0.shared.borrow_mut().unpark(self.rx.0.index, RX);
+        }
     }
 }
 
@@ -1330,7 +1434,7 @@ impl TcpTx {
     ///   When sharing a card, this is a hint: it waits only after some socket of this `Net`
     ///   got [`Error::Full`] since the last receive step; `try_send` can still return `Full`.
     pub fn room(&mut self, len: usize) -> Room<'_> {
-        Room { tx: self, len }
+        Room { tx: self, len, parked: false }
     }
 
     /// Queues `frame` without waiting; [`Net::send`] attempts to transmit queued data.
@@ -1360,6 +1464,25 @@ impl TcpTx {
         stack.tcp_send_frame(handle, frame).map_err(|(frame, error)| (frame, error.into()))?;
         inner.handed_over();
         Ok(())
+    }
+
+    /// Queues `frame`, awaiting [`room`](Self::room) and retrying whenever [`try_send`](Self::try_send)
+    /// returns [`Error::Full`].
+    ///
+    /// Any other error (`Foreign`, `InvalidState`, `Empty`, `TooLarge`) returns the frame untouched.
+    pub async fn send(&mut self, mut frame: ImmutableFrame) -> Result<(), (ImmutableFrame, Error)> {
+        loop {
+            match self.try_send(frame) {
+                Ok(()) => return Ok(()),
+                Err((returned, Error::Full)) => {
+                    frame = returned;
+                    if let Err(error) = self.room(frame.len()).await {
+                        return Err((frame, error));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// The largest `len` [`room`](TcpTx::room) accepts. When owning the card: the socket's
@@ -1407,22 +1530,24 @@ impl TcpTx {
     /// when sharing a card also once the session is lost. Until then queued bytes can remain
     /// unsent: tearing down an owned network stack earlier loses them.
     pub fn delivered(&mut self) -> Delivered<'_> {
-        Delivered { tx: self }
+        Delivered { tx: self, parked: false }
     }
 }
 
 /// Future from [`TcpTx::delivered`].
 pub struct Delivered<'a> {
     tx: &'a mut TcpTx,
+    parked: bool,
 }
 
 impl Future for Delivered<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let half = &self.tx.0;
+        let this = self.get_mut();
+        let half = &this.tx.0;
         let index = half.index;
-        poll_op(&half.shared, index, Interest::TcpDelivered, cx, |inner| {
+        poll_op(&half.shared, index, Interest::TcpDelivered, &mut this.parked, cx, |inner| {
             let Inner::Local(inner) = inner else {
                 let Inner::Remote(remote) = inner else { unreachable!() };
                 return remote.delivered(index);
@@ -1435,7 +1560,9 @@ impl Future for Delivered<'_> {
 
 impl Drop for Delivered<'_> {
     fn drop(&mut self) {
-        self.tx.0.shared.borrow_mut().unpark(self.tx.0.index, TX);
+        if self.parked {
+            self.tx.0.shared.borrow_mut().unpark(self.tx.0.index, TX);
+        }
     }
 }
 
@@ -1443,18 +1570,20 @@ impl Drop for Delivered<'_> {
 pub struct Room<'a> {
     tx: &'a mut TcpTx,
     len: usize,
+    parked: bool,
 }
 
 impl Future for Room<'_> {
     type Output = Result<(), Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (half, len) = (&self.tx.0, self.len);
+        let this = self.get_mut();
+        let (half, len) = (&this.tx.0, this.len);
         let index = half.index;
         let Ok(interest) = u32::try_from(len) else {
             return Poll::Ready(Err(Error::TooLarge));
         };
-        poll_op(&half.shared, index, Interest::TcpRoom(interest), cx, |inner| {
+        poll_op(&half.shared, index, Interest::TcpRoom(interest), &mut this.parked, cx, |inner| {
             let Inner::Local(inner) = inner else {
                 let Inner::Remote(remote) = inner else { unreachable!() };
                 return remote.room(index, len);
@@ -1475,7 +1604,9 @@ impl Future for Room<'_> {
 
 impl Drop for Room<'_> {
     fn drop(&mut self) {
-        self.tx.0.shared.borrow_mut().unpark(self.tx.0.index, TX);
+        if self.parked {
+            self.tx.0.shared.borrow_mut().unpark(self.tx.0.index, TX);
+        }
     }
 }
 
@@ -1504,6 +1635,33 @@ impl TcpFrame {
     /// Borrows the received bytes mutably to edit them in place.
     pub fn payload_mut(&mut self) -> &mut [u8] {
         &mut self.frame
+    }
+
+    /// Advances the start of the payload by `cnt` bytes in place, preserving [`rx_timestamp`](Self::rx_timestamp).
+    ///
+    /// # Panics
+    /// Panics if `cnt` exceeds `self.payload().len()`.
+    #[inline]
+    pub fn advance(&mut self, cnt: usize) {
+        self.frame.advance(cnt);
+    }
+
+    /// Shortens the payload to `len` bytes in place, preserving [`rx_timestamp`](Self::rx_timestamp).
+    ///
+    /// # Panics
+    /// Panics if `len` exceeds `self.payload().len()`.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.frame.truncate(len);
+    }
+
+    /// Narrows the payload to `range` without copying, preserving [`rx_timestamp`](Self::rx_timestamp).
+    ///
+    /// # Panics
+    /// Panics if `range` is inverted or out of bounds.
+    pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
+        self.frame = self.frame.slice(range);
+        self
     }
 
     /// The card's receive timestamp of the packet that carried the data, raw in the driver's
@@ -1547,7 +1705,7 @@ impl UdpRx {
     /// Waits for the next queued [`Datagram`]; never fails. When sharing a card it keeps
     /// waiting after the session is lost.
     pub fn recv(&mut self) -> UdpRecv<'_> {
-        UdpRecv { rx: self }
+        UdpRecv { rx: self, parked: false }
     }
 }
 
@@ -1602,15 +1760,17 @@ impl UdpTx {
 /// Future from [`UdpRx::recv`]; resolves to a [`Datagram`].
 pub struct UdpRecv<'a> {
     rx: &'a mut UdpRx,
+    parked: bool,
 }
 
 impl Future for UdpRecv<'_> {
     type Output = Datagram;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Datagram> {
-        let half = &self.rx.0;
+        let this = self.get_mut();
+        let half = &this.rx.0;
         let index = half.index;
-        poll_op(&half.shared, index, Interest::UdpRecv, cx, |inner| {
+        poll_op(&half.shared, index, Interest::UdpRecv, &mut this.parked, cx, |inner| {
             let Inner::Local(inner) = inner else {
                 let Inner::Remote(remote) = inner else { unreachable!() };
                 return remote.recv_udp(index);
@@ -1623,7 +1783,9 @@ impl Future for UdpRecv<'_> {
 
 impl Drop for UdpRecv<'_> {
     fn drop(&mut self) {
-        self.rx.0.shared.borrow_mut().unpark(self.rx.0.index, RX);
+        if self.parked {
+            self.rx.0.shared.borrow_mut().unpark(self.rx.0.index, RX);
+        }
     }
 }
 
@@ -1653,6 +1815,33 @@ impl Datagram {
     /// Borrows the datagram's payload mutably to edit it in place.
     pub fn payload_mut(&mut self) -> &mut [u8] {
         &mut self.frame
+    }
+
+    /// Advances the start of the payload by `cnt` bytes in place, preserving addresses and timestamp.
+    ///
+    /// # Panics
+    /// Panics if `cnt` exceeds `self.payload().len()`.
+    #[inline]
+    pub fn advance(&mut self, cnt: usize) {
+        self.frame.advance(cnt);
+    }
+
+    /// Shortens the payload to `len` bytes in place, preserving addresses and timestamp.
+    ///
+    /// # Panics
+    /// Panics if `len` exceeds `self.payload().len()`.
+    #[inline]
+    pub fn truncate(&mut self, len: usize) {
+        self.frame.truncate(len);
+    }
+
+    /// Narrows the payload to `range` without copying, preserving addresses and timestamp.
+    ///
+    /// # Panics
+    /// Panics if `range` is inverted or out of bounds.
+    pub fn slice(mut self, range: impl RangeBounds<usize>) -> Self {
+        self.frame = self.frame.slice(range);
+        self
     }
 
     /// The sender's endpoint.
