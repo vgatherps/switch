@@ -9,7 +9,8 @@ use crate::timer_wheel::{TimerWheel, WheelEntry, WheelPosition};
 /// Handle to a registered timer slot. Callers own a token uniquely and cancel it at most once.
 /// Stored as `index + 1` in a `NonZeroU32` (since `index != NIL == u32::MAX`) so `Option<Token>`
 /// is 4 bytes and [`Sleep`](crate::Sleep) fits in 24 bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone, Copy))]
 pub(crate) struct Token(NonZeroU32);
 
 impl Token {
@@ -20,7 +21,7 @@ impl Token {
     }
 
     #[inline]
-    pub(crate) fn index(self) -> u32 {
+    pub(crate) fn index(&self) -> u32 {
         self.0.get() - 1
     }
 }
@@ -76,6 +77,7 @@ pub(crate) struct TimerStore {
 }
 
 impl TimerStore {
+    #[inline]
     pub(crate) fn current_tick(&self) -> u64 {
         self.wheel.current_tick()
     }
@@ -102,7 +104,7 @@ impl TimerStore {
         debug_assert!(self.expired.is_empty(), "timer expiry handoff not drained");
     }
 
-    fn valid(&self, token: Token) -> bool {
+    fn valid(&self, token: &Token) -> bool {
         self.entries
             .get(token.index() as usize)
             .is_some_and(|entry| matches!(entry.state, State::Pending | State::Expired))
@@ -154,7 +156,7 @@ impl TimerStore {
     /// handoff fully drained; callers must not reuse a token after cancellation.
     pub(crate) fn cancel(&mut self, token: Token) -> bool {
         self.drained();
-        if !self.valid(token) {
+        if !self.valid(&token) {
             return false;
         }
         self.release(token.index());
@@ -164,7 +166,7 @@ impl TimerStore {
     /// # Safety
     /// Active token originated in this store; `owner` as for [`Self::register`].
     /// Handoff is drained.
-    pub(crate) unsafe fn refresh(&mut self, token: Token, owner: *const TaskHeader) -> bool {
+    pub(crate) unsafe fn refresh(&mut self, token: &Token, owner: *const TaskHeader) -> bool {
         self.drained();
         if !self.valid(token) {
             return false;
@@ -174,6 +176,7 @@ impl TimerStore {
     }
 
     /// Stage without callbacks. Drain completely before mutation or user code.
+    #[inline]
     pub(crate) fn advance_to(&mut self, tick: u64) {
         self.drained();
         self.wheel
