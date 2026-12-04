@@ -469,9 +469,9 @@ unsafe fn read_record(
     // supplies the release context keeping the backing alive through the last release.
     let frame = unsafe {
         OwnedFrame::from_raw_parts(
-            NonNull::new_unchecked(ptr.cast::<u8>().add(HEADER_SIZE)),
-            len,
             NonNull::new_unchecked(std::ptr::addr_of_mut!((*ptr).refs)),
+            (HEADER_SIZE - std::mem::offset_of!(RecordHeader, refs)) as u32,
+            len,
             release,
             make_ctx(),
         )
