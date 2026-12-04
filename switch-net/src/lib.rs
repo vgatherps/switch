@@ -502,7 +502,8 @@ impl Net {
     ///
     /// # Panics
     ///
-    /// If `session.frame_capacity()` exceeds `u32::MAX - 2`.
+    /// If `config.tx_frames == 0`, `config.tx_frames >= u32::MAX`, or `session.frame_capacity()`
+    /// exceeds `u32::MAX - 2`.
     pub fn remote(session: switch_junction::session::Session, config: RemoteConfig) -> Net {
         Net { shared: Rc::new(RefCell::new(Inner::Remote(Remote::new(session, config)))) }
     }
