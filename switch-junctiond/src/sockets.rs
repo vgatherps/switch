@@ -169,14 +169,10 @@ impl Socket {
         }
     }
 
-    pub fn disarm_rx(&self, stack: &mut Stack) {
+    pub fn disarm_rx(&self, stack: &mut Stack) -> bool {
         match self {
-            Self::Tcp { key, .. } => {
-                stack.disarm_tcp(*key, ReadySide::Rx);
-            }
-            Self::Udp { key, .. } => {
-                stack.disarm_udp(*key);
-            }
+            Self::Tcp { key, .. } => stack.disarm_tcp(*key, ReadySide::Rx),
+            Self::Udp { key, .. } => stack.disarm_udp(*key),
         }
     }
 
@@ -189,9 +185,10 @@ impl Socket {
         }
     }
 
-    pub fn disarm_tx(&self, stack: &mut Stack) {
-        if let Self::Tcp { key, .. } = self {
-            stack.disarm_tcp(*key, ReadySide::Tx);
+    pub fn disarm_tx(&self, stack: &mut Stack) -> bool {
+        match self {
+            Self::Tcp { key, .. } => stack.disarm_tcp(*key, ReadySide::Tx),
+            Self::Udp { .. } => false,
         }
     }
 
@@ -330,9 +327,9 @@ impl HostSocket {
             .saturating_mul(2)
             .max(MIN_TCP_BACKLOG_CAP);
         if self.backlog.is_empty() {
-            self.socket.disarm_rx(stack);
+            let rx_armed = self.socket.disarm_rx(stack);
             let result = stack.tcp_mut(handle).send_slice(payload);
-            if self.session.is_some() {
+            if rx_armed && self.session.is_some() {
                 self.socket.arm_rx(stack, rx_token);
             }
             if let Ok(sent) = result {
@@ -372,7 +369,7 @@ impl HostSocket {
         if self.backlog.is_empty() {
             return BacklogStatus::Empty;
         }
-        self.socket.disarm_rx(stack);
+        let rx_armed = self.socket.disarm_rx(stack);
         self.socket.disarm_tx(stack);
         while !self.backlog.is_empty() {
             let (front, _) = self.backlog.as_slices();
@@ -390,7 +387,7 @@ impl HostSocket {
                 }
             }
         }
-        if self.session.is_some() {
+        if rx_armed && self.session.is_some() {
             self.socket.arm_rx(stack, rx_token);
         }
         if self.backlog.is_empty() {

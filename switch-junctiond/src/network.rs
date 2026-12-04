@@ -11,7 +11,7 @@
 //! are protocol errors. TCP backlogs delay shutdown and close, and outlive graceful retirement.
 //! Closed sockets with backlogs use the Stack's orphan retry limit even while held here.
 //! TCP receive frames split at the session ring's payload limit; oversized UDP datagrams
-//! are dropped and counted. A full ring retains one owned frame and TCP offset per socket,
+//! are dropped and counted. A full ring retains one owned frame per socket,
 //! retrying before the next Stack turn and delaying receive EOF. Close and graceful
 //! retirement reset TCP sockets with held receive bytes the application never received.
 //! Control loss waits for a FIFO end or global FIFO idle before deciding graceful/reset.
@@ -126,17 +126,22 @@ impl Network {
         }
     }
 
-    /// Drains bounded control and FIFO work, flushes outbound TX before incoming RX bursts,
-    /// receives packets, drains fired RX and backlogged TX sockets, and finishes egress.
+    /// Drains bounded control work, retries held RX frames, receives incoming packets at `now`,
+    /// drains fired RX and backlogged TX sockets, drains bounded FIFO sends and frame-backlogged
+    /// sockets, and runs egress at `now`.
     pub fn iteration(&mut self, now: Instant) -> Result<Turn, StackError> {
         let state = &mut self.state;
-        let mut tx_work = false;
         for _ in 0..self.config.control_batch {
             let Ok(message) = self.from_control.try_recv() else {
                 break;
             };
             state.receive_control(message);
         }
+
+        state.retry_rx();
+        let turn = state.stack.receive(now, self.config.ingress_budget);
+        state.drain_fired();
+        let mut turn = turn?;
 
         let mut idle = false;
         for _ in 0..self.config.fifo_batch {
@@ -166,7 +171,6 @@ impl Network {
                 }
             } else if state.live(session).is_some_and(|entry| !entry.errored) {
                 state.receive_send(session, message.payload());
-                tx_work = true;
             }
         }
         if idle && state.lost_count != 0 {
@@ -191,35 +195,19 @@ impl Network {
         }
         if !state.frame_backlogged.is_empty() && state.stack.free_frames() > 0 {
             state.drain_frame_backlogs();
-            tx_work = true;
         }
-        let mut early_accepted = 0;
-        if tx_work {
-            match state.stack.send() {
-                Ok(sent) => early_accepted = sent.tx_accepted,
-                Err(error) => {
-                    state.drain_fired();
-                    return Err(error);
-                }
+        match state.stack.send() {
+            Ok(sent) => {
+                turn.tx_accepted += sent.tx_accepted;
+                turn.tx_pending = sent.tx_pending;
+            }
+            Err(error) => {
+                state.drain_fired();
+                return Err(error);
             }
         }
-        state.retry_rx();
-        let mut turn = state.stack.receive(now, self.config.ingress_budget);
         state.drain_fired();
-        if let Ok(ref mut turn) = turn {
-            match state.stack.send() {
-                Ok(sent) => {
-                    turn.tx_accepted += early_accepted + sent.tx_accepted;
-                    turn.tx_pending = sent.tx_pending;
-                }
-                Err(error) => {
-                    state.drain_fired();
-                    return Err(error);
-                }
-            }
-            state.drain_fired();
-        }
-        turn
+        Ok(turn)
     }
 
     pub fn poll_at(&mut self) -> Option<Instant> {
@@ -403,13 +391,19 @@ impl NetworkState {
             return;
         }
         let was_pending = socket.held_rx.is_some();
-        // A pending retry may run while armed; tcp_mut would fire another token.
+        // A pending retry may run while armed, and tcp_mut would also fire an armed TX token.
+        let tx_armed = socket.socket.disarm_tx(&mut self.stack);
         socket.socket.disarm_rx(&mut self.stack);
         socket.receive(&mut self.stack, &mut entry.rx, &mut self.udp_rx_dropped);
         socket.fired(&mut self.stack, &self.to_control);
         socket
             .socket
             .arm_rx(&mut self.stack, ready_token(index, RX_SIDE));
+        if tx_armed && !socket.backlog.is_empty() {
+            socket
+                .socket
+                .arm_tx(&mut self.stack, ready_token(index, TX_SIDE));
+        }
         if socket.held_rx.is_some() {
             if !was_pending {
                 self.rx_pending.push(index);
@@ -603,7 +597,19 @@ impl NetworkState {
             if matches!(op, Op::Close { unread: false, .. })
                 && let Socket::Tcp { handle, .. } = &socket.socket
             {
+                let rx_armed = socket.socket.disarm_rx(&mut self.stack);
+                let tx_armed = socket.socket.disarm_tx(&mut self.stack);
                 self.stack.tcp_mut(handle).limit_retries();
+                if rx_armed {
+                    socket
+                        .socket
+                        .arm_rx(&mut self.stack, ready_token(index, RX_SIDE));
+                }
+                if tx_armed {
+                    socket
+                        .socket
+                        .arm_tx(&mut self.stack, ready_token(index, TX_SIDE));
+                }
             }
             if socket.deferred.is_none() || matches!(op, Op::Close { .. }) {
                 socket.deferred = Some(op);
@@ -692,7 +698,13 @@ impl NetworkState {
                 if graceful && !socket.backlog.is_empty() && !socket.has_unread_rx() {
                     socket.socket.disarm_rx(&mut self.stack);
                     if let Socket::Tcp { handle, .. } = &socket.socket {
+                        let tx_armed = socket.socket.disarm_tx(&mut self.stack);
                         self.stack.tcp_mut(handle).limit_retries();
+                        if tx_armed {
+                            socket
+                                .socket
+                                .arm_tx(&mut self.stack, ready_token(index, TX_SIDE));
+                        }
                     }
                     socket.session = None;
                     socket.held_rx = None;
