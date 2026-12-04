@@ -1156,8 +1156,16 @@ impl TcpSet<'_> {
 
     #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn check_flow_index(&self) {
-        assert_eq!(self.flow_slots.len(), self.sockets.len());
-        let mut seen = vec![false; self.sockets.len()];
+        let len = self.sockets.len();
+        assert_eq!(self.flow_slots.len(), len);
+        let mut seen_stack = [false; 64];
+        let mut seen_heap;
+        let seen: &mut [bool] = if len <= seen_stack.len() {
+            &mut seen_stack[..len]
+        } else {
+            seen_heap = vec![false; len];
+            &mut seen_heap
+        };
         for (&word, &index) in &self.exact {
             let index = index as usize;
             assert!(!seen[index], "TCP slot holds two flows");
@@ -1192,7 +1200,14 @@ impl TcpSet<'_> {
                 index = slot.next;
             }
         }
-        let mut dirty = vec![false; self.sockets.len()];
+        let mut dirty_stack = [false; 64];
+        let mut dirty_heap;
+        let dirty: &mut [bool] = if len <= dirty_stack.len() {
+            &mut dirty_stack[..len]
+        } else {
+            dirty_heap = vec![false; len];
+            &mut dirty_heap
+        };
         for &index in &self.dirty_list {
             assert!(!dirty[index], "TCP dirty list contains a duplicate");
             dirty[index] = true;

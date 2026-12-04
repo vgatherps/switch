@@ -175,6 +175,132 @@ fn established_connection_uses_changed_peer_mac() {
 }
 
 #[switch_test_support::pinned_test]
+fn garp_tor_mac_flip_invalidates_warm_tcp_template_without_stall() {
+    with_eal(|eal| {
+        let mut pair = Pair::new(
+            eal,
+            ["garpmaca", "garpmacb"],
+            [pair::config(Side::A), pair::config(Side::B)],
+            T0,
+        );
+        let ([a, b], _) = pair::establish(&mut pair, Side::A);
+        pair.b.tcp_mut(&b).set_ack_delay(None);
+
+        // Warm up TcpTemplate on A with an initial order to Side::B.mac().
+        assert_eq!(pair.a.tcp_mut(&a).send_slice(b"order-1").unwrap(), 7);
+        let mut saw_initial_mac = false;
+        pair.drive(
+            |dir, bytes| {
+                if dir == pair::Dir::AToB {
+                    let eth = EthernetFrame::new_checked(bytes).unwrap();
+                    assert_eq!(eth.dst_addr(), Side::B.mac());
+                    saw_initial_mac = true;
+                }
+            },
+            |a_stack, _| {
+                if a_stack.tcp(&a).send_queue() == 0 {
+                    pair::App::Done
+                } else {
+                    pair::App::Idle
+                }
+            },
+        );
+        assert!(saw_initial_mac);
+        assert_eq!(drain_bytes(pair.b.tcp_mut(&b)).unwrap(), b"order-1");
+
+        // ToR failover #1: broadcast Gratuitous ARP Request announcing new MAC for Side::B.ip().
+        let tor_mac_1 = EthernetAddress([0x02, 0xca, 0xfe, 0x00, 0x00, 0x01]);
+        let garp_request = arp(
+            ArpOperation::Request,
+            EthernetAddress::BROADCAST,
+            (tor_mac_1, Side::B.ip()),
+            (EthernetAddress::BROADCAST, Side::B.ip()),
+        );
+        pair.inject(Side::A, &[garp_request]);
+        let turn = pair.a.turn(pair.now(), pair::BUDGET).unwrap();
+        assert_eq!((turn.rx_received, turn.rx_processed, turn.tx_accepted), (1, 1, 0));
+
+        // Next outgoing order must immediately use tor_mac_1 without dropping or stalling.
+        assert_eq!(pair.a.tcp_mut(&a).send_slice(b"order-2").unwrap(), 7);
+        assert_eq!(pair.a.send().unwrap().tx_accepted, 1);
+        let mut order2_frame = Vec::new();
+        assert_eq!(
+            pair.drain_tx(Side::A, |bytes| {
+                let eth = EthernetFrame::new_checked(bytes).unwrap();
+                assert_eq!(
+                    (eth.src_addr(), eth.dst_addr(), eth.ethertype()),
+                    (Side::A.mac(), tor_mac_1, EthernetProtocol::Ipv4)
+                );
+                let caps = ChecksumCapabilities::default();
+                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                let tcp = TcpRepr::parse(
+                    &TcpPacket::new_checked(ip.payload()).unwrap(),
+                    &Side::A.ip().into(),
+                    &Side::B.ip().into(),
+                    &caps,
+                )
+                .unwrap();
+                assert_eq!(tcp.payload, b"order-2");
+                order2_frame = bytes.to_vec();
+            }),
+            1
+        );
+        // Simulate ToR switching the frame to B (rewriting L2 dst MAC to B's NIC MAC).
+        EthernetFrame::new_unchecked(&mut order2_frame).set_dst_addr(Side::B.mac());
+        pair.inject(Side::B, &[order2_frame]);
+        pair.round(|_, _| {});
+        pair.a.turn(pair.now(), pair::BUDGET).unwrap();
+        assert_eq!(drain_bytes(pair.b.tcp_mut(&b)).unwrap(), b"order-2");
+        assert_eq!(pair.a.tcp(&a).send_queue(), 0);
+        assert_eq!(pair.a.tcp(&a).retransmits(), 0);
+
+        // ToR failover #2: broadcast Gratuitous ARP Reply flipping MAC again (RFC 5227 / Linux arp_is_garp).
+        let tor_mac_2 = EthernetAddress([0x02, 0xca, 0xfe, 0x00, 0x00, 0x02]);
+        let garp_reply = arp(
+            ArpOperation::Reply,
+            EthernetAddress::BROADCAST,
+            (tor_mac_2, Side::B.ip()),
+            (tor_mac_2, Side::B.ip()),
+        );
+        pair.inject(Side::A, &[garp_reply]);
+        let turn = pair.a.turn(pair.now(), pair::BUDGET).unwrap();
+        assert_eq!((turn.rx_received, turn.rx_processed, turn.tx_accepted), (1, 1, 0));
+
+        assert_eq!(pair.a.tcp_mut(&a).send_slice(b"order-3").unwrap(), 7);
+        assert_eq!(pair.a.send().unwrap().tx_accepted, 1);
+        let mut order3_frame = Vec::new();
+        assert_eq!(
+            pair.drain_tx(Side::A, |bytes| {
+                let eth = EthernetFrame::new_checked(bytes).unwrap();
+                assert_eq!(eth.dst_addr(), tor_mac_2);
+                let caps = ChecksumCapabilities::default();
+                let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+                let tcp = TcpRepr::parse(
+                    &TcpPacket::new_checked(ip.payload()).unwrap(),
+                    &Side::A.ip().into(),
+                    &Side::B.ip().into(),
+                    &caps,
+                )
+                .unwrap();
+                assert_eq!(tcp.payload, b"order-3");
+                order3_frame = bytes.to_vec();
+            }),
+            1
+        );
+        EthernetFrame::new_unchecked(&mut order3_frame).set_dst_addr(Side::B.mac());
+        pair.inject(Side::B, &[order3_frame]);
+        pair.round(|_, _| {});
+        pair.a.turn(pair.now(), pair::BUDGET).unwrap();
+        assert_eq!(drain_bytes(pair.b.tcp_mut(&b)).unwrap(), b"order-3");
+        assert_eq!(pair.a.tcp(&a).send_queue(), 0);
+        assert_eq!(pair.a.tcp(&a).retransmits(), 0);
+
+        drop((a, b));
+        assert_eq!(pair.close(), 0);
+    });
+}
+
+#[switch_test_support::pinned_test]
 fn zero_neighbor_capacity_is_invalid_config() {
     with_eal(|eal| {
         let fixture = RingPort::new("nbrzero", 16, 16);

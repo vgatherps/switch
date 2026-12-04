@@ -190,3 +190,59 @@ fn udp_token_fires_on_a_queued_datagram_only() {
         pair.close();
     })
 }
+
+#[switch_test_support::pinned_test]
+fn ready_keys_reject_stale_and_cross_stack_use_and_sub_ms_rto_configures_socket() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    with_eal(|eal| {
+        let mut pair = udp_pair(eal);
+        let ([tcp_a, tcp_b], _) = establish_sized(&mut pair, Side::A, SMALL);
+        let key_a = pair.a.tcp_ready_key(&tcp_a);
+
+        // Stack::set_min_rto / set_initial_rto configure sub-ms datacenter RTO.
+        pair.a.set_min_rto(&tcp_a, Duration::from_micros(250));
+        pair.a.set_initial_rto(&tcp_a, Duration::from_micros(500));
+        assert_eq!(pair.a.tcp(&tcp_a).min_rto(), Duration::from_micros(250));
+        assert_eq!(pair.a.tcp(&tcp_a).initial_rto(), Duration::from_micros(500));
+
+        // Cross-stack TcpReadyKey must panic even in release builds.
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.b.arm_tcp(key_a, ReadySide::Rx, 1);
+        }))
+        .is_err());
+
+        // Stale TcpReadyKey after remove_tcp (and slot reuse) must panic.
+        pair.a.remove_tcp(tcp_a);
+        let _reused_tcp = pair.a.add_tcp(pair::tcp_socket_sized(SMALL)).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.a.arm_tcp(key_a, ReadySide::Rx, 2);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.a.disarm_tcp(key_a, ReadySide::Rx);
+        }))
+        .is_err());
+
+        // Same for UdpReadyKey: cross-stack and stale after remove_udp + slot reuse.
+        let ua = pair.a.add_udp(udp_config(PORT)).unwrap();
+        let ukey_a = pair.a.udp_ready_key(&ua);
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.b.arm_udp(ukey_a, 1);
+        }))
+        .is_err());
+        pair.a.remove_udp(ua);
+        let _reused_udp = pair.a.add_udp(udp_config(PORT)).unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.a.arm_udp(ukey_a, 2);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            pair.a.disarm_udp(ukey_a);
+        }))
+        .is_err());
+
+        drop((tcp_b, _reused_tcp, _reused_udp));
+        pair.close();
+    });
+}
