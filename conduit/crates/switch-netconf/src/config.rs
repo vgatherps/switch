@@ -1,8 +1,11 @@
+use crate::addr::{is_unicast_ipv4, Ipv4Cidr, MacAddr};
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use smoltcp::iface::{OwnedIpv4, PathMtu, PathMtus, MIN_IP_MTU};
-use smoltcp::wire::{EthernetAddress, IpAddress, Ipv4Address, Ipv4Cidr};
-use std::{fmt, fs, path::Path, str::FromStr};
+use std::{fmt, fs, net::Ipv4Addr, path::Path, str::FromStr};
+
+/// Smallest port or path IP MTU accepted: 48-byte minimum TCP MSS + 40 bytes of IPv4/TCP headers.
+const MIN_IP_MTU: u16 = 88;
+const MULTICAST_RANGE: (u32, u32) = (0xe000_0000, 0xefff_ffff);
 
 /// Error for a card or path MTU below `MIN_IP_MTU`.
 const MTU_TOO_SMALL: &str = "must be at least 88 (48-byte minimum TCP MSS + 40 bytes of headers)";
@@ -20,13 +23,13 @@ pub struct Config {
     pub device: Device,
     /// The card's MAC address: required for a PCI card, `None` (`null`) for a vdev.
     /// Opening a PCI card fails if the card reports a different address.
-    pub mac: Option<EthernetAddress>,
+    pub mac: Option<MacAddr>,
     /// The program's address and subnet.
     pub ipv4: Ipv4Cidr,
     /// The router for destinations outside the subnet, or `None`. A unicast address inside
     /// the subnet, other than `ipv4`'s address and the subnet's network and broadcast
     /// addresses.
-    pub gateway: Option<Ipv4Address>,
+    pub gateway: Option<Ipv4Addr>,
     /// IPv4 addresses the network stack owns besides `ipv4`: single addresses (/32) and prefixes. Sorted,
     /// none inside another (duplicates and contained entries are dropped on load). Ownership
     /// only: `ipv4` keeps routing, the subnet broadcast and the default source.
@@ -239,7 +242,7 @@ impl TryFrom<JsonConfig> for Config {
         if json.version != 1 {
             return Err(error("version", "must be 1"));
         }
-        let mut config = Self {
+        let config = Self {
             device: json.device,
             mac: json
                 .mac
@@ -265,9 +268,7 @@ impl TryFrom<JsonConfig> for Config {
             descriptors: json.descriptors,
             eal: json.eal,
         };
-        validate(&config)?;
-        config.owned_ipv4 = merge_owned(config.owned_ipv4);
-        Ok(config)
+        config.validate_and_normalize()
     }
 }
 
@@ -276,7 +277,7 @@ impl From<Config> for JsonConfig {
         Self {
             version: 1,
             device: config.device,
-            mac: config.mac.map(mac_string),
+            mac: config.mac.map(|m| m.to_string()),
             ipv4: config.ipv4.to_string(),
             gateway: config.gateway.map(|g| g.to_string()),
             owned_ipv4: config.owned_ipv4.iter().map(ToString::to_string).collect(),
@@ -335,11 +336,11 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     if config.mac.is_some_and(|mac| !mac.is_unicast()) {
         return Err(error("mac", "Ethernet address must be unicast"));
     }
-    if !IpAddress::Ipv4(config.ipv4.address()).is_unicast() {
+    if !is_unicast_ipv4(config.ipv4.address()) {
         return Err(error("ipv4", "IPv4 address must be unicast"));
     }
     if let Some(gateway) = config.gateway {
-        if !IpAddress::Ipv4(gateway).is_unicast() {
+        if !is_unicast_ipv4(gateway) {
             return Err(error("gateway", "gateway must be unicast"));
         }
         if !config.ipv4.contains_addr(&gateway) {
@@ -400,24 +401,35 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// First and last address of `cidr`'s whole range.
-fn interval(cidr: Ipv4Cidr) -> (u32, u32) {
-    let start = u32::from(cidr.network().address());
-    (
-        start,
-        start
-            | u32::MAX
-                .checked_shr(u32::from(cidr.prefix_len()))
-                .unwrap_or(0),
-    )
-}
-
-/// Each entry against the rules `Stack::new` applies (`OwnedIpv4::new`), one at a time so the
-/// error names the entry.
+/// Validates each `owned_ipv4` entry against the same rules `Stack::new` applies (`OwnedIpv4::new`).
 fn validate_owned(config: &Config) -> Result<(), ConfigError> {
+    let gateway_bits = config.gateway.map(u32::from);
+    let broadcast_bits = config.ipv4.broadcast().map(u32::from);
     for (index, cidr) in config.owned_ipv4.iter().enumerate() {
-        OwnedIpv4::new(&[*cidr], config.ipv4, config.gateway)
-            .map_err(|message| error(&format!("owned_ipv4[{index}]"), message))?;
+        let field = format!("owned_ipv4[{index}]");
+        if *cidr != cidr.network() {
+            return Err(error(&field, "owned IPv4 prefix has host bits set"));
+        }
+        let (start, end) = cidr.interval();
+        let holds = |addr: u32| start <= addr && addr <= end;
+        if holds(0)
+            || holds(u32::MAX)
+            || (start <= MULTICAST_RANGE.1 && MULTICAST_RANGE.0 <= end)
+        {
+            return Err(error(&field, "owned IPv4 addresses must be unicast"));
+        }
+        if gateway_bits.is_some_and(holds) {
+            return Err(error(
+                &field,
+                "owned IPv4 addresses must not include the gateway",
+            ));
+        }
+        if broadcast_bits.is_some_and(holds) {
+            return Err(error(
+                &field,
+                "owned IPv4 addresses must not include the subnet's broadcast address",
+            ));
+        }
     }
     Ok(())
 }
@@ -425,12 +437,12 @@ fn validate_owned(config: &Config) -> Result<(), ConfigError> {
 /// Sorted by first address, with duplicates and entries inside another dropped: two prefixes are
 /// either disjoint or one holds the other.
 fn merge_owned(mut owned: Vec<Ipv4Cidr>) -> Vec<Ipv4Cidr> {
-    owned.sort_by_key(|cidr| (interval(*cidr).0, cidr.prefix_len()));
+    owned.sort_by_key(|cidr| (cidr.interval().0, cidr.prefix_len()));
     let mut merged: Vec<Ipv4Cidr> = Vec::with_capacity(owned.len());
     for cidr in owned {
         if merged
             .last()
-            .is_none_or(|last| interval(*last).1 < interval(cidr).0)
+            .is_none_or(|last| last.interval().1 < cidr.interval().0)
         {
             merged.push(cidr);
         }
@@ -438,16 +450,14 @@ fn merge_owned(mut owned: Vec<Ipv4Cidr>) -> Vec<Ipv4Cidr> {
     merged
 }
 
-/// Colon-separated lowercase hex, as sysfs prints it (smoltcp's Display uses dashes).
-fn mac_string(mac: EthernetAddress) -> String {
-    let b = mac.0;
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5]
-    )
-}
-
 impl Config {
+    /// Validates every field and sorts/merges `owned_ipv4` in place.
+    pub(crate) fn validate_and_normalize(mut self) -> Result<Self, ConfigError> {
+        validate(&self)?;
+        self.owned_ipv4 = merge_owned(self.owned_ipv4);
+        Ok(self)
+    }
+
     /// Parse and validate a config from JSON text. Owned addresses are sorted and merged.
     pub fn from_json(json: &str) -> Result<Self, ConfigError> {
         serde_json::from_str(json).map_err(|e| ConfigError(e.to_string()))
@@ -479,13 +489,35 @@ impl Config {
     /// # Panics
     ///
     /// On a hand-built `Config` whose `mtu` or path rules break the file's rules.
-    pub fn path_mtu(&self, addr: Ipv4Address) -> u16 {
-        let rules: Vec<PathMtu> = self.paths.iter()
-            .map(|rule| PathMtu { prefix: rule.prefix, mtu: rule.mtu })
-            .collect();
-        PathMtus::new(&rules, self.ipv4, self.mtu)
-            .expect("validated config has a valid path table")
-            .ip_mtu(addr)
+    pub fn path_mtu(&self, addr: Ipv4Addr) -> u16 {
+        assert!(self.mtu >= MIN_IP_MTU, "port IP MTU {MTU_TOO_SMALL}");
+        let mut best_len: i16 = -1;
+        let mut best_mtu = self.mtu;
+        let subnet = self.ipv4.network();
+        let mut subnet_explicit = false;
+        for (index, rule) in self.paths.iter().enumerate() {
+            assert!(rule.mtu >= MIN_IP_MTU, "path MTU {MTU_TOO_SMALL}");
+            assert_eq!(rule.prefix, rule.prefix.network(), "path prefix has host bits set");
+            assert!(
+                !self.paths[..index].iter().any(|earlier| earlier.prefix == rule.prefix),
+                "duplicate path prefix"
+            );
+            if rule.prefix == subnet {
+                subnet_explicit = true;
+            }
+            if rule.prefix.contains_addr(&addr) && i16::from(rule.prefix.prefix_len()) > best_len {
+                best_len = i16::from(rule.prefix.prefix_len());
+                best_mtu = rule.mtu.min(self.mtu);
+            }
+        }
+        if !self.paths.is_empty()
+            && !subnet_explicit
+            && subnet.contains_addr(&addr)
+            && i16::from(subnet.prefix_len()) > best_len
+        {
+            best_mtu = self.mtu;
+        }
+        best_mtu
     }
 }
 
@@ -502,7 +534,7 @@ impl fmt::Display for Config {
         writeln!(
             f,
             "mac: {}",
-            self.mac.map_or_else(|| "device".into(), mac_string)
+            self.mac.map_or_else(|| "device".into(), |m| m.to_string())
         )?;
         writeln!(f, "ipv4: {}", self.ipv4)?;
         writeln!(

@@ -28,6 +28,20 @@ impl<T> Holder<T> {
     }
 }
 
+/// Wildcard and tuple argument patterns.
+#[switch_runtime::task]
+async fn destructured(_: u8, (mut left, (_, right)): (u32, (u8, u32)), out: Rc<Cell<u32>>) {
+    left += right;
+    out.set(out.get() + left);
+}
+
+/// Rust 2024 precise capture (`+ use<...>`).
+#[switch_runtime::task]
+fn precise_capture<T: 'static>(out: Rc<Cell<u32>>, value: u32) -> impl Future<Output = ()> + use<T> {
+    let _ = PhantomData::<T>;
+    async move { out.set(out.get() + value) }
+}
+
 fn main() {
     let mut runtime = switch_runtime::Runtime::new(0);
     let spawner = runtime.spawner();
@@ -36,6 +50,8 @@ fn main() {
     spawner.spawn(local(count.clone())).unwrap();
     spawner.spawn(Holder::<u8>::bump(count.clone())).unwrap();
     spawner.spawn(Holder::<String>::bump(count.clone())).unwrap();
+    spawner.spawn(destructured(9, (4, (1, 6)), count.clone())).unwrap();
+    spawner.spawn(precise_capture::<u16>(count.clone(), 5)).unwrap();
     while runtime.poll(0).unwrap().live_tasks != 0 {}
-    assert_eq!(count.get(), 3);
+    assert_eq!(count.get(), 18);
 }

@@ -1,7 +1,7 @@
 //! Per-runtime block pools.
 //!
 //! Each runtime that spawns a task key owns one [`RuntimePool`], listed in its
-//! executor: a switch-depot of slot numbers and the blocks those slots live in. A task
+//! executor: a slot depot of slot numbers and the blocks those slots live in. A task
 //! key is the `TypeId` of (marker type, future type); `#[switch_runtime::task]` makes the
 //! marker unique per function and instantiation, so a pool and its blocks only
 //! ever hold one future type. A pool allocates its own blocks, which stay its
@@ -10,7 +10,7 @@
 //! All access is on the owning thread, through raw pointers, with no reference
 //! held across user code (a task factory may spawn recursively).
 
-use switch_depot::DynDepot;
+use crate::depot::DynDepot;
 
 use super::block::{BlockSpec, Meta};
 use super::header::TaskHeader;

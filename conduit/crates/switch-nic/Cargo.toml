@@ -16,7 +16,6 @@ switch-open.workspace = true
 switch-netconf.workspace = true
 dpdk-smoltcp.workspace = true
 switch-dpdk-sys.workspace = true
-switch-sockperf-wire.workspace = true
 libc.workspace = true
 mimalloc.workspace = true
 

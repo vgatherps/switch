@@ -1,28 +1,21 @@
-use crate::intrusive::{IntrusiveLinks, Linked, ListLinked, NIL, Timed};
-use crate::timer_wheel::{TimerWheel, WheelEntry, WheelPosition};
+use crate::timer_wheel::{NIL, TimerWheel, WheelEntry, WheelLinks, WheelPosition};
 
 pub struct Entry {
-    links: IntrusiveLinks,
+    links: WheelLinks,
     deadline: u64,
     position: WheelPosition,
 }
 
-impl Linked for Entry {
-    fn links(&self) -> &IntrusiveLinks {
-        &self.links
-    }
-    fn links_mut(&mut self) -> &mut IntrusiveLinks {
-        &mut self.links
-    }
-}
-
-impl Timed for Entry {
+impl WheelEntry for Entry {
     fn deadline(&self) -> u64 {
         self.deadline
     }
-}
-
-impl WheelEntry for Entry {
+    fn wheel_links(&self) -> &WheelLinks {
+        &self.links
+    }
+    fn wheel_links_mut(&mut self) -> &mut WheelLinks {
+        &mut self.links
+    }
     fn wheel_position(&self) -> WheelPosition {
         self.position
     }
@@ -35,7 +28,7 @@ pub fn entries(deadlines: impl IntoIterator<Item = u64>) -> Vec<Entry> {
     deadlines
         .into_iter()
         .map(|deadline| Entry {
-            links: IntrusiveLinks::new(),
+            links: WheelLinks::new(),
             deadline,
             position: WheelPosition::Unlinked,
         })
@@ -73,8 +66,8 @@ pub fn advance(state: &mut (TimerWheel, Vec<Entry>, Vec<u32>), now: u64) {
 fn assert_detached(entries: &[Entry]) {
     for entry in entries {
         assert_eq!(entry.wheel_position(), WheelPosition::Unlinked);
-        assert_eq!(entry.prev(), NIL);
-        assert_eq!(entry.next(), NIL);
+        assert_eq!(entry.wheel_links().prev, NIL);
+        assert_eq!(entry.wheel_links().next, NIL);
     }
 }
 

@@ -3,7 +3,7 @@ use std::fmt;
 use switch_netconf::{Config, Device};
 use dpdk_smoltcp::smoltcp::iface::PathMtu;
 use dpdk_smoltcp::smoltcp::time::{Duration, Instant};
-use dpdk_smoltcp::smoltcp::wire::{EthernetAddress, Ipv4Address};
+use dpdk_smoltcp::smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
 use dpdk_smoltcp::{
     device_info, os_random_seed, port_by_name, DeviceInfo, Eal, EalError, Port, PortError,
     PortOpenError, Stack, StackConfig, StackError,
@@ -477,20 +477,22 @@ pub unsafe fn open(
             })
         }
     };
+    let to_smoltcp = |cidr: switch_netconf::Ipv4Cidr| Ipv4Cidr::new(cidr.address(), cidr.prefix_len());
     let paths: Vec<PathMtu> = config
         .paths
         .iter()
         .map(|rule| PathMtu {
-            prefix: rule.prefix,
+            prefix: to_smoltcp(rule.prefix),
             mtu: rule.mtu,
         })
         .collect();
+    let owned_ipv4: Vec<Ipv4Cidr> = config.owned_ipv4.iter().copied().map(to_smoltcp).collect();
     let stack_config = StackConfig {
         ethernet: EthernetAddress(device.mac),
-        ipv4: config.ipv4,
+        ipv4: to_smoltcp(config.ipv4),
         gateway: config.gateway,
         paths: &paths,
-        owned_ipv4: &config.owned_ipv4,
+        owned_ipv4: &owned_ipv4,
         random_seed: seed,
         neighbor_capacity: sizing.neighbor_capacity,
         max_sockets: sizing.max_sockets,
@@ -552,6 +554,7 @@ pub unsafe fn open(
 fn check_mac(config: &Config, device: [u8; 6]) -> Result<(), OpenError> {
     if matches!(&config.device, Device::Pci(_)) {
         if let Some(expected) = config.mac {
+            let expected = EthernetAddress(expected.0);
             let actual = EthernetAddress(device);
             if expected != actual {
                 return Err(OpenError::MacMismatch {

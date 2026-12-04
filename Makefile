@@ -7,8 +7,8 @@ vendor-check:
 
 # Crates that build and test without DPDK. switch-tls without features (its
 # `switch-net` feature needs DPDK).
-HOST_PACKAGES = switch-runtime switch switch-examples switch-macros switch-depot switch-frame shared-memory slice_ringbuffer switch-ws switch-tls \
-	ceph-rseq ceph-ring ceph-fifo ceph-proto ceph-control
+HOST_PACKAGES = switch-runtime switch switch-examples switch-macros switch-frame shared-memory slice_ringbuffer switch-ws switch-tls \
+	ceph-rseq ceph-ring ceph-fifo
 
 # Then the vendored smoltcp tests (TIMEOUT is cleared: GNU timeout is not on macOS) and the EC2
 # host setup script's tests (deploy/README.md).
@@ -36,4 +36,6 @@ miri:
 	MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p switch-runtime --lib --test oneshot_join
 	cargo +nightly miri test -p switch-frame
 	MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p switch-frame
+	cargo +nightly miri test -p slice_ringbuffer --lib
+	MIRIFLAGS=-Zmiri-tree-borrows cargo +nightly miri test -p slice_ringbuffer --lib
 	cargo +nightly miri test -p switch-ws --lib

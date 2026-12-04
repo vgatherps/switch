@@ -1,11 +1,11 @@
-error: `#[switch_runtime::task]` arguments must be plain identifiers
- --> tests/ui/fail_arguments.rs:2:23
+error: `#[switch_runtime::task]` arguments must be identifiers, `_`, or tuples of them
+ --> tests/ui/fail_arguments.rs:7:23
   |
-2 | async fn destructured((left, right): (u8, u8)) {
-  |                       ^^^^^^^^^^^^^
+7 | async fn destructured(Pair { left, right }: Pair) {
+  |                       ^^^^^^^^^^^^^^^^^^^^
 
-error: `#[switch_runtime::task]` arguments must be plain identifiers
- --> tests/ui/fail_arguments.rs:7:17
-  |
-7 | async fn by_ref(ref value: u8) {
-  |                 ^^^
+error: `#[switch_runtime::task]` arguments must be identifiers, `_`, or tuples of them
+  --> tests/ui/fail_arguments.rs:12:17
+   |
+12 | async fn by_ref(ref value: u8) {
+   |                 ^^^^^^^^^

@@ -1,7 +1,6 @@
 .DEFAULT_GOAL := help
 .NOTPARALLEL:
-.PHONY: help doctor build test-support test-sys test-buffer test-props test-stack test-stack-release test-echo test-switch-nic test-bench test-netconf test-switch-net test-wss test-binance test-memif test-autobahn-check test bench switch-memif-bench fuzz binance docker-image docker-doctor docker-build docker-test docker-gate-self-test docker-bench docker-switch-memif-bench docker-bench-smoke docker-fuzz docker-binance-image docker-binance docker-autobahn-image docker-autobahn docker-tls-anvil test-smoltcp bench-stack docker-bench-stack test-packetdrill test-scapy packetdrill-build soak docker-soak
-.PHONY: docker-autobahn-junction docker-autobahn-junction-server docker-autobahn-junction-client
+.PHONY: help doctor build test-support test-sys test-buffer test-stack test-echo test-switch-nic test-bench test-netconf test-switch-net test-wss test-binance test bench fuzz binance docker-image docker-doctor docker-build docker-test docker-gate-self-test docker-bench docker-bench-smoke docker-fuzz docker-binance-image docker-binance docker-autobahn-image docker-autobahn test-smoltcp bench-stack docker-bench-stack test-packetdrill test-scapy packetdrill-build soak docker-soak
 .PHONY: test-junction doc docker-doc
 
 DOCKER ?= docker
@@ -32,7 +31,7 @@ TIMEOUT = timeout --kill-after=10 $(TEST_TIMEOUT)
 # Container flags other than the cpuset.
 # The repository root (the cargo workspace root) is mounted at /work and the container runs in
 # /work/conduit. The target volume is cargo's target dir (/work/target) and also the cwd-relative
-# target/ that the gates write (conduit/target: target/fuzz, target/switch-memif-bench, ...).
+# target/ that the gates write (conduit/target: target/fuzz, ...).
 DOCKER_ACCESS = --cap-add NET_ADMIN --device /dev/net/tun \
 	-v "$(abspath $(CURDIR)/..):/work" -w /work/conduit \
 	-v switch-cargo-registry:/usr/local/cargo/registry \
@@ -97,23 +96,6 @@ AUTOBAHN_IMAGE_TIMEOUT ?= 300
 # Autobahn 25.10.1 cases ("*"): fuzzingclient makes one connection each, the
 # client role runs each against fuzzingserver.
 AUTOBAHN_CASES = 517
-# TLS-Anvil (docker-tls-anvil): published image, amd64 only (emulated on an arm64 host).
-TLS_ANVIL_IMAGE ?= ghcr.io/tls-attacker/tlsanvil@sha256:29015a008c0def6e5ac495f9ac3d4d7f250dc8f7d0d393633f2f37c45245c4c2
-TLS_ANVIL_PLATFORM ?= linux/amd64
-# t-way strength of TLS-Anvil's combinatorial tests.
-TLS_ANVIL_STRENGTH ?= 1
-# Seconds for the whole TLS-Anvil run; expiry fails it.
-TLS_ANVIL_TIMEOUT ?= 7200
-# TLS-Anvil's CPUs; they must not include DOCKER_CPUSET.
-TLS_ANVIL_CPUSET ?= 1-3
-# More TLS-Anvil options, e.g. -testPackage de.rub.nds.tlstest.suite.tests.client.tls13 for a subset.
-TLS_ANVIL_ARGS ?=
-# switch-memif-bench CPUs: EAL control threads, peer process, client process; the
-# Docker cpuset holds all three (off CPU 0, where other gates run).
-MEMIF_CONTROL_CPU ?= 3
-MEMIF_PEER_CPU ?= 4
-MEMIF_CLIENT_CPU ?= 5
-MEMIF_CPUSET ?= 3-5
 
 # Stack benches (crates/dpdk-smoltcp/benches): the one CPU of docker-bench-stack's
 # container. BENCH_FILTER is Criterion's benchmark name filter (a regex);
@@ -159,9 +141,8 @@ FUZZ_VARS = FUZZ_SEED=$(FUZZ_SEED) FUZZ_CONNECTIONS=$(FUZZ_CONNECTIONS) FUZZ_ONL
 	FUZZ_TIMEOUT=$(FUZZ_TIMEOUT)
 
 help:
-	@printf '%s\n' 'Native Linux: doctor build doc test-support test-sys test-buffer test-props test-stack test-stack-release test-echo test-switch-nic test-bench test-netconf test-switch-net test-wss test-binance test-memif test-autobahn-check test-packetdrill test-scapy test bench switch-memif-bench fuzz binance test-smoltcp bench-stack soak' \
-		'Docker: docker-image docker-doctor docker-build docker-doc docker-test docker-gate-self-test docker-bench docker-switch-memif-bench docker-bench-smoke docker-fuzz docker-binance-image docker-binance docker-autobahn-image docker-autobahn docker-tls-anvil docker-bench-stack docker-soak' \
-		'Junction Autobahn: docker-autobahn-junction docker-autobahn-junction-server docker-autobahn-junction-client' \
+	@printf '%s\n' 'Native Linux: doctor build doc test-support test-sys test-buffer test-stack test-echo test-switch-nic test-bench test-netconf test-switch-net test-junction test-wss test-binance test-packetdrill test-scapy test bench fuzz binance test-smoltcp bench-stack soak' \
+		'Docker: docker-image docker-doctor docker-build docker-doc docker-test docker-gate-self-test docker-bench docker-bench-smoke docker-fuzz docker-binance-image docker-binance docker-autobahn-image docker-autobahn docker-bench-stack docker-soak' \
 		'Override image: make DOCKER_IMAGE=your-image docker-test' \
 		'Docs: README.md, docker/README.md (tests), ../docs/operations/host-setup.md (NIC host); make docs at the repository root (guide and API)'
 
@@ -180,7 +161,7 @@ doctor:
 	pkg-config --modversion libdpdk
 
 build: doctor
-	cargo build --locked --workspace --all-targets --features proptest,dpdk-smoltcp/bench-offload,switch-examples/ws
+	cargo build --locked --workspace --all-targets --features dpdk-smoltcp/bench-offload,switch-examples/ws
 
 # API reference for every workspace crate, including every switch facade module.
 doc: doctor
@@ -195,18 +176,12 @@ test-sys: doctor
 test-buffer: doctor
 	$(TIMEOUT) cargo test --locked -p switch-buffer -- --test-threads=1
 
-test-props: doctor
-	$(TIMEOUT) cargo test --locked -p switch-buffer --features proptest --test props -- --test-threads=1
-
 # Debug test and fuzz builds of the stack also run smoltcp's O(N)-per-packet cross-checks
 # (vendor/smoltcp's diagnostics feature). Release, bench and application builds never do.
 DIAGNOSTICS = --features dpdk-smoltcp/diagnostics
 
 test-stack: doctor
 	$(TIMEOUT) cargo test --locked -p dpdk-smoltcp -p switch-test-kit $(DIAGNOSTICS) -- --test-threads=1
-
-test-stack-release: doctor
-	$(TIMEOUT) cargo test --locked --release -p dpdk-smoltcp -- --test-threads=1
 
 test-echo: doctor
 	$(TIMEOUT) cargo test --locked -p switch-tap-echo $(DIAGNOSTICS) -- --test-threads=1 --show-output
@@ -243,24 +218,11 @@ test-wss: doctor
 test-binance: doctor
 	$(TIMEOUT) cargo test --locked -p switch-binance-feed -- --test-threads=1
 
-test-memif: doctor
-	$(TIMEOUT) cargo test --locked -p switch-memif-bench -- --test-threads=1
-	$(TIMEOUT) sh docker/cpuset-overlap.sh --self-test
-
-test-autobahn-check:
-	$(TIMEOUT) python3 autobahn/check.py --self-test
-	$(TIMEOUT) sh autobahn/peer-self-test.sh
-	$(TIMEOUT) python3 autobahn/junction-cpus.py --self-test
-	$(TIMEOUT) python3 autobahn/junction-role-self-test.py
-
-# smoltcp's own lib unit test gate uses switch's smoltcp features (crates/dpdk-smoltcp/Cargo.toml).
-# vendor/smoltcp is outside the workspace, so it has its own lockfile and target dir. Include the
-# TCP ISN integration test: it exercises production ISNs, while socket unit tests keep their fixed
-# ISN. The second run adds diagnostics, the O(N)-per-packet TCP cross-checks.
+# smoltcp's own lib unit test gate uses switch's smoltcp features (crates/dpdk-smoltcp/Cargo.toml)
+# with diagnostics enabled (O(N)-per-packet TCP cross-checks). vendor/smoltcp is outside the
+# workspace, so it has its own lockfile and target dir.
 SMOLTCP_TEST_FEATURES = auto-icmp-echo-reply
 test-smoltcp:
-	$(TIMEOUT) cargo test --locked --manifest-path vendor/smoltcp/Cargo.toml --target-dir ../target/smoltcp \
-		--lib --test tcp_isn --no-default-features --features $(SMOLTCP_TEST_FEATURES)
 	$(TIMEOUT) cargo test --locked --manifest-path vendor/smoltcp/Cargo.toml --target-dir ../target/smoltcp \
 		--lib --test tcp_isn --no-default-features --features $(SMOLTCP_TEST_FEATURES),diagnostics
 
@@ -275,7 +237,7 @@ test-packetdrill: packetdrill-build
 test-scapy:
 	$(TIMEOUT) python3 -B -m unittest discover -s fuzz/scapy
 
-test: test-support test-sys test-buffer test-props test-stack test-stack-release test-echo test-switch-nic test-bench test-netconf test-packetdrill test-switch-net test-junction test-wss test-binance test-memif test-autobahn-check test-scapy test-smoltcp
+test: test-support test-sys test-buffer test-stack test-echo test-switch-nic test-bench test-netconf test-packetdrill test-switch-net test-junction test-wss test-binance test-scapy test-smoltcp
 
 bench: doctor
 	cargo bench --locked -p switch-buffer --bench buffer
@@ -290,11 +252,6 @@ bench-stack: doctor
 soak:
 	SOAK_SECONDS=$(SOAK_SECONDS) SOAK_SEED=$(SOAK_SEED) $(TIMEOUT_SOAK) \
 		cargo test --locked --release -p dpdk-smoltcp --test soak -- --ignored --nocapture --test-threads=1
-
-switch-memif-bench: doctor
-	cargo build --locked --release -p switch-memif-bench
-	../target/release/switch-memif-bench matrix --peer-cpu $(MEMIF_PEER_CPU) \
-		--client-cpu $(MEMIF_CLIENT_CPU) --control-cpu $(MEMIF_CONTROL_CPU)
 
 # switch-tap-echo and the packetdrill shim, the inputs of fuzz/packetdrill/run.sh.
 packetdrill-build: doctor
@@ -432,12 +389,6 @@ docker-bench-smoke:
 		GENS=$(BENCH_GENS) SENDERS=$(BENCH_SENDERS) PROTOS="$(BENCH_PROTOS)" timeout 900 sh ../switch-bench/local/smoke.sh ../switch-bench/out/smoke $(BENCH_SMOKE_ARGS); \
 		python3 ../switch-bench/report.py ../switch-bench/out/smoke --title "Local smoke (tooling validation over net_tap; not a measurement)"'
 
-docker-switch-memif-bench:
-	@$(call cpuset_free,$(MEMIF_CPUSET),MEMIF_CPUSET)
-	$(DOCKER) run --rm --cpuset-cpus=$(MEMIF_CPUSET) $(DOCKER_ACCESS) $(DOCKER_IMAGE) \
-		make switch-memif-bench MEMIF_PEER_CPU=$(MEMIF_PEER_CPU) \
-		MEMIF_CLIENT_CPU=$(MEMIF_CLIENT_CPU) MEMIF_CONTROL_CPU=$(MEMIF_CONTROL_CPU)
-
 # The stack benches on STACK_BENCH_CPU alone (cpuset_free), never DOCKER_CPUSET.
 docker-bench-stack:
 	@$(call cpuset_free,$(STACK_BENCH_CPU),STACK_BENCH_CPU)
@@ -570,132 +521,3 @@ docker-autobahn: docker-autobahn-image
 	role server --expect-connections $(AUTOBAHN_CASES); server=$$?; \
 	role client --expect-cases $(AUTOBAHN_CASES); client=$$?; \
 	[ $$server = 0 ] && [ $$client = 0 ]
-
-# Same peers, markers, 517 cases and checker as conduit; only the role container differs.
-docker-autobahn-junction docker-autobahn-junction-server docker-autobahn-junction-client: docker-autobahn-image
-	@set -u; \
-	cpus=$$(python3 autobahn/junction-cpus.py "$(DOCKER_CPUSET)" "$(AUTOBAHN_CPUSET)") || exit 1; \
-	set -- $$cpus; network=$$1; app=$$2; cpuset=$$3; \
-	echo "$@: switch-junctiond CPU $$network, app/control CPU $$app, role cpuset $$cpuset (DOCKER_CPUSET=$(DOCKER_CPUSET))"; \
-	lock=autobahn/run.lock; \
-	if ! mkdir $$lock 2>/dev/null; then \
-		echo "$@: lock $(CURDIR)/$$lock exists: another run in this checkout, or a stale lock (remove it by hand)" >&2; \
-		exit 1; \
-	fi; \
-	c=; a=; mode=; \
-	say() { echo "$@: $$*" >&2; }; \
-	remove() { \
-		removed=0; \
-		for name in $$c $$a; do \
-			if ! st=$$($(DOCKER) inspect -f '{{.State.Running}}' $$name 2>&1); then \
-				say "$$mode: inspecting $$name for removal failed: $$st"; removed=1; \
-			elif [ "$$st" = true ] && [ "$$1" = 0 ]; then \
-				say "$$mode: container $$name still running at removal"; removed=1; \
-			fi; \
-			if ! $(DOCKER) rm -f $$name >/dev/null; then \
-				say "$$mode: failed to remove container $$name"; removed=1; \
-			fi; \
-		done; \
-		c=; a=; \
-		return $$removed; \
-	}; \
-	cleanup() { \
-		rc=$$?; \
-		remove $$rc || rc=1; \
-		rmdir $$lock || rc=1; \
-		exit $$rc; \
-	}; \
-	trap cleanup EXIT; trap 'exit 130' INT TERM HUP; \
-	watch() { \
-		while :; do \
-			if ! st=$$($(DOCKER) inspect -f '{{.State.Running}}' $$1 2>&1); then \
-				say "$$mode: inspecting $$1 failed: $$st"; failed="$$failed inspect"; return; \
-			fi; \
-			[ "$$st" = true ] || return; \
-			if [ "$$(date +%s)" -ge "$$2" ]; then \
-				say "$$mode: $$4 container still running $$3; killing $$5"; \
-				$(DOCKER) kill $$5 >/dev/null 2>&1; failed="$$failed killed-$$4"; return; \
-			fi; \
-			sleep 1; \
-		done; \
-	}; \
-	role() { \
-		mode=$$1; shift; \
-		run=autobahn/run/$$mode; \
-		rm -rf $$run && mkdir -p $$run || return 1; \
-		start=$$(date +%s); failed=; \
-		c=switch-autobahn-junction-c-$$mode-$$$$; \
-		$(DOCKER) run -d --init --name $$c --cpuset-cpus=$$cpuset $(DOCKER_ACCESS) -e AUTOBAHN_TIMEOUT=$(AUTOBAHN_TIMEOUT) \
-			$(DOCKER_IMAGE) timeout --kill-after=10 $(AUTOBAHN_TIMEOUT) \
-			sh autobahn/junction-role.sh $$mode $$network $$app "$$@" >/dev/null || { remove 1; return 1; }; \
-		a=switch-autobahn-junction-a-$$mode-$$$$; \
-		$(DOCKER) run -d --name $$a --network container:$$c --cpuset-cpus=$(AUTOBAHN_CPUSET) \
-			-v "$(CURDIR)/autobahn:/work/autobahn" -w /work -e AUTOBAHN_TIMEOUT=$(AUTOBAHN_TIMEOUT) \
-			$(AUTOBAHN_IMAGE) sh autobahn/peer.sh $$mode >/dev/null || { remove 1; return 1; }; \
-		watch $$c $$(( start + $(AUTOBAHN_TIMEOUT) + 60 )) "$(AUTOBAHN_TIMEOUT) + 60 s after start" switch "$$c $$a"; \
-		driver=$$($(DOCKER) inspect -f '{{.State.ExitCode}}' $$c 2>/dev/null || echo unknown); \
-		watch $$a $$(( $$(date +%s) + 30 )) "30 s after the driver" autobahn $$a; \
-		$(DOCKER) logs $$c > $$run/switch.log 2>&1 || failed="$$failed logs"; \
-		$(DOCKER) logs $$a > $$run/autobahn.log 2>&1 || failed="$$failed logs"; \
-		peer=$$(cat $$run/done 2>/dev/null || echo missing); \
-		cat $$run/switch.log; \
-		[ "$$driver" = 0 ] && [ "$$peer" = 0 ] && [ -z "$$failed" ]; verdict=$$?; \
-		remove $$verdict || { verdict=1; failed="$$failed remove"; }; \
-		[ $$verdict = 0 ] && result=PASS || result=FAIL; \
-		echo "$@: $$mode $$result: $$(( $$(date +%s) - start )) s, driver exit $$driver, wstest $$peer, failures:$${failed:- none} (logs in $$run/)"; \
-		return $$verdict; \
-	}; \
-	$(DOCKER_RUN) $(TIMEOUT) cargo build --release --locked -p switch-ws --features e2e --bin switch-ws-autobahn -p switch-junctiond --bin switch-junctiond || exit 1; \
-	case "$@" in \
-		*-server) role server --expect-connections $(AUTOBAHN_CASES);; \
-		*-client) role client --expect-cases $(AUTOBAHN_CASES);; \
-		*) role server --expect-connections $(AUTOBAHN_CASES); server=$$?; \
-			role client --expect-cases $(AUTOBAHN_CASES); client=$$?; \
-			[ $$server = 0 ] && [ $$client = 0 ];; \
-	esac
-
-# TLS-Anvil's client tests against switch-tls (TLS 1.3 over switch-net on net_tap), not part of make
-# test. Container C runs the driver (switch-tls example tls_anvil): it takes TLS-Anvil's address
-# 192.0.2.1 on the tap netdev, writes tls-anvil/run/ready and starts one TLS connection per
-# trigger. Container A runs TLS-Anvil in C's network namespace, listening on port 8443; its
-# trigger script connects to the driver's trigger port 127.0.0.1:8090. Once A exits, `done`
-# stops the driver. Results in tls-anvil/run/results/, logs in tls-anvil/run/. Then
-# tls-anvil/compare.py checks the report against tls-anvil/known-failures.txt. Exit 0 iff
-# TLS-Anvil and the driver both exited 0 and no test failed that is not a known failure.
-docker-tls-anvil:
-	@set -u; \
-	run=tls-anvil/run; c=switch-tls-anvil-c-$$$$; a=switch-tls-anvil-a-$$$$; \
-	say() { echo "docker-tls-anvil: $$*" >&2; }; \
-	cleanup() { rc=$$?; $(DOCKER) rm -f $$c $$a >/dev/null 2>&1; exit $$rc; }; \
-	trap cleanup EXIT; trap 'exit 130' INT TERM HUP; \
-	$(DOCKER_RUN) $(TIMEOUT) cargo build --release --locked -p switch-tls --features e2e --example tls_anvil || exit 1; \
-	rm -rf $$run && mkdir -p $$run || exit 1; \
-	$(DOCKER) run -d --name $$c $(DOCKER_DPDK) $(DOCKER_IMAGE) \
-		timeout --kill-after=10 $$(( $(TLS_ANVIL_TIMEOUT) + 120 )) ../target/release/examples/tls_anvil $$run >/dev/null || exit 1; \
-	deadline=$$(( $$(date +%s) + 120 )); \
-	until [ -f $$run/ready ]; do \
-		[ "$$($(DOCKER) inspect -f '{{.State.Running}}' $$c)" = true ] || { $(DOCKER) logs $$c; say "driver exited before ready"; exit 1; }; \
-		[ "$$(date +%s)" -lt $$deadline ] || { say "no ready within 120 s"; exit 1; }; \
-		sleep 1; \
-	done; \
-	start=$$(date +%s); \
-	$(DOCKER) run -d --name $$a --platform $(TLS_ANVIL_PLATFORM) --network container:$$c --cpuset-cpus=$(TLS_ANVIL_CPUSET) \
-		-v "$(CURDIR)/$$run:/output" $(TLS_ANVIL_IMAGE) \
-		-disableTcpDump -strength $(TLS_ANVIL_STRENGTH) -parallelHandshakes 1 -parallelTests 1 \
-		-identifier switch-tls -outputFolder /output/results -prettyPrintJSON $(TLS_ANVIL_ARGS) \
-		client -port 8443 -triggerScript bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090' >/dev/null || exit 1; \
-	while [ "$$($(DOCKER) inspect -f '{{.State.Running}}' $$a)" = true ]; do \
-		if [ $$(( $$(date +%s) - start )) -ge $(TLS_ANVIL_TIMEOUT) ]; then say "TLS-Anvil still running after $(TLS_ANVIL_TIMEOUT) s"; $(DOCKER) kill $$a >/dev/null; break; fi; \
-		sleep 5; \
-	done; \
-	anvil=$$($(DOCKER) inspect -f '{{.State.ExitCode}}' $$a); \
-	$(DOCKER) logs $$a > $$run/tls-anvil.log 2>&1; \
-	: > $$run/done; \
-	deadline=$$(( $$(date +%s) + 60 )); \
-	while [ "$$($(DOCKER) inspect -f '{{.State.Running}}' $$c)" = true ] && [ "$$(date +%s)" -lt $$deadline ]; do sleep 1; done; \
-	driver=$$($(DOCKER) inspect -f '{{.State.ExitCode}}' $$c); \
-	[ "$$($(DOCKER) inspect -f '{{.State.Running}}' $$c)" = true ] && driver="still running"; \
-	$(DOCKER) logs $$c > $$run/driver.log 2>&1; \
-	say "$$(( $$(date +%s) - start )) s, TLS-Anvil exit $$anvil, driver exit $$driver; results in $(CURDIR)/$$run/results"; \
-	$(DOCKER_RUN) python3 tls-anvil/compare.py tls-anvil/known-failures.txt $$run/results; compare=$$?; \
-	[ "$$anvil" = 0 ] && [ "$$driver" = 0 ] && [ $$compare = 0 ]

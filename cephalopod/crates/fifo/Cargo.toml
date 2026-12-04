@@ -9,12 +9,10 @@ license.workspace = true
 name = "ceph_fifo"
 
 [dependencies]
-ceph-proto.workspace = true
 ceph-ring.workspace = true
 
 [dev-dependencies]
 ceph-fifo = { workspace = true, features = ["test-util"] }
-ceph-control.workspace = true
 ceph-ring = { workspace = true, features = ["test-util"] }
 libc.workspace = true
 

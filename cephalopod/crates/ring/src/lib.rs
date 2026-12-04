@@ -4,6 +4,8 @@
 //! [`Reader`] reads every ring. Used by `ceph-fifo`, which restores each stream's order, and by
 //! the daemon's send path: every session holds a `Writer` and the daemon holds the `Reader`.
 
+pub mod proto;
+
 use std::cell::Cell;
 use std::io;
 use std::mem::offset_of;

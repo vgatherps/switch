@@ -1,8 +1,8 @@
-use crate::{Config, Device, EalConfig, Offloads, PathRule, PciDevice};
-use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
+use crate::{Config, Device, EalConfig, Ipv4Cidr, MacAddr, Offloads, PathRule, PciDevice};
 use std::{
     ffi::CStr,
     fmt, fs,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
 };
 
@@ -41,7 +41,7 @@ pub struct Discovered {
 }
 
 struct Link {
-    mac: EthernetAddress,
+    mac: MacAddr,
     mtu: u16,
     operstate: String,
 }
@@ -72,7 +72,7 @@ fn link(roots: &Roots, interface: &str) -> Result<Link, DiscoverError> {
     Ok(Link {
         mac: read(interface, &address)?
             .parse()
-            .map_err(|()| fact_error(interface, &address, "invalid MAC address"))?,
+            .map_err(|_| fact_error(interface, &address, "invalid MAC address"))?,
         mtu: read(interface, &mtu)?
             .parse()
             .map_err(|e| fact_error(interface, &mtu, e))?,
@@ -140,7 +140,7 @@ pub(crate) fn route_hex(interface: &str, path: &Path, value: &str) -> Result<u32
     u32::from_str_radix(value, 16).map_err(|e| fact_error(interface, path, e))
 }
 
-fn default_gateway(roots: &Roots, interface: &str) -> Result<Option<Ipv4Address>, DiscoverError> {
+fn default_gateway(roots: &Roots, interface: &str) -> Result<Option<Ipv4Addr>, DiscoverError> {
     let path = roots.proc.join("net/route");
     let routes = read(interface, &path)?;
     let mut gateway = None;
@@ -160,7 +160,7 @@ fn default_gateway(roots: &Roots, interface: &str) -> Result<Option<Ipv4Address>
         if hex(1)? != 0 || hex(7)? != 0 || hex(3)? & 3 != 3 {
             continue;
         }
-        let address = Ipv4Address::from(hex(2)?.to_ne_bytes());
+        let address = Ipv4Addr::from(hex(2)?.to_ne_bytes());
         if let Some(previous) = gateway {
             return Err(fact_error(
                 interface,
@@ -175,11 +175,11 @@ fn default_gateway(roots: &Roots, interface: &str) -> Result<Option<Ipv4Address>
 
 pub(crate) struct Kernel {
     pub(crate) device: PciDevice,
-    pub(crate) mac: EthernetAddress,
+    pub(crate) mac: MacAddr,
     pub(crate) mtu: u16,
     pub(crate) operstate: String,
     pub(crate) addresses: Vec<Ipv4Cidr>,
-    pub(crate) gateway: Option<Ipv4Address>,
+    pub(crate) gateway: Option<Ipv4Addr>,
 }
 
 pub(crate) fn gather(
@@ -201,7 +201,7 @@ pub(crate) fn gather(
 pub(crate) fn choose_address(
     interface: &str,
     addresses: &[Ipv4Cidr],
-    select: Option<Ipv4Address>,
+    select: Option<Ipv4Addr>,
 ) -> Result<Ipv4Cidr, DiscoverError> {
     let ipv4 = if addresses.is_empty() {
         return Err(DiscoverError(format!("{interface} has no IPv4 address")));
@@ -232,7 +232,7 @@ pub fn discover(
     roots: &Roots,
     interface: &str,
     addresses: &[Ipv4Cidr],
-    select: Option<Ipv4Address>,
+    select: Option<Ipv4Addr>,
 ) -> Result<Discovered, DiscoverError> {
     let kernel = gather(roots, interface, addresses)?;
     let ipv4 = choose_address(interface, &kernel.addresses, select)?;
@@ -243,7 +243,7 @@ pub fn discover_aws(
     roots: &Roots,
     interface: &str,
     addresses: &[Ipv4Cidr],
-    select: Option<Ipv4Address>,
+    select: Option<Ipv4Addr>,
     imds: &crate::imds::Imds,
 ) -> Result<Discovered, DiscoverError> {
     let kernel = gather(roots, interface, addresses)?;
@@ -270,7 +270,7 @@ fn build(
         })
         .unwrap_or_default();
     paths.push(PathRule {
-        prefix: Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0),
+        prefix: Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 0),
         mtu: 1500,
         why: "default".into(),
     });
@@ -291,7 +291,9 @@ fn build(
         },
     };
     Ok(Discovered {
-        config: Config::from_json(&config.to_json()).map_err(|e| DiscoverError(e.to_string()))?,
+        config: config
+            .validate_and_normalize()
+            .map_err(|e| DiscoverError(e.to_string()))?,
         operstate: kernel.operstate,
         enumerates_owned_ipv4: aws.is_some(),
         warnings: aws.map(|a| a.warnings).unwrap_or_default(),
@@ -341,7 +343,7 @@ pub fn ipv4_addresses(interface: &str) -> Result<Vec<Ipv4Cidr>, DiscoverError> {
                     )));
                 }
                 addresses.push(Ipv4Cidr::new(
-                    Ipv4Address::from(addr.sin_addr.s_addr.to_ne_bytes()),
+                    Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
                     prefix,
                 ));
             }
@@ -439,7 +441,7 @@ mod tests {
         fn discover(
             &self,
             addresses: &[Ipv4Cidr],
-            select: Option<Ipv4Address>,
+            select: Option<Ipv4Addr>,
         ) -> Result<Discovered, DiscoverError> {
             discover(&self.roots, "eth1", addresses, select)
         }
@@ -704,9 +706,18 @@ mod tests {
         let x = pid % 250 + 1;
         let address = format!("198.18.{x}.2/24");
         let gateway = format!("198.18.{x}.1");
-        ip(&[
-            "link", "add", &interface, "type", "veth", "peer", "name", &peer,
-        ]);
+        let add = Command::new("ip")
+            .args(["link", "add", &interface, "type", "veth", "peer", "name", &peer])
+            .output()
+            .expect("could not run ip");
+        if !add.status.success() {
+            let stderr = String::from_utf8_lossy(&add.stderr);
+            if stderr.contains("Operation not permitted") || stderr.contains("Permission denied") {
+                eprintln!("skipping: veth creation requires CAP_NET_ADMIN: {}", stderr.trim());
+                return;
+            }
+            panic!("ip link add {interface}: {stderr}");
+        }
         let _guard = Veth(interface.clone());
         ip(&["link", "set", "dev", &interface, "mtu", "1400"]);
         ip(&["addr", "add", &address, "dev", &interface]);

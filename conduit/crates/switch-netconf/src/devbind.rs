@@ -1,11 +1,11 @@
 use crate::{
     discover::{link_basename, pci_id, route_hex, DiscoverError, Roots},
-    Config, Device, PciDevice,
+    Config, Device, Ipv4Cidr, MacAddr, PciDevice,
 };
-use smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -64,9 +64,9 @@ fn state<'a>(roots: &Roots, config: &'a Config, euid: u32) -> Result<State<'a>> 
             .join(&pci.kernel_interface)
             .join("address");
         let actual = read(&path)?;
-        let mac: EthernetAddress = actual
+        let mac: MacAddr = actual
             .parse()
-            .map_err(|()| error(format!("{}: invalid MAC {actual}", path.display())))?;
+            .map_err(|_| error(format!("{}: invalid MAC {actual}", path.display())))?;
         if Some(mac) != config.mac {
             return Err(error(format!(
                 "{} MAC {actual}, config {}",
@@ -114,13 +114,13 @@ fn routes(roots: &Roots, config: &Config, pci: &PciDevice) -> Result<()> {
             )));
         }
         let hex = |i: usize| route_hex(&pci.kernel_interface, &path, f[i]);
-        let dest = Ipv4Address::from(hex(1)?.to_ne_bytes());
-        let gw = Ipv4Address::from(hex(2)?.to_ne_bytes());
+        let dest = Ipv4Addr::from(hex(1)?.to_ne_bytes());
+        let gw = Ipv4Addr::from(hex(2)?.to_ne_bytes());
         let mask = u32::from_be_bytes(hex(7)?.to_ne_bytes());
         let prefix = mask.leading_ones();
         if dest != config.ipv4.network().address()
             || mask != u32::from_be_bytes(config.ipv4.netmask().octets())
-            || gw != Ipv4Address::UNSPECIFIED
+            || gw != Ipv4Addr::UNSPECIFIED
             || hex(3)? & 2 != 0
         {
             return Err(error(format!(

@@ -177,27 +177,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ceph-control"
-version = "0.1.0"
-dependencies = [
- "ceph-proto",
- "libc",
-]
-
-[[package]]
 name = "ceph-fifo"
 version = "0.1.0"
 dependencies = [
- "ceph-control",
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "libc",
 ]
-
-[[package]]
-name = "ceph-proto"
-version = "0.1.0"
 
 [[package]]
 name = "ceph-ring"
@@ -1408,10 +1394,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "switch-depot"
-version = "0.1.0"
-
-[[package]]
 name = "switch-dpdk-sys"
 version = "0.1.0"
 dependencies = [
@@ -1438,7 +1420,6 @@ name = "switch-junction"
 version = "0.1.0"
 dependencies = [
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "libc",
  "shared-memory",
@@ -1451,7 +1432,6 @@ name = "switch-junctiond"
 version = "0.1.0"
 dependencies = [
  "ceph-fifo",
- "ceph-proto",
  "ceph-ring",
  "dpdk-smoltcp",
  "libc",
@@ -1475,19 +1455,6 @@ dependencies = [
  "switch-runtime",
  "syn 2.0.119",
  "trybuild",
-]
-
-[[package]]
-name = "switch-memif-bench"
-version = "0.1.0"
-dependencies = [
- "dpdk-smoltcp",
- "libc",
- "serde_json",
- "switch-buffer",
- "switch-dpdk-sys",
- "switch-test-kit",
- "switch-test-support",
 ]
 
 [[package]]
@@ -1517,7 +1484,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "smoltcp",
 ]
 
 [[package]]
@@ -1533,7 +1499,6 @@ dependencies = [
  "switch-netconf",
  "switch-open",
  "switch-runtime",
- "switch-sockperf-wire",
 ]
 
 [[package]]
@@ -1553,13 +1518,8 @@ name = "switch-runtime"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "switch-depot",
  "switch-macros",
 ]
-
-[[package]]
-name = "switch-sockperf-wire"
-version = "0.1.0"
 
 [[package]]
 name = "switch-tap-echo"

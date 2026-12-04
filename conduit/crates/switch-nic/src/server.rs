@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use switch_binance_feed::Clock;
 use dpdk_smoltcp::smoltcp::socket::tcp::State;
 use dpdk_smoltcp::{Stack, TcpHandle, UdpConfig, UdpDatagram, UdpHandle, UdpSendError};
-use switch_sockperf_wire::sockperf::{reply, validate_udp, Framer, MAX_MESSAGE};
+use crate::sockperf::{reply, validate_udp, Framer, MAX_MESSAGE};
 
 use crate::args::Server;
 use crate::{line, nic, stopped, Turns};

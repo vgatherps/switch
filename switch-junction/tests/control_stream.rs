@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ceph_fifo::Fifo;
-use ceph_proto::{Control, Retire, pack, slot, uid};
+use ceph_ring::proto::{Control, Retire, pack, slot, uid};
 use ceph_ring::{Config, Reader};
 use switch_junction::control::{
     ClientMessage, ConfigError, EndReason, Event, HostMessage, ListenEndpoint, Op, RejectCode,

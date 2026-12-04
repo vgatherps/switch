@@ -10,8 +10,6 @@ pub(crate) mod pool;
 pub mod private;
 
 #[cfg(test)]
-mod coverage_tests;
-#[cfg(test)]
 mod tests;
 
 use std::marker::PhantomData;

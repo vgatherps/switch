@@ -8,7 +8,7 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 platform="${PLATFORM:-linux/arm64}"
 tag="${platform//\//-}"
 
-if [ $# -eq 0 ]; then set -- test -p ceph-rseq -p ceph-ring -p ceph-fifo -p ceph-proto -p ceph-control; fi
+if [ $# -eq 0 ]; then set -- test -p ceph-rseq -p ceph-ring -p ceph-fifo; fi
 
 exec docker run --rm --privileged --platform "$platform" \
     --shm-size=1g \
