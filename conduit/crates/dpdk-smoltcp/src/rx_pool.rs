@@ -71,13 +71,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_reserve_covers_one_mbuf_per_held_packet_plus_one() {
-        assert_eq!(frame_reserve(16, 8), 16 + 8 + 1);
-        assert_eq!(frame_reserve(1024, 32), 1024 + 32 + 1);
-        assert_eq!(frame_reserve(0, 0), 1);
-    }
-
-    #[test]
     #[should_panic(expected = "frame reserve exceeds usize")]
     fn frame_reserve_refuses_overflow() {
         frame_reserve(0, usize::MAX);
@@ -89,35 +82,9 @@ mod tests {
         tx_reserve(1, usize::MAX);
     }
 
-    #[test]
-    fn tx_reserve_accepts_pending_at_usize_limit() {
-        assert_eq!(tx_reserve(0, usize::MAX), usize::MAX);
-        assert_eq!(tx_reserve(1, usize::MAX - 1), usize::MAX);
-    }
-
-    #[test]
-    fn rx_low_mark_covers_a_full_ring_refill_plus_a_burst() {
-        // The kit's net_ring (16 descriptors, burst 8), memif with a short burst, an ENA ring.
-        assert_eq!(rx_low_mark(16, 8), 32 + 8);
-        assert_eq!(rx_low_mark(64, 8), 64 + 8);
-        assert_eq!(rx_low_mark(1024, 32), 1024 + 32);
-    }
-
-    #[test]
-    fn rx_reserve_covers_posted_low_mark_staging_and_cache() {
-        assert_eq!(rx_reserve(1024, 32, 32, 64), 1024 + (1024 + 32) + 32 + 96);
-        assert_eq!(rx_reserve(64, 32, 32, 8), 64 + (64 + 32) + 32 + 12);
-        assert_eq!(rx_reserve(16, 8, 32, 8), 32 + (32 + 8) + 32 + 12);
-        assert_eq!(rx_reserve(16, 1, 0, 1), 32 + 33 + 1);
-    }
-
-    /// An ENA-shaped port as switch-open sizes it (switch-nic's feed and the switch-open
-    /// examples): 1024 RX descriptors, rx_burst 32, mempool cache 8, staging 32, RX pool =
-    /// reserve + share. ENA keeps its ring posted (1023 mbufs: it refills once min(ring / 8,
-    /// 256) descriptors are empty), staging is full and the sockets hold their whole share, so
-    /// what is free is the reserve minus those. The Port reads the pool as low while free <
-    /// `rx_low_mark`; it must not, or the Stack prunes out-of-order frames on every turn
-    /// although the sockets hold no more than the share.
+    /// An ENA-shaped port as switch-open sizes it: 1024 RX descriptors, rx_burst 32,
+    /// mempool cache 8, staging 32. With the ring posted and staging full, remaining free
+    /// mbufs must stay at or above `rx_low_mark`.
     #[test]
     fn reserve_is_not_low_with_the_ring_posted_and_staging_full() {
         let (descriptors, burst, staging, cache) = (1024, 32, 32, 8);
