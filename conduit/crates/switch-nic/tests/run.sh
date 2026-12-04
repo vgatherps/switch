@@ -49,7 +49,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-timeout --kill-after=10 "$TEST_TIMEOUT" cargo test --locked --manifest-path crates/switch-sockperf-wire/Cargo.toml --lib sockperf
 timeout --kill-after=10 "$TEST_TIMEOUT" cargo test --locked -p switch-nic --bin switch-nic
 timeout --kill-after=10 "$TEST_TIMEOUT" cargo build --locked -p switch-nic --bin switch-nic
 timeout --kill-after=10 "$TEST_TIMEOUT" python3 crates/switch-nic/sockperf_merge.py --self-test

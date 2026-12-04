@@ -1458,19 +1458,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "switch-memif-bench"
-version = "0.1.0"
-dependencies = [
- "dpdk-smoltcp",
- "libc",
- "serde_json",
- "switch-buffer",
- "switch-dpdk-sys",
- "switch-test-kit",
- "switch-test-support",
-]
-
-[[package]]
 name = "switch-net"
 version = "0.1.0"
 dependencies = [
@@ -1513,7 +1500,6 @@ dependencies = [
  "switch-netconf",
  "switch-open",
  "switch-runtime",
- "switch-sockperf-wire",
 ]
 
 [[package]]
@@ -1535,10 +1521,6 @@ dependencies = [
  "criterion",
  "switch-macros",
 ]
-
-[[package]]
-name = "switch-sockperf-wire"
-version = "0.1.0"
 
 [[package]]
 name = "switch-tap-echo"

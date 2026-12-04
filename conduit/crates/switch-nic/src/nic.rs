@@ -5,7 +5,7 @@ use switch_dpdk_sys::{rte_eth_stats, rte_eth_stats_get};
 use crate::args::Mode;
 use crate::line;
 use switch_open::Sizing;
-use switch_sockperf_wire::sockperf::MAX_MESSAGE;
+use crate::sockperf::MAX_MESSAGE;
 
 pub const STAGING: usize = 32;
 pub const UDP_QUEUE: usize = 32;

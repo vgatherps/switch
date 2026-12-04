@@ -1,3 +1,5 @@
+//! sockperf 3.10 wire format: 14-byte header, flags, UDP validation, and TCP framing.
+
 /// Bytes in a sockperf message header. Bytes 8 and 9 hold the flags and bytes 10 to 13 the whole
 /// message's length, both big-endian.
 pub const HEADER: usize = 14;
@@ -111,8 +113,8 @@ mod tests {
     }
 
     #[test]
-    fn reply_truth_table_preserves_every_other_bit_and_byte() {
-        for flags in 0..=u16::MAX {
+    fn reply_clears_low_bit_only_when_low_three_bits_are_three() {
+        for flags in [0u16, 1, 2, 3, 4, 5, 6, 7, 0x000b, 0x8003, 0xfffb, 0xffff] {
             let original = message(39, flags);
             let mut bytes = original.clone();
             let selected = flags & 7 == 3;

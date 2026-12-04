@@ -13,6 +13,7 @@ mod feed;
 mod hugepages;
 mod nic;
 mod server;
+mod sockperf;
 
 use std::fmt;
 use std::io::{self, Write};
