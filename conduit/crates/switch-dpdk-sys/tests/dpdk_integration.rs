@@ -91,7 +91,7 @@ fn test_pool_create_and_alloc() {
     assert_eq!(m.data_len(), 100);
 
     // Free the mbuf (uses cache pointer set during alloc)
-    unsafe { rte_pktmbuf_free(mbuf) };
+    unsafe { free_seg(mbuf) };
 
     // Check pool usage
     let in_use = unsafe { rte_mempool_in_use_count(pool) };

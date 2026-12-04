@@ -86,16 +86,6 @@ unsafe extern "C" {
     /// Uses tail calls to keep fast path tight.
     pub fn switch_pktmbuf_free_seg(m: *mut rte_mbuf);
 
-    /// Free a whole chain: drops each segment's refcount and returns the segments that
-    /// reach zero, including the direct buffer behind an indirect segment.
-    ///
-    /// Every segment, and every direct buffer an indirect segment points at, must come
-    /// from a pool whose mbufs carry Switch's per-lcore cache pointer in the first 8
-    /// private bytes (`switch_pool_init_cache_ptrs`), freed on that cache's lcore.
-    /// External-buffer mbufs are not handled: freeing one is undefined behaviour in
-    /// release builds (a debug build aborts). Use `dpdk_raw_pktmbuf_free` for those.
-    pub fn switch_pktmbuf_free(m: *mut rte_mbuf);
-
     /// Minimal free - ONLY for refcnt==1, no chain, direct buffer
     /// No refcount check, no indirect/external handling.
     pub fn switch_pktmbuf_free_minimal(m: *mut rte_mbuf);
@@ -115,119 +105,13 @@ unsafe extern "C" {
     /// Cold slow path: handle non-direct or external-buffer single-segment free (`refcnt == 1`).
     pub fn switch_pktmbuf_free_seg_slow(m: *mut rte_mbuf);
 
-    /// Append `tail` to `head` without ownership or cycle checks.
-    /// Writes lastseg(head).next, head.nb_segs, head.pkt_len and sets tail.pkt_len = tail.data_len.
-    /// Returns 0 on success, -EOVERFLOW (nothing written) if the combined segment
-    /// count exceeds RTE_MBUF_MAX_NB_SEGS.
-    ///
-    /// # Safety
-    /// - `head` and `tail` are valid chain heads with consistent metadata
-    ///   (nb_segs = segment count, pkt_len = sum of data_len); this bounds the
-    ///   pkt_len sum, which is not checked separately.
-    /// - No other owner reaches any segment of `head`'s chain (lastseg(head).refcnt == 1
-    ///   suffices): another owner's free would walk into `tail` without a reference.
-    /// - `tail` is a reference the caller owns independently of `head`, and `tail`'s chain
-    ///   shares no segment with `head`'s chain (no cycles). lastseg(head).refcnt == 1 does
-    ///   not exclude this: `chain(p, p)` with one reference sets p.next = p, and free then
-    ///   returns p twice.
-    /// - No other owner relies on tail.pkt_len (tail.refcnt == 1, or tail.pkt_len == tail.data_len).
-    /// - On 0, the caller's reference to every `tail` segment moves into `head`; do not free
-    ///   `tail` separately. On -EOVERFLOW the caller still owns `tail`.
-    pub fn switch_pktmbuf_chain(head: *mut rte_mbuf, tail: *mut rte_mbuf) -> i32;
-
-    /// Append `tail` to `head` only if no other owner reaches a written field:
-    /// lastseg(head).refcnt == 1, and tail.refcnt == 1 or tail.pkt_len == tail.data_len
-    /// (tail.pkt_len is stored only when it changes). Single walk to lastseg.
-    /// Returns: 0 success, -1 refused, -EOVERFLOW too many segs; nothing written on refusal.
-    /// The caller keeps ownership of `tail` on refusal; on 0 it moves into `head`.
-    ///
-    /// # Safety
-    /// The refusal is sound only if:
-    /// - `head` and `tail` are valid chain heads with consistent metadata.
-    /// - Every other holder of a pointer to any segment of either chain owns a counted
-    ///   reference on it (refcnt counts every walker and every attached indirect).
-    /// - `tail` is a reference the caller owns independently of `head`, and `tail`'s chain
-    ///   shares no segment with `head`'s chain. Not checked: `chain_safe(p, p)` with one
-    ///   reference passes the refcnt checks and creates the cycle p.next = p.
-    pub fn switch_pktmbuf_chain_safe(head: *mut rte_mbuf, tail: *mut rte_mbuf) -> i32;
-
-    /// Get last segment in chain.
-    pub fn switch_pktmbuf_lastseg(m: *mut rte_mbuf) -> *mut rte_mbuf;
-
-
     /// Initialize all mbufs in pool with cache pointer.
     /// Call ONCE at pool creation to pre-set cache ptr in every mbuf's priv_data.
     /// After this, alloc path doesn't need to set cache ptr.
     pub fn switch_pool_init_cache_ptrs(mp: *mut rte_mempool, cache: *mut rte_mempool_cache);
 
-    /// Clone chain with indirect mbufs. Creates new mbuf wrappers pointing to same buffers.
-    /// Each indirect has independent data_off/data_len but shares underlying buffer bytes.
-    /// Underlying direct mbufs get refcount incremented.
-    pub fn switch_pktmbuf_clone(
-        md: *mut rte_mbuf,
-        mp: *mut rte_mempool,
-        cache: *mut rte_mempool_cache,
-    ) -> *mut rte_mbuf;
-
-    /// Attach indirect mbuf to direct mbuf's buffer.
-    /// mi becomes indirect, pointing to md's buffer. md's refcount incremented.
-    pub fn switch_pktmbuf_attach(mi: *mut rte_mbuf, md: *mut rte_mbuf);
-
-    /// Consume `m`'s reference, return a new chain: a fresh indirect attached to
-    /// `m`'s direct buffer, then `m`'s former tail segments. O(1). Returns NULL
-    /// (nothing written) if allocation fails.
-    ///
-    /// Writes m.next = NULL and m.nb_segs = 1; the reference `m`'s owner held on
-    /// every tail segment moves to the new head (no tail refcount changes); `m`'s
-    /// owner reference becomes the new indirect's attachment.
-    ///
-    /// # Safety
-    /// - `m` MUST be a direct chain head: not indirect, no external buffer. The
-    ///   function never detaches or returns `m`, so an indirect `m`'s header leaks
-    ///   and its attachment count passes to the new header: two headers attached to
-    ///   the backing buffer, one count.
-    /// - `m` has consistent metadata. The new header is allocated from `mp`, and
-    ///   `cache` is `mp`'s cache for this lcore; `m` may come from any pool.
-    /// - No other owner reaches `m` unless `m.next` is already NULL (`m.refcnt == 1`
-    ///   suffices). Otherwise that owner's chain is cut to one segment and its
-    ///   references on the former tail segments leak.
-    /// - On non-NULL the caller no longer owns `m`; on NULL it still does.
-    pub fn switch_pktmbuf_into_indirect_head(
-        m: *mut rte_mbuf,
-        mp: *mut rte_mempool,
-        cache: *mut rte_mempool_cache,
-    ) -> *mut rte_mbuf;
-
-    /// Clone head as indirect, share tail segments. O(n).
-    /// Original chain unchanged. Returns new chain sharing same tail mbufs.
-    pub fn switch_pktmbuf_clone_indirect_head(
-        m: *mut rte_mbuf,
-        mp: *mut rte_mempool,
-        cache: *mut rte_mempool_cache,
-    ) -> *mut rte_mbuf;
-
-    /// Allocate a fresh direct segment from `head`'s own pool and link it in front of
-    /// `head`. Returns the new head, or NULL with nothing allocated or written when
-    /// `head.nb_segs` is already RTE_MBUF_MAX_NB_SEGS, `len` exceeds the pool's data
-    /// room (headroom included), or the pool is exhausted.
-    ///
-    /// The new head has `len` bytes at the end of its buffer (`data_off = buf_len - len`),
-    /// `pkt_len = head.pkt_len + len`, `nb_segs = head.nb_segs + 1`, `next = head`, DPDK's
-    /// header-copy metadata from `head` (`__rte_pktmbuf_copy_hdr`: port, VLAN tags,
-    /// tx_offload, hash, packet_type, dynfields) and `head.ol_flags` without
-    /// INDIRECT/EXTERNAL (as `rte_pktmbuf_copy`). No field of `head`'s chain is written.
-    ///
-    /// # Safety
-    /// - `head` is a valid chain head with consistent metadata, owned by the caller.
-    /// - `head.pool` is a pktmbuf pool whose objects carry the switch cache pointer in
-    ///   their private slot (`switch_pool_init_cache_ptrs`) for the calling lcore. For an
-    ///   indirect head this is the pool its header came from, not the backing buffer's.
-    /// - On non-NULL the caller's references to `head`'s chain move into the new head;
-    ///   own and free only the returned pointer. On NULL the caller still owns `head`.
-    pub fn switch_pktmbuf_prepend_seg(head: *mut rte_mbuf, len: u16) -> *mut rte_mbuf;
-
     // =========================================================================
-    // Raw DPDK wrappers - for benchmark comparison
+    // Raw DPDK wrappers - for tests and benchmark comparison
     // These call standard DPDK functions directly (no optimizations).
     // =========================================================================
 
@@ -237,32 +121,14 @@ unsafe extern "C" {
     /// Raw DPDK free - standard chain-walking free.
     pub fn dpdk_raw_pktmbuf_free(m: *mut rte_mbuf);
 
-    /// Raw DPDK single-segment free.
-    pub fn dpdk_raw_pktmbuf_free_seg(m: *mut rte_mbuf);
-
     /// Raw DPDK clone - computes cache from TLS each call.
     pub fn dpdk_raw_pktmbuf_clone(md: *mut rte_mbuf, mp: *mut rte_mempool) -> *mut rte_mbuf;
 
     /// Raw DPDK chain.
     pub fn dpdk_raw_pktmbuf_chain(head: *mut rte_mbuf, tail: *mut rte_mbuf) -> i32;
 
-    /// Raw DPDK lastseg.
-    pub fn dpdk_raw_pktmbuf_lastseg(m: *mut rte_mbuf) -> *mut rte_mbuf;
-
     /// Raw DPDK refcount update.
     pub fn dpdk_raw_mbuf_refcnt_update(m: *mut rte_mbuf, delta: i16) -> u16;
-
-    /// Raw DPDK attach.
-    pub fn dpdk_raw_pktmbuf_attach(mi: *mut rte_mbuf, md: *mut rte_mbuf);
-
-    /// Raw DPDK trim (trims from last segment). Returns 0 on success, -1 on failure.
-    pub fn dpdk_raw_pktmbuf_trim(m: *mut rte_mbuf, len: u16) -> i32;
-
-    /// Raw DPDK adjust (consume from front). Returns pointer to new data start, or NULL.
-    pub fn dpdk_raw_pktmbuf_adj(m: *mut rte_mbuf, len: u16) -> *mut u8;
-
-    /// Raw DPDK prepend. Returns pointer to new data start, or NULL.
-    pub fn dpdk_raw_pktmbuf_prepend(m: *mut rte_mbuf, len: u16) -> *mut u8;
 
     /// Raw DPDK external-buffer attach for a direct mbuf with refcnt 1.
     /// Shared info is carved from the end of `buf`; `free_cb(buf, opaque)` runs
@@ -314,12 +180,6 @@ unsafe fn cache_flush_and_put_cold(cache: *mut rte_mempool_cache, m: *mut rte_mb
 #[inline(never)]
 unsafe fn free_seg_slow_cold(m: *mut rte_mbuf) {
     switch_pktmbuf_free_seg_slow(m)
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn free_chain_cold(m: *mut rte_mbuf) {
-    switch_pktmbuf_free(m)
 }
 
 /// Pop an mbuf directly from `cache` without resetting its metadata fields.
@@ -432,44 +292,6 @@ pub unsafe fn free_seg(m: *mut rte_mbuf) {
         free_seg_slow_cold(m);
     }
 }
-
-/// Free an mbuf chain back to its pools, inlining the single-segment fast path
-/// through [`free_seg`] and falling back to `switch_pktmbuf_free` for chains.
-///
-/// # Safety
-/// `m` must be null or an mbuf chain the caller owns; it must not be used afterwards.
-/// `switch_pktmbuf_free`'s requirements apply: Switch cache-pointer pools, the cache's
-/// lcore, and no external-buffer segments.
-#[inline(always)]
-pub unsafe fn rte_pktmbuf_free(m: *mut rte_mbuf) {
-    if m.is_null() {
-        return;
-    }
-    if (*m).next.is_null() {
-        free_seg(m);
-    } else {
-        free_chain_cold(m);
-    }
-}
-
-/// Unchecked append; see `switch_pktmbuf_chain` for the return codes and safety contract.
-///
-/// # Safety
-/// Same as `switch_pktmbuf_chain`.
-#[inline]
-pub unsafe fn rte_pktmbuf_chain(head: *mut rte_mbuf, tail: *mut rte_mbuf) -> i32 {
-    switch_pktmbuf_chain(head, tail)
-}
-
-/// Get last segment in chain.
-///
-/// # Safety
-/// `m` must point to a valid mbuf chain.
-#[inline]
-pub unsafe fn rte_pktmbuf_lastseg(m: *mut rte_mbuf) -> *mut rte_mbuf {
-    switch_pktmbuf_lastseg(m)
-}
-
 
 /// Pure Rust inline methods for rte_mbuf.
 /// These bypass C shims for hot-path performance.

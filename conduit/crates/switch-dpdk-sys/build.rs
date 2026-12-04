@@ -18,8 +18,6 @@ fn main() {
     println!("cargo:rerun-if-changed=shim_common.h");
     println!("cargo:rerun-if-changed=shim_free.c");
     println!("cargo:rerun-if-changed=shim_alloc.c");
-    println!("cargo:rerun-if-changed=shim_chain.c");
-    println!("cargo:rerun-if-changed=shim_clone.c");
     println!("cargo:rerun-if-changed=shim_raw.c");
     println!("cargo:rerun-if-changed=shim_ethdev.c");
 
@@ -37,8 +35,6 @@ fn main() {
     cc_build.compiler("clang");
     cc_build.file("shim_free.c");
     cc_build.file("shim_alloc.c");
-    cc_build.file("shim_chain.c");
-    cc_build.file("shim_clone.c");
     cc_build.file("shim_raw.c");
     cc_build.file("shim_ethdev.c");
     // PROFILE distinguishes dev/test from release while both keep the C shims at -O3.
