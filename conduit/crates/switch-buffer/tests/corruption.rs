@@ -1,13 +1,10 @@
 //! Tests for shared buffer behavior.
 //!
-//! Mutation safety model:
+//! Mutation safety model (single-segment direct mbufs):
 //! - share() increments refcount, both views point to same mbuf
-//! - data_mut(): requires refcnt==1 AND NOT indirect (panics otherwise)
-//! - prepend(): writes in place only into headroom that is exclusively ours
-//!   (refcnt==1, and an indirect head the only holder of its backing buffer);
-//!   otherwise links a fresh header segment, leaving the old head unchanged
-//! - adj/trim: require refcnt==1 (panics otherwise); on an indirect clone they
-//!   change only the clone's own header
+//! - data_mut(): requires refcnt==1 (panics otherwise)
+//! - prepend(): writes in place only when refcnt==1 and headroom suffices; returns None otherwise
+//! - adj/trim: require refcnt==1 (panics otherwise)
 
 mod common;
 
@@ -18,7 +15,7 @@ use switch_buffer::PoolManager;
 const DPDK_HEADROOM: u16 = 128;
 
 #[switch_test_support::pinned_test]
-fn test_shared_prepend_adds_header_segment() {
+fn test_shared_prepend_returns_none() {
     let pool = PoolManager::new(256);
     let mut mbuf = pool.alloc_with_len(100).unwrap();
     mbuf.data_mut().fill(0xAA);
@@ -26,14 +23,9 @@ fn test_shared_prepend_adds_header_segment() {
 
     let clone = mbuf.share();
 
-    mbuf.prepend(20).expect("header segment").fill(0xBB);
-    assert_eq!(mbuf.next(), Some(old_head));
-    assert_eq!((mbuf.len(), mbuf.pkt_len(), mbuf.nb_segs()), (20, 120, 2));
-    assert!(mbuf.data().iter().all(|&b| b == 0xBB));
-
-    // The other holder still sees the unchanged single-segment packet.
-    assert_eq!(clone.as_ptr(), old_head);
-    assert_eq!((clone.headroom(), clone.len(), clone.pkt_len()), (DPDK_HEADROOM, 100, 100));
+    assert!(mbuf.prepend(20).is_none());
+    assert_eq!(mbuf.as_ptr(), old_head);
+    assert_eq!((mbuf.headroom(), mbuf.len(), mbuf.pkt_len()), (DPDK_HEADROOM, 100, 100));
     assert_eq!((clone.nb_segs(), clone.refcount()), (1, 2));
     assert!(clone.data().iter().all(|&b| b == 0xAA));
 
@@ -61,15 +53,12 @@ fn test_insufficient_headroom() {
     mbuf.data_mut().fill(0xDD);
     let old_head = mbuf.as_ptr();
 
-    // DPDK has 128 bytes headroom; 150 bytes go into a new header segment.
-    mbuf.prepend(150).expect("header segment").fill(0xAA);
-    assert_eq!(mbuf.next(), Some(old_head));
-    assert_eq!((mbuf.len(), mbuf.pkt_len(), mbuf.nb_segs()), (150, 250, 2));
-
-    // Old head unchanged
-    let old = unsafe { &*old_head };
-    assert_eq!((old.data_off(), old.data_len(), old.pkt_len()), (DPDK_HEADROOM, 100, 100));
-    assert_eq!((old.nb_segs(), old.refcnt()), (1, 1));
+    // DPDK has 128 bytes headroom; 150 bytes does not fit in a single segment.
+    assert!(mbuf.prepend(150).is_none());
+    assert_eq!(mbuf.as_ptr(), old_head);
+    assert_eq!((mbuf.headroom(), mbuf.len(), mbuf.pkt_len()), (DPDK_HEADROOM, 100, 100));
+    assert_eq!((mbuf.nb_segs(), mbuf.refcount()), (1, 1));
+    assert!(mbuf.data().iter().all(|&b| b == 0xDD));
     drop(mbuf);
     assert_returned_exactly_once(&pool, 256);
 }

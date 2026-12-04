@@ -72,7 +72,7 @@ fn exercise_owner_pools() {
                 let standard = unsafe { dpdk_raw_pktmbuf_alloc(pool) };
                 assert!(!standard.is_null());
                 assert_eq!(unsafe { (*standard).pool }, pool);
-                unsafe { switch_pktmbuf_free(standard) };
+                unsafe { switch_pktmbuf_free_seg(standard) };
                 let custom = unsafe { switch_pktmbuf_alloc_fast(pool, cache) };
                 assert!(!custom.is_null());
                 assert_eq!(unsafe { (*custom).pool }, pool);

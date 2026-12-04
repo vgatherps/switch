@@ -46,29 +46,9 @@
 #define MUSTTAIL
 #endif
 
-#define SWITCH_PRIV_SIZE 8
-
 //=============================================================================
 // Refcount helpers
 //=============================================================================
-
-__attribute__((noreturn, cold, noinline)) static inline void
-switch_refcnt_overflow(void) {
-  fprintf(stderr, "FATAL: mbuf refcnt overflow (would exceed UINT16_MAX)\n");
-  abort();
-}
-
-// Increment refcnt. On overflow (wrap to 0), we abort unconditionally.
-// The increment-then-check order means refcnt is briefly 0 before abort,
-// but since we abort immediately this is fine - no code path continues.
-__attribute__((always_inline)) static inline void
-switch_refcnt_inc(struct rte_mbuf *m) {
-  ASSUME(m != NULL);
-  m->refcnt += 1;
-  if (__builtin_expect(m->refcnt == 0, 0)) {
-    switch_refcnt_overflow();
-  }
-}
 
 // Returns true if was last ref (should free), false otherwise (decremented)
 __attribute__((always_inline)) static inline bool
@@ -135,64 +115,6 @@ switch_cache_flush_and_put(struct rte_mempool_cache *cache, struct rte_mbuf *m) 
     cache->objs[0] = m;
     cache->len = 1;
   }
-}
-
-// Pop from cache, returns NULL if empty
-__attribute__((always_inline)) static inline struct rte_mbuf *
-switch_cache_pop(struct rte_mempool *mp, struct rte_mempool_cache *cache) {
-  ASSUME(cache != NULL);
-  if (__builtin_expect(cache->len > 0, 1)) {
-    struct rte_mbuf *m = (struct rte_mbuf *)cache->objs[--cache->len];
-    ASSUME(m != NULL);
-    ASSUME(m->pool == mp);
-    ASSUME(m->refcnt == 1);
-    return m;
-  }
-  return NULL;
-}
-
-//=============================================================================
-// Chain helpers
-//=============================================================================
-
-__attribute__((always_inline)) static inline struct rte_mbuf *
-__lastseg_walk(struct rte_mbuf *m) {
-  ASSUME(m != NULL);
-  while (m->next != NULL)
-    m = m->next;
-  return m;
-}
-
-//=============================================================================
-// Alloc helper (used by clone)
-//=============================================================================
-
-// Alloc without reset - for clone where attach sets all fields
-__attribute__((always_inline)) static inline struct rte_mbuf *
-switch_pktmbuf_alloc_noreset(struct rte_mempool *mp,
-                            struct rte_mempool_cache *cache) {
-  ASSUME(mp != NULL);
-  ASSUME(cache != NULL);
-  struct rte_mbuf *m = switch_cache_pop(mp, cache);
-  if (__builtin_expect(m != NULL, 1))
-    return m;
-  // Slow path: refill from backend
-  int ret = rte_mempool_ops_dequeue_bulk(mp, cache->objs, cache->size + 1);
-  if (__builtin_expect(ret < 0, 0)) {
-    ret = rte_mempool_ops_dequeue_bulk(mp, (void **)&m, 1);
-    if (ret < 0)
-      return NULL;
-    ASSUME(m != NULL);
-    ASSUME(m->pool == mp);
-    ASSUME(m->refcnt == 1);
-    return m;
-  }
-  cache->len = cache->size;
-  m = (struct rte_mbuf *)cache->objs[cache->size];
-  ASSUME(m != NULL);
-  ASSUME(m->pool == mp);
-  ASSUME(m->refcnt == 1);
-  return m;
 }
 
 #endif // SWITCH_SHIM_COMMON_H

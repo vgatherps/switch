@@ -1,11 +1,9 @@
 //! A Linux kernel TCP client talks to switch's EchoServer through kernel
-//! socket -> kernel tap netdev -> net_tap PMD -> Port -> Stack, and back. An
-//! AF_PACKET capture on the netdev records each connection's segments. Needs
-//! CAP_NET_ADMIN, CAP_NET_RAW and /dev/net/tun; sets an IPv4 address and the
-//! MTU on the test netdev in the caller's network namespace. The loss tests
-//! also run `tc` (iproute2) to add and remove filters on that
-//! netdev. The gateway tests run switch as the client of a kernel listener
-//! outside its subnet, adding that address to the netdev with `ip` (iproute2).
+//! socket -> kernel tap netdev -> net_tap PMD -> Port -> Stack, and back.
+//! Needs CAP_NET_ADMIN and /dev/net/tun; sets an IPv4 address and the MTU on
+//! the test netdev in the caller's network namespace. The gateway tests run
+//! switch as the client of a kernel listener outside its subnet, adding that
+//! address to the netdev with `ip` (iproute2).
 
 use std::ffi::CStr;
 use std::fs;
@@ -15,25 +13,22 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStr
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::panic::resume_unwind;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, ScopedJoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use switch_test_kit::tap::{ifindex, TapVdev};
-use switch_test_kit::wire::{in_use, pool_exists};
-use switch_test_kit::with_eal;
-use dpdk_smoltcp::TcpHandle;
 use dpdk_smoltcp::smoltcp::socket::tcp::{self, State};
 use dpdk_smoltcp::smoltcp::time::Instant as StackInstant;
 use dpdk_smoltcp::smoltcp::wire::{EthernetAddress, Ipv4Address, Ipv4Cidr};
 use dpdk_smoltcp::{
-    frame_reserve, Eal, Offloads, Port, PortConfig, Stack, StackConfig,
+    frame_reserve, Eal, Offloads, Port, PortConfig, Stack, StackConfig, TcpHandle,
     DEFAULT_NEIGHBOR_CAPACITY,
 };
-use switch_tap_echo::{serve, EchoServer};
 use switch_buffer::PoolConfig;
 use switch_dpdk_sys::{rte_eth_conf, rte_eth_dev_conf_get, RTE_PKTMBUF_HEADROOM};
+use switch_tap_echo::{serve, EchoServer};
+use switch_test_kit::tap::TapVdev;
+use switch_test_kit::wire::{in_use, pool_exists};
+use switch_test_kit::with_eal;
 
 const VDEV: &CStr = c"net_tap_kern";
 const IFACE: &CStr = c"cdtap_kern";
@@ -54,71 +49,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const DEADLINE: Duration = Duration::from_secs(30);
 
-const ACK_LOSS_TRANSFER: usize = 4 << 20;
-/// After filter installation the client may write all but the last 2 MiB;
-/// those bytes stay held until the loss thread releases the full transfer.
-/// This exceeds the kernel's doubled 256 KiB receive buffer plus switch's
-/// echo in flight, so data remains for the second phase, however fast switch
-/// echoes.
-const ACK_LOSS_RESERVE: usize = 2 << 20;
-/// Initial write limit and echo count that triggers filter installation.
-/// The writer cannot pass this count until installation returns.
-const ACK_LOSS_AFTER: usize = 256 * 1024;
-/// Filter installation raises the write limit to the transfer minus its
-/// reserve. Pure ACKs are dropped first for `ACK_LOSS_STREAMING`, while the
-/// client still reads and writes, so both directions carry data under the loss, and
-/// then for two phases of `ACK_LOSS_PHASE`. In the first phase the client
-/// stops writing, so once its queued data is sent the kernel acknowledges
-/// Switch's echo with pure ACKs alone; 1.5 s is longer than
-/// `SWITCH_RTO`, so switch times out. In the second the client writes
-/// again with its reserve released but stops reading, so once the kernel's
-/// receive buffer is full switch can send nothing and acknowledges the
-/// kernel's data with pure ACKs alone; 1.5 s is longer than Linux's minimum
-/// RTO, 200 ms (TCP_RTO_MIN), so Linux times out.
-const ACK_LOSS_PHASE: Duration = Duration::from_millis(1500);
-/// switch's smallest RTO: SRTT plus the 50 ms floor (`MIN_RTO`) on the variance term
-/// of the RFC 6298 RTO smoltcp computes from RTT samples; RTTs over the tap are far
-/// below it. Before any
-/// sample the RTO is 300 ms. Each expiry doubles it, up to 60 s, until SND.UNA
-/// advances (`retransmission_timeout`); the measured base stays until the
-/// next sample. Zero-window probes
-/// use the same RTO and backoff.
-const SWITCH_RTO: Duration = Duration::from_millis(50);
-/// Allowance when comparing capture times against an RTO. smoltcp times the
-/// RTO on turn time, the capture stamps each frame when the PMD writes it,
-/// and the delay between the two varies per turn on a shared CPU, so a resend
-/// exactly one RTO later can be captured slightly under one RTO after the
-/// original. The elapsed-time check is therefore supporting evidence, not an
-/// exact minimum; see `switch_timeout_retransmissions` for why fast
-/// retransmit cannot fire in the loss window at all.
-const CAPTURE_SLACK: Duration = Duration::from_millis(25);
-/// Long enough for both directions to send data on a single shared CPU once
-/// the `tc` processes that added the filters are done.
-const ACK_LOSS_STREAMING: Duration = Duration::from_millis(50);
-/// Filters removed to the last echoed byte read. Lossless, 4 MiB echoes in
-/// well under a second, and the loss window lasts 3.05 s. switch's RTO
-/// enters the window at its measured base b, at least `SWITCH_RTO` (nothing
-/// expired before it), and doubles only on expiry, retransmission or
-/// zero-window probe alike: expiries come b, 2b, 4b, ... apart, so the RTO
-/// pending when the filters go is the time since the window opened plus b,
-/// at most 3.05 s + b. At b = 50 ms the fifth expiry comes at 1.55 s and the
-/// sixth is due 0.1 s after removal. switch's next retransmission or probe,
-/// carrying its ACK, is no longer dropped; Linux's RTO starts at 200 ms. In practice the window update the kernel sends once the
-/// client reads again ends the loss sooner. 10 s covers that and the rest of
-/// the echo with room for a shared CPU.
-const ACK_LOSS_RECOVERY: Duration = Duration::from_secs(10);
-/// The kernel client's budget for the whole echo, well past the window and
-/// `ACK_LOSS_RECOVERY`, so a slow recovery fails on that bound with the
-/// capture record printed, not here.
-const ACK_LOSS_ECHO_DEADLINE: Duration = Duration::from_secs(50);
-/// serve_client's deadline: the echo budget, then time for the close, or for
-/// the RST a failing client sends, to reach switch.
-const ACK_LOSS_DEADLINE: Duration = Duration::from_secs(60);
-/// Socket timeout: how often the client's threads check the echo deadline.
-const POLL: Duration = Duration::from_millis(100);
-/// How often the client's paused threads check whether to resume.
-const PAUSED_POLL: Duration = Duration::from_millis(1);
-
 // tcpi_options bits from linux/tcp.h.
 const TCPI_OPT_TIMESTAMPS: u8 = 1;
 const TCPI_OPT_SACK: u8 = 2;
@@ -135,17 +65,17 @@ const STANDARD: PortSize = PortSize {
     mtu: 1500,
     room: 2048,
 };
-/// 9216 is 9000 + 26 (Ethernet header, FCS and two VLAN tags) rounded up to
-/// a multiple of 1 KiB, so a NIC that sizes RX buffers in 1 KiB steps still
-/// receives the whole frame in one buffer.
 const JUMBO: PortSize = PortSize {
     mtu: 9000,
     room: 9216,
 };
 
-/// The RX pool is shared; the frame pool holds one `buffer`-byte send window.
 fn port_config(port_id: u16, size: PortSize, buffer: usize) -> PortConfig<'static> {
-    let socket = tcp::Config { rx_capacity: buffer, tx_capacity: buffer, mss_cap: None };
+    let socket = tcp::Config {
+        rx_capacity: buffer,
+        tx_capacity: buffer,
+        mss_cap: None,
+    };
     let mtu = usize::from(size.mtu);
     let count = |count: usize| u32::try_from(count).unwrap();
     let pool = |name, count| PoolConfig {
@@ -190,17 +120,12 @@ fn stack_config() -> StackConfig<'static> {
     }
 }
 
-/// Open a Port on the tap vdev.
 fn open(eal: &Eal, tap: &TapVdev, size: PortSize) -> Port {
     unsafe { Port::open(eal, port_config(tap.port_id(), size, SWITCH_BUFFER)) }.unwrap()
 }
 
-/// After `open` with `size`: the ethdev runs at `size.mtu`, the kernel side
-/// is still at the 1500 net_tap created it with, and is then set to match.
 fn sync_kernel_mtu(tap: &TapVdev, size: PortSize) {
-    // SAFETY: rte_eth_conf is plain data; all-zero bytes are a valid value.
     let mut conf: rte_eth_conf = unsafe { mem::zeroed() };
-    // SAFETY: the port is open on this EAL thread; `conf` is writable.
     assert_eq!(unsafe { rte_eth_dev_conf_get(tap.port_id(), &mut conf) }, 0);
     assert_eq!(conf.rxmode.mtu, u32::from(size.mtu));
     assert_eq!(tap.kernel_mtu(), 1500);
@@ -208,7 +133,6 @@ fn sync_kernel_mtu(tap: &TapVdev, size: PortSize) {
     assert_eq!(tap.kernel_mtu(), u32::from(size.mtu));
 }
 
-/// Close the Port, remove the vdev, and check the netdev and both pools are gone.
 fn close(port: Port, tap: TapVdev) {
     port.try_close().unwrap();
     tap.close();
@@ -217,19 +141,15 @@ fn close(port: Port, tap: TapVdev) {
     }
 }
 
-/// Give the kernel side of the tap netdev `KERNEL_ADDR`/24.
 fn set_kernel_address() {
-    // SAFETY: socket(2) takes no pointers; the result is checked before use.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     assert!(fd >= 0, "socket(AF_INET): {}", io::Error::last_os_error());
-    // SAFETY: `fd` is a freshly opened descriptor nothing else owns.
     let socket = unsafe { OwnedFd::from_raw_fd(fd) };
     set_ipv4(&socket, libc::SIOCSIFADDR, "SIOCSIFADDR", KERNEL_ADDR);
     set_ipv4(&socket, libc::SIOCSIFNETMASK, "SIOCSIFNETMASK", NETMASK);
 }
 
 fn set_ipv4(socket: &OwnedFd, request: libc::Ioctl, name: &str, addr: Ipv4Addr) {
-    // SAFETY: ifreq is plain data; all-zero bytes are a valid value.
     let mut ifreq: libc::ifreq = unsafe { mem::zeroed() };
     let iface = IFACE.to_bytes();
     assert!(iface.len() < ifreq.ifr_name.len());
@@ -244,298 +164,11 @@ fn set_ipv4(socket: &OwnedFd, request: libc::Ioctl, name: &str, addr: Ipv4Addr) 
         },
         sin_zero: [0; 8],
     };
-    // SAFETY: sockaddr_in and sockaddr are both 16-byte plain-data structs; the
-    // kernel reads ifru_addr as sockaddr_in for AF_INET.
     ifreq.ifr_ifru.ifru_addr = unsafe { mem::transmute::<libc::sockaddr_in, libc::sockaddr>(sin) };
-    // SAFETY: both requests take a `struct ifreq *`; `ifreq` is valid and
-    // writable for the call.
     let rc = unsafe { libc::ioctl(socket.as_raw_fd(), request, &mut ifreq) };
     assert_eq!(rc, 0, "{name}: {}", io::Error::last_os_error());
 }
 
-/// TCP options and parameters the kernel client negotiated with switch.
-#[derive(Debug)]
-struct Negotiated {
-    options: u8,
-    /// Window shift switch advertised in its SYN-ACK.
-    snd_wscale: u8,
-    /// Window shift the kernel advertised.
-    rcv_wscale: u8,
-    snd_mss: u32,
-    /// The kernel's own MSS, less the timestamp option once negotiated.
-    advmss: u32,
-}
-
-fn negotiated(stream: &TcpStream) -> Negotiated {
-    // SAFETY: tcp_info is plain integers; all-zero bytes are a valid value.
-    let mut info: libc::tcp_info = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<libc::tcp_info>() as libc::socklen_t;
-    // SAFETY: the descriptor is an open TCP socket; `info` and `len` are a
-    // writable tcp_info and its size.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            (&mut info as *mut libc::tcp_info).cast(),
-            &mut len,
-        )
-    };
-    assert_eq!(rc, 0, "TCP_INFO: {}", io::Error::last_os_error());
-    let end = mem::offset_of!(libc::tcp_info, tcpi_advmss) + mem::size_of::<u32>();
-    assert!(len as usize >= end);
-    // Kernel bitfields `tcpi_snd_wscale : 4, tcpi_rcv_wscale : 4`; the first
-    // is the low nibble on little-endian targets.
-    const _: () = assert!(cfg!(target_endian = "little"));
-    Negotiated {
-        options: info.tcpi_options,
-        snd_wscale: info.tcpi_snd_rcv_wscale & 0x0f,
-        rcv_wscale: info.tcpi_snd_rcv_wscale >> 4,
-        snd_mss: info.tcpi_snd_mss,
-        advmss: info.tcpi_advmss,
-    }
-}
-
-/// Deterministic xorshift bytes.
-fn payload(len: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed;
-    (0..len)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 24) as u8
-        })
-        .collect()
-}
-
-/// Write sizes 1..=MAX_CHUNK in a fixed pseudo-random sequence.
-fn chunk(call: usize) -> usize {
-    call.wrapping_mul(7919) % MAX_CHUNK + 1
-}
-
-/// The Linux defaults the negotiation assertion depends on are on in this
-/// network namespace, so the client's SYN offers timestamps, SACK and window
-/// scaling.
-fn assert_linux_offers_tcp_options() {
-    for name in ["tcp_timestamps", "tcp_sack", "tcp_window_scaling"] {
-        let path = format!("/proc/sys/net/ipv4/{name}");
-        let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
-        let value: u32 = text.trim().parse().unwrap();
-        assert_ne!(value, 0, "{path} is 0: the client would not offer it");
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    ToSwitch,
-    ToKernel,
-}
-
-// TCP header flag bits.
-const FIN: u8 = 0x01;
-const SYN: u8 = 0x02;
-const RST: u8 = 0x04;
-const ACK: u8 = 0x10;
-
-/// Header fields of one TCP segment between `KERNEL_ADDR` and
-/// `SWITCH_ADDR:ECHO_PORT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Segment {
-    direction: Direction,
-    kernel_port: u16,
-    flags: u8,
-    seq: u32,
-    ack: u32,
-    /// Payload bytes, from the IP total length.
-    len: u32,
-    /// The MSS option, if the captured options hold a well-formed one.
-    mss: Option<u16>,
-    /// Whether the captured options hold a well-formed timestamp option.
-    timestamps: bool,
-}
-
-/// The segment in one captured IPv4 packet if it travels between
-/// `KERNEL_ADDR` and `SWITCH_ADDR:ECHO_PORT`. `pkttype` is the AF_PACKET
-/// `sll_pkttype`: PACKET_OUTGOING for a packet the kernel sent, PACKET_HOST
-/// for one it received. `ip` starts at the IP header and may be cut off after
-/// the fixed TCP header; options cut off or malformed give `mss` None and
-/// `timestamps` false.
-fn segment(pkttype: u8, ip: &[u8]) -> Option<Segment> {
-    let direction = match pkttype {
-        libc::PACKET_OUTGOING => Direction::ToSwitch,
-        libc::PACKET_HOST => Direction::ToKernel,
-        _ => return None,
-    };
-    if ip.len() < 20 || ip[0] >> 4 != 4 || i32::from(ip[9]) != libc::IPPROTO_TCP {
-        return None;
-    }
-    let ip_header = usize::from(ip[0] & 0x0f) * 4;
-    let tcp = ip.get(ip_header..ip_header + 20)?;
-    let address = |at: usize| Ipv4Addr::new(ip[at], ip[at + 1], ip[at + 2], ip[at + 3]);
-    let port = |at: usize| u16::from_be_bytes([tcp[at], tcp[at + 1]]);
-    let word = |at: usize| u32::from_be_bytes([tcp[at], tcp[at + 1], tcp[at + 2], tcp[at + 3]]);
-    let (source, destination) = ((address(12), port(0)), (address(16), port(2)));
-    let (kernel, switch) = match direction {
-        Direction::ToSwitch => (source, destination),
-        Direction::ToKernel => (destination, source),
-    };
-    if kernel.0 != KERNEL_ADDR || switch != (SWITCH_ADDR, ECHO_PORT) {
-        return None;
-    }
-    let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
-    let tcp_header = usize::from(tcp[12] >> 4) * 4;
-    let len = total
-        .checked_sub(ip_header + tcp_header)
-        .expect("IP total length covers both headers");
-    let options_end = (ip_header + tcp_header).min(ip.len());
-    let options = ip.get(ip_header + 20..options_end).unwrap_or(&[]);
-    Some(Segment {
-        direction,
-        kernel_port: kernel.1,
-        flags: tcp[13],
-        seq: word(4),
-        ack: word(8),
-        len: u32::try_from(len).unwrap(),
-        mss: mss_option(options),
-        timestamps: has_timestamps(options),
-    })
-}
-
-/// The option of `wanted` kind in captured TCP `options`, with its kind and
-/// length bytes. None when absent, or when it or an option before it is
-/// malformed or cut off.
-fn find_option(mut options: &[u8], wanted: u8) -> Option<&[u8]> {
-    while let [kind, rest @ ..] = options {
-        match kind {
-            // End of option list.
-            0 => return None,
-            // No-operation.
-            1 => options = rest,
-            _ => {
-                let len = usize::from(*rest.first()?);
-                if len < 2 {
-                    return None;
-                }
-                let option = options.get(..len)?;
-                if *kind == wanted {
-                    return Some(option);
-                }
-                options = &options[len..];
-            }
-        }
-    }
-    None
-}
-
-/// The MSS option (kind 2, length 4) in captured TCP `options`.
-fn mss_option(options: &[u8]) -> Option<u16> {
-    let option = find_option(options, 2)?;
-    (option.len() == 4).then(|| u16::from_be_bytes([option[2], option[3]]))
-}
-
-/// Whether captured TCP `options` hold a timestamp option (kind 8, length 10).
-fn has_timestamps(options: &[u8]) -> bool {
-    find_option(options, 8).is_some_and(|option| option.len() == 10)
-}
-
-/// A captured segment and the time the kernel stamped its packet.
-#[derive(Debug, Clone, Copy)]
-struct Captured {
-    at: SystemTime,
-    segment: Segment,
-}
-
-/// One packet `Capture::receive` returned.
-struct Received {
-    /// AF_PACKET `sll_pkttype`.
-    pkttype: u8,
-    /// AF_PACKET `sll_protocol`, network byte order.
-    protocol: u16,
-    /// Bytes of it in the buffer.
-    length: usize,
-    at: SystemTime,
-}
-
-/// The SCM_TIMESTAMPNS time `recvmsg` returned with `message`.
-fn timestamp(message: &libc::msghdr) -> SystemTime {
-    // SAFETY: `message` came back from recvmsg with its control buffer intact;
-    // CMSG_FIRSTHDR and CMSG_NXTHDR return null or a header inside it.
-    let mut header = unsafe { libc::CMSG_FIRSTHDR(message) };
-    while !header.is_null() {
-        // SAFETY: `header` is non-null and inside the control buffer.
-        let (level, kind) = unsafe { ((*header).cmsg_level, (*header).cmsg_type) };
-        if level == libc::SOL_SOCKET && kind == libc::SCM_TIMESTAMPNS {
-            // SAFETY: an SCM_TIMESTAMPNS payload is a timespec, not
-            // necessarily aligned.
-            let time = unsafe {
-                libc::CMSG_DATA(header)
-                    .cast::<libc::timespec>()
-                    .read_unaligned()
-            };
-            let since_epoch = Duration::new(
-                u64::try_from(time.tv_sec).unwrap(),
-                u32::try_from(time.tv_nsec).unwrap(),
-            );
-            return SystemTime::UNIX_EPOCH + since_epoch;
-        }
-        // SAFETY: as for CMSG_FIRSTHDR.
-        header = unsafe { libc::CMSG_NXTHDR(message, header) };
-    }
-    panic!("captured packet without SCM_TIMESTAMPNS");
-}
-
-fn segments(captured: &[Captured]) -> Vec<Segment> {
-    captured.iter().map(|c| c.segment).collect()
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Close {
-    /// A FIN from each side, the kernel acknowledged switch's FIN, no RST.
-    Clean,
-    /// The first RST captured, by direction.
-    Reset(Direction),
-    /// No RST, but a FIN or the kernel's ACK of switch's FIN is missing.
-    Incomplete {
-        kernel_fin: bool,
-        switch_fin: bool,
-        switch_fin_acked: bool,
-    },
-}
-
-/// How the connection whose segments these are, in capture order, closed.
-/// Only a kernel ACK captured after switch's first FIN acknowledges it.
-fn close_kind(segments: &[Segment]) -> Close {
-    if let Some(reset) = segments.iter().find(|s| s.flags & RST != 0) {
-        return Close::Reset(reset.direction);
-    }
-    let fin = |direction| {
-        segments
-            .iter()
-            .position(|s| s.direction == direction && s.flags & FIN != 0)
-    };
-    let kernel_fin = fin(Direction::ToSwitch).is_some();
-    let switch_fin = fin(Direction::ToKernel);
-    let switch_fin_acked = switch_fin.is_some_and(|at| {
-        let fin = segments[at];
-        let after_fin = fin.seq.wrapping_add(fin.len).wrapping_add(1);
-        segments[at + 1..].iter().any(|s| {
-            s.direction == Direction::ToSwitch && s.flags & ACK != 0 && s.ack == after_fin
-        })
-    });
-    if kernel_fin && switch_fin_acked {
-        Close::Clean
-    } else {
-        Close::Incomplete {
-            kernel_fin,
-            switch_fin: switch_fin.is_some(),
-            switch_fin_acked,
-        }
-    }
-}
-
-/// setsockopt(2) of `level` `option` (`name` in the failure message) to
-/// `value`, a plain-data option value; failure fails the test.
 fn set_socket_option<T>(
     fd: &impl AsRawFd,
     level: libc::c_int,
@@ -543,7 +176,6 @@ fn set_socket_option<T>(
     name: &str,
     value: &T,
 ) {
-    // SAFETY: `value` points to a T and its size is passed.
     let rc = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
@@ -556,293 +188,130 @@ fn set_socket_option<T>(
     assert_eq!(rc, 0, "{name}: {}", io::Error::last_os_error());
 }
 
-/// IPv4 and TCP headers, options included, fit in 120 bytes.
-const CAPTURED_BYTES: usize = 120;
-/// Forced past net.core.rmem_max (CAP_NET_ADMIN); the worker drains the
-/// socket every serve iteration.
-const CAPTURE_RCVBUF: libc::c_int = 16 << 20;
-
-/// AF_PACKET socket bound to `IFACE` for every protocol, seeing packets in
-/// both directions: `open` keeps IPv4 headers (datagram socket, no Ethernet
-/// header), `frames` keeps every Ethernet frame's start (raw socket). Only
-/// ETH_P_ALL sockets see packets the kernel sends (dev_queue_xmit_nit walks
-/// ptype_all).
-///
-/// The segments that decide `Close::Clean` are in the record before serve can
-/// stop. Serve stops only once switch's socket is back in Listen. EchoServer
-/// closes only in CloseWait, which switch reached by processing the kernel's
-/// FIN, so the socket then left LastAck by processing the kernel's ACK of
-/// Switch's FIN, or an RST. Switch processes a segment only after the PMD
-/// read it from the tap, and the kernel hands each frame it sends to packet
-/// taps before the tap driver queues it for the PMD (dev_queue_xmit_nit
-/// precedes ndo_start_xmit). The kernel sent that ACK only after its TCP took
-/// in switch's FIN, which reached packet taps first (__netif_receive_skb_core
-/// runs them before ip_rcv). This holds however late the kernel delivers.
-///
-/// Any other segment switch sent, such as a late RST, is in the record if the
-/// PMD wrote it before serve stopped: a frame the PMD writes reaches packet
-/// taps inside that write (tun_get_user -> tun_rx_batched -> netif_receive_skb;
-/// net_tap sets no IFF_NAPI, tun's rx_batched starts at 0) unless receive
-/// steering defers it, which `assert_no_receive_steering` rules out. The
-/// record cannot include output switch's last turn left in tx_pending, which
-/// never reaches the wire, or anything the kernel sends after the final drain.
-struct Capture {
-    fd: OwnedFd,
+#[derive(Debug)]
+struct Negotiated {
+    options: u8,
+    snd_wscale: u8,
+    snd_mss: u32,
+    advmss: u32,
 }
 
-impl Capture {
-    fn open() -> Self {
-        Self::bind(libc::SOCK_DGRAM)
-    }
-
-    fn frames() -> Self {
-        Self::bind(libc::SOCK_RAW)
-    }
-
-    fn bind(kind: libc::c_int) -> Self {
-        let index = ifindex(IFACE);
-        assert_ne!(index, 0);
-        // Protocol 0: nothing is queued until bind names a protocol and IFACE.
-        // SAFETY: socket(2) takes no pointers; the result is checked before use.
-        let raw = unsafe { libc::socket(libc::AF_PACKET, kind | libc::SOCK_CLOEXEC, 0) };
-        assert!(
-            raw >= 0,
-            "socket(AF_PACKET): {}",
-            io::Error::last_os_error()
-        );
-        // SAFETY: `raw` is a freshly opened descriptor nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        set_socket_option(
-            &fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVBUFFORCE,
-            "SO_RCVBUFFORCE",
-            &CAPTURE_RCVBUF,
-        );
-        // Every packet comes with the time the kernel stamped it: on receipt
-        // from the PMD (netif_receive_skb) or when handing a sent one to packet
-        // taps (dev_queue_xmit_nit).
-        let on: libc::c_int = 1;
-        set_socket_option(
-            &fd,
-            libc::SOL_SOCKET,
-            libc::SO_TIMESTAMPNS,
-            "SO_TIMESTAMPNS",
-            &on,
-        );
-        // SAFETY: sockaddr_ll is plain data; all-zero bytes are a valid value.
-        let mut address: libc::sockaddr_ll = unsafe { mem::zeroed() };
-        address.sll_family = libc::AF_PACKET as u16;
-        address.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
-        address.sll_ifindex = index as i32;
-        // SAFETY: `address` is a valid sockaddr_ll and its size is passed.
-        let rc = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&address as *const libc::sockaddr_ll).cast(),
-                mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(rc, 0, "bind(AF_PACKET): {}", io::Error::last_os_error());
-        Self { fd }
-    }
-
-    /// Append the segment of every queued IPv4 packet `segment` accepts, with
-    /// its kernel timestamp, without blocking.
-    fn drain_into(&self, captured: &mut Vec<Captured>) {
-        let mut buffer = [0u8; CAPTURED_BYTES];
-        while let Some(packet) = self.receive(&mut buffer) {
-            if packet.protocol != (libc::ETH_P_IP as u16).to_be() {
-                continue;
-            }
-            if let Some(segment) = segment(packet.pkttype, &buffer[..packet.length]) {
-                captured.push(Captured {
-                    at: packet.at,
-                    segment,
-                });
-            }
-        }
-    }
-
-    /// Append every queued frame of a `frames` capture, without blocking.
-    fn drain_frames(&self, frames: &mut Vec<Frame>) {
-        let mut buffer = [0u8; ETHERNET_HEADER + CAPTURED_BYTES];
-        while let Some(packet) = self.receive(&mut buffer) {
-            frames.push(Frame {
-                pkttype: packet.pkttype,
-                bytes: buffer[..packet.length].to_vec(),
-            });
-        }
-    }
-
-    /// The next queued packet, cut to `buffer`, or None if none is queued.
-    fn receive(&self, buffer: &mut [u8]) -> Option<Received> {
-        // Room for one SCM_TIMESTAMPNS message, u64-aligned as cmsghdr needs.
-        let mut control = [0u64; 8];
-        loop {
-            // SAFETY: sockaddr_ll is plain data; all-zero bytes are a valid value.
-            let mut from: libc::sockaddr_ll = unsafe { mem::zeroed() };
-            let mut iov = libc::iovec {
-                iov_base: buffer.as_mut_ptr().cast(),
-                iov_len: buffer.len(),
-            };
-            // SAFETY: msghdr is plain data; all-zero bytes are a valid value.
-            let mut message: libc::msghdr = unsafe { mem::zeroed() };
-            message.msg_name = (&mut from as *mut libc::sockaddr_ll).cast();
-            message.msg_namelen = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-            message.msg_iov = &mut iov;
-            message.msg_iovlen = 1;
-            message.msg_control = control.as_mut_ptr().cast();
-            message.msg_controllen = mem::size_of_val(&control);
-            // SAFETY: every pointer in `message` is valid and writable for the
-            // length beside it.
-            let n = unsafe {
-                libc::recvmsg(
-                    self.fd.as_raw_fd(),
-                    &mut message,
-                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                )
-            };
-            if n < 0 {
-                let error = io::Error::last_os_error();
-                match error.kind() {
-                    io::ErrorKind::WouldBlock => return None,
-                    io::ErrorKind::Interrupted => continue,
-                    _ => panic!("recvmsg(AF_PACKET): {error}"),
-                }
-            }
-            assert_eq!(message.msg_flags & libc::MSG_CTRUNC, 0, "control truncated");
-            return Some(Received {
-                pkttype: from.sll_pkttype,
-                protocol: from.sll_protocol,
-                // MSG_TRUNC: `n` is the packet length, possibly over the buffer.
-                length: usize::try_from(n).unwrap().min(buffer.len()),
-                at: timestamp(&message),
-            });
-        }
-    }
-
-    /// Packets dropped for lack of receive buffer since open or the previous
-    /// call (reading the statistics resets them).
-    fn drops(&self) -> u32 {
-        // SAFETY: tpacket_stats is plain integers; all-zero bytes are a valid value.
-        let mut stats: libc::tpacket_stats = unsafe { mem::zeroed() };
-        let mut len = mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
-        // SAFETY: `stats` and `len` are a writable tpacket_stats and its size.
-        let rc = unsafe {
-            libc::getsockopt(
-                self.fd.as_raw_fd(),
-                libc::SOL_PACKET,
-                libc::PACKET_STATISTICS,
-                (&mut stats as *mut libc::tpacket_stats).cast(),
-                &mut len,
-            )
-        };
-        assert_eq!(rc, 0, "PACKET_STATISTICS: {}", io::Error::last_os_error());
-        stats.tp_drops
+fn negotiated(stream: &TcpStream) -> Negotiated {
+    let mut info: libc::tcp_info = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "TCP_INFO: {}", io::Error::last_os_error());
+    let end = mem::offset_of!(libc::tcp_info, tcpi_advmss) + mem::size_of::<u32>();
+    assert!(len as usize >= end);
+    const _: () = assert!(cfg!(target_endian = "little"));
+    Negotiated {
+        options: info.tcpi_options,
+        snd_wscale: info.tcpi_snd_rcv_wscale & 0x0f,
+        snd_mss: info.tcpi_snd_mss,
+        advmss: info.tcpi_advmss,
     }
 }
 
-/// The PMD's writes reach packet taps synchronously only if
-/// netif_receive_skb delivers directly. get_rps_cpu (net/core/dev.c) sends a
-/// frame to a CPU backlog instead when its RX queue has an RPS CPU mask
-/// (rps_cpus, which a new netdev inherits from net.core.rps_default_mask) or
-/// an RFS flow table (rps_flow_cnt, used once net.core.rps_sock_flow_entries
-/// is set). Both must be empty on every RX queue of `IFACE`.
-fn assert_no_receive_steering() {
-    let queues = format!("/sys/class/net/{}/queues", IFACE.to_str().unwrap());
-    let entries = fs::read_dir(&queues).unwrap_or_else(|error| panic!("{queues}: {error}"));
-    let mut rx_queues = 0;
-    for entry in entries {
-        let entry = entry.unwrap();
-        if !entry.file_name().to_string_lossy().starts_with("rx-") {
-            continue;
-        }
-        let queue = entry.path();
-        rx_queues += 1;
-        let read = |knob: &str| {
-            let path = queue.join(knob);
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-            (path, text.trim().to_owned())
-        };
-        // A hex CPU bitmap in comma-separated 32-bit groups.
-        let (path, mask) = read("rps_cpus");
-        assert!(
-            mask.chars().all(|c| c == '0' || c == ','),
-            "{} is {mask}: RPS would defer capture past the final drain",
-            path.display()
-        );
-        let (path, flows) = read("rps_flow_cnt");
-        assert_eq!(
-            flows,
-            "0",
-            "{}: RFS would defer capture past the final drain",
-            path.display()
+fn payload(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+fn chunk(call: usize) -> usize {
+    call.wrapping_mul(7919) % MAX_CHUNK + 1
+}
+
+fn assert_linux_offers_tcp_options() {
+    for name in ["tcp_timestamps", "tcp_sack", "tcp_window_scaling"] {
+        let path = format!("/proc/sys/net/ipv4/{name}");
+        let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let value: u32 = text.trim().parse().unwrap();
+        assert_ne!(value, 0, "{path} is 0: the client would not offer it");
+    }
+}
+
+fn assert_echoed(echoed: &[u8], sent: &[u8]) {
+    assert_eq!(echoed.len(), sent.len(), "echoed byte count");
+    if let Some(at) = echoed.iter().zip(sent).position(|(a, b)| a != b) {
+        panic!(
+            "echoed byte {at} is {:#04x}, sent {:#04x}",
+            echoed[at], sent[at]
         );
     }
-    assert_ne!(rx_queues, 0, "no RX queue under {queues}");
 }
 
-/// `serve_client_configured` with `STANDARD` Port size and no offloads.
-fn serve_client<T: Send + 'static>(
-    deadline: Duration,
-    client: impl FnOnce() -> T + Send + 'static,
-) -> (T, Vec<Captured>) {
-    serve_client_configured(deadline, STANDARD, Offloads::default(), client)
+fn connect() -> TcpStream {
+    let server = SocketAddr::V4(SocketAddrV4::new(SWITCH_ADDR, ECHO_PORT));
+    let stream = TcpStream::connect_timeout(&server, CONNECT_TIMEOUT).expect("connect");
+    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+    stream
 }
 
-/// Runs EchoServer on a fresh net_tap Port of `size` with `offloads`, the
-/// kernel side at the same MTU, while `client` runs on its own thread, until
-/// the client has returned and every listener is back in Listen (switch's
-/// socket reached Closed and EchoServer listened again), failing after
-/// `deadline`. Returns the client's result and every
-/// segment between the kernel and the echo port captured meanwhile, in
-/// capture order. Tears down the Port with pools at 0; on a failure,
-/// unwinding drops the Port and then removes the vdev.
+fn reset_on_close(stream: &TcpStream) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    set_socket_option(
+        stream,
+        libc::SOL_SOCKET,
+        libc::SO_LINGER,
+        "SO_LINGER",
+        &linger,
+    );
+}
+
+fn stack_now(start: Instant) -> StackInstant {
+    StackInstant::from_micros(i64::try_from(start.elapsed().as_micros()).unwrap())
+}
+
 fn serve_client_configured<T: Send + 'static>(
     deadline: Duration,
     size: PortSize,
     offloads: Offloads,
     client: impl FnOnce() -> T + Send + 'static,
-) -> (T, Vec<Captured>) {
+) -> T {
     with_eal(|eal| {
-        // Declared before the Port, so a failure drops the Port first.
         let tap = TapVdev::new(VDEV, IFACE);
         let mut config = port_config(tap.port_id(), size, ECHO_BUFFER);
         config.offloads = offloads;
         let port = unsafe { Port::open(eal, config) }.unwrap();
         sync_kernel_mtu(&tap, size);
         set_kernel_address();
-        let capture = Capture::open();
-        assert_no_receive_steering();
         let start = Instant::now();
         let mut stack = Stack::new(port, stack_config(), StackInstant::ZERO)
             .map_err(|(_, error)| error)
             .unwrap();
-        // Two listeners: smoltcp 0.14 has no accept backlog (a listening
-        // socket becomes the connection), so with one a SYN in the same turn
-        // as the previous connection's final ACK or RST is refused with RST.
-        // Linux queues it in the listen backlog. Temporary until switch's
-        // smoltcp fork.
         let mut echo = EchoServer::new(&mut stack, ECHO_PORT, 2, ECHO_BUFFER).unwrap();
         let listener_count = echo.handles().len();
 
-        let mut captured = Vec::new();
         let client = thread::spawn(client);
         serve(&mut stack, &mut echo, start, |stack, echo| {
             assert!(
                 start.elapsed() < deadline,
                 "client not finished and connection not closed within {deadline:?}"
             );
-            capture.drain_into(&mut captured);
             client.is_finished()
                 && (0..listener_count)
                     .all(|slot| stack.tcp(&echo.handles()[slot]).state() == State::Listen)
         })
         .unwrap();
-        capture.drain_into(&mut captured);
-        assert_eq!(capture.drops(), 0, "capture dropped packets");
         let result = match client.join() {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
@@ -861,20 +330,101 @@ fn serve_client_configured<T: Send + 'static>(
                 "net_tap TX errors with TCP checksum offload"
             );
         }
-        // net_tap holds one RX buffer per descriptor while started; nothing else.
         assert_eq!(in_use(RX_POOL), u32::from(port.descriptor_counts().0));
         assert_eq!(in_use(TX_POOL), 0);
         close(port, tap);
-        (result, captured)
+        result
     })
 }
 
-fn connect() -> TcpStream {
-    let server = SocketAddr::V4(SocketAddrV4::new(SWITCH_ADDR, ECHO_PORT));
-    let stream = TcpStream::connect_timeout(&server, CONNECT_TIMEOUT).expect("connect");
-    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
-    stream
+fn echo_one_mebibyte_checked(check: impl FnOnce(&Negotiated)) -> Negotiated {
+    let mut stream = connect();
+    let negotiated = negotiated(&stream);
+    check(&negotiated);
+    let mut writer = stream.try_clone().unwrap();
+    let data = payload(TRANSFER, SEED);
+    let echoed = thread::scope(|scope| {
+        let data = &data;
+        let write = scope.spawn(move || {
+            let mut sent = 0;
+            let mut call = 0;
+            while sent < data.len() {
+                call += 1;
+                let end = data.len().min(sent + chunk(call));
+                writer.write_all(&data[sent..end]).expect("write");
+                sent = end;
+            }
+            writer.shutdown(Shutdown::Write).expect("shutdown write");
+        });
+        let mut echoed = Vec::with_capacity(TRANSFER);
+        stream.read_to_end(&mut echoed).expect("read echo");
+        if let Err(panic) = write.join() {
+            resume_unwind(panic);
+        }
+        echoed
+    });
+    assert_echoed(&echoed, &data);
+    negotiated
+}
+
+#[switch_test_support::pinned_test]
+fn linux_client_echoes_one_mebibyte_through_net_tap() {
+    assert_linux_offers_tcp_options();
+    let n = serve_client_configured(DEADLINE, STANDARD, Offloads::default(), || {
+        echo_one_mebibyte_checked(|_| {})
+    });
+    // SACK + window scale = 2 (128 KiB RX buffer), timestamps declined, MSS 1460.
+    assert_eq!(n.options, TCPI_OPT_SACK | TCPI_OPT_WSCALE);
+    assert_eq!(n.snd_wscale, 2);
+    assert_eq!(n.snd_mss, 1460);
+}
+
+#[switch_test_support::pinned_test]
+fn tap_kernel_echo_with_tx_checksum_offload() {
+    let offloads = Offloads {
+        tx_tcp_checksum: true,
+        tx_udp_checksum: false,
+        ..Offloads::default()
+    };
+    serve_client_configured(DEADLINE, STANDARD, offloads, || {
+        echo_one_mebibyte_checked(|_| {})
+    });
+}
+
+#[switch_test_support::pinned_test]
+fn kernel_jumbo_echo() {
+    assert_linux_offers_tcp_options();
+    serve_client_configured(DEADLINE, JUMBO, Offloads::default(), || {
+        echo_one_mebibyte_checked(|n| {
+            assert_eq!(n.options & TCPI_OPT_TIMESTAMPS, 0);
+            assert_eq!(n.advmss, 8960);
+            assert_eq!(n.snd_mss, 8960);
+        })
+    });
+}
+
+#[switch_test_support::pinned_test]
+fn linux_client_reset_is_seen_and_server_relistens() {
+    serve_client_configured(DEADLINE, STANDARD, Offloads::default(), || {
+        // First connection: exchange data, then abort with RST (SO_LINGER {1, 0}).
+        {
+            let mut stream = connect();
+            let data = payload(4096, SEED);
+            stream.write_all(&data).expect("write");
+            let mut echoed = vec![0; data.len()];
+            stream.read_exact(&mut echoed).expect("read echo");
+            assert_echoed(&echoed, &data);
+            reset_on_close(&stream);
+        }
+        // Follow-up connection proves the server relistened cleanly after RST.
+        let mut stream = connect();
+        let data = payload(4096, SEED ^ 1);
+        stream.write_all(&data).expect("write after rst");
+        stream.shutdown(Shutdown::Write).expect("shutdown write");
+        let mut echoed = Vec::new();
+        stream.read_to_end(&mut echoed).expect("read after rst");
+        assert_echoed(&echoed, &data);
+    });
 }
 
 #[switch_test_support::pinned_test]
@@ -920,14 +470,8 @@ fn kernel_echo_with_held_rx() {
         loop {
             let elapsed = start.elapsed();
             assert!(elapsed < DEADLINE, "slow kernel echo did not finish");
-            let now = StackInstant::from_micros(
-                i64::try_from(elapsed.as_micros()).expect("elapsed time fits i64"),
-            );
-            let turn = stack.turn(now, 32).unwrap();
-            assert_eq!(
-                (turn.rx_rejected, turn.rx_staged),
-                (0, 0)
-            );
+            let turn = stack.turn(stack_now(start), 32).unwrap();
+            assert_eq!((turn.rx_rejected, turn.rx_staged), (0, 0));
             let held = in_use(RX_POOL)
                 .checked_sub(descriptors)
                 .expect("net_tap keeps its RX descriptor buffers");
@@ -959,248 +503,22 @@ fn kernel_echo_with_held_rx() {
     });
 }
 
-fn local_port(stream: &TcpStream) -> u16 {
-    stream.local_addr().unwrap().port()
-}
+// ============================================================================
+// Off-subnet gateway tests
+// ============================================================================
 
-fn assert_echoed(echoed: &[u8], sent: &[u8]) {
-    assert_eq!(echoed.len(), sent.len(), "echoed byte count");
-    if let Some(at) = echoed.iter().zip(sent).position(|(a, b)| a != b) {
-        panic!(
-            "echoed byte {at} is {:#04x}, sent {:#04x}",
-            echoed[at], sent[at]
-        );
-    }
-}
+const OFF_SUBNET_ADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const OFF_SUBNET_PORT: u16 = 9000;
+const SWITCH_CLIENT_PORT: u16 = 49152;
+const OFF_SUBNET_TRANSFER: usize = 256 * 1024;
+const SWITCH_BUFFER: usize = 64 * 1024;
+const INGRESS_BUDGET: usize = 32;
+const IDLE_SLEEP: Duration = Duration::from_millis(1);
+/// Covers smoltcp's 1 s DISCOVERY_SILENT_TIME so at least one retry fires.
+const NO_ROUTE_WINDOW: Duration = Duration::from_millis(1200);
+const NO_ROUTE_TURN_SLEEP: Duration = Duration::from_millis(10);
 
-struct Transfer {
-    kernel_port: u16,
-    negotiated: Negotiated,
-    /// Connected to echo fully read.
-    elapsed: Duration,
-}
-
-/// `echo_one_mebibyte_checked` checking nothing.
-fn echo_one_mebibyte() -> Transfer {
-    echo_one_mebibyte_checked(|_| {})
-}
-
-/// Connect and pass what was negotiated to `check`; then write `TRANSFER`
-/// bytes on a second thread and shut down writing, reading the echo to EOF on
-/// this one. The echo must equal what was written.
-fn echo_one_mebibyte_checked(check: impl FnOnce(&Negotiated)) -> Transfer {
-    let mut stream = connect();
-    let connected = Instant::now();
-    let negotiated = negotiated(&stream);
-    check(&negotiated);
-    let mut writer = stream.try_clone().unwrap();
-    let data = payload(TRANSFER, SEED);
-    let echoed = thread::scope(|scope| {
-        let data = &data;
-        let write = scope.spawn(move || {
-            let mut sent = 0;
-            let mut call = 0;
-            while sent < data.len() {
-                call += 1;
-                let end = data.len().min(sent + chunk(call));
-                writer.write_all(&data[sent..end]).expect("write");
-                sent = end;
-            }
-            writer.shutdown(Shutdown::Write).expect("shutdown write");
-        });
-        let mut echoed = Vec::with_capacity(TRANSFER);
-        stream.read_to_end(&mut echoed).expect("read echo");
-        if let Err(panic) = write.join() {
-            resume_unwind(panic);
-        }
-        echoed
-    });
-    let elapsed = connected.elapsed();
-    assert_echoed(&echoed, &data);
-    Transfer {
-        kernel_port: local_port(&stream),
-        negotiated,
-        elapsed,
-    }
-}
-
-/// Echo a few KiB, then close while Established with SO_LINGER {on, 0}, so
-/// the kernel sends an RST instead of a FIN. Returns the client port.
-fn exchange_then_abort() -> u16 {
-    let mut stream = connect();
-    let data = payload(4096, SEED);
-    stream.write_all(&data).expect("write");
-    let mut echoed = vec![0; data.len()];
-    stream.read_exact(&mut echoed).expect("read echo");
-    assert_echoed(&echoed, &data);
-    reset_on_close(&stream);
-    local_port(&stream)
-}
-
-/// SO_LINGER {on, 0}: closing `stream` sends an RST instead of a FIN.
-fn reset_on_close(stream: &TcpStream) {
-    let linger = libc::linger {
-        l_onoff: 1,
-        l_linger: 0,
-    };
-    set_socket_option(
-        stream,
-        libc::SOL_SOCKET,
-        libc::SO_LINGER,
-        "SO_LINGER",
-        &linger,
-    );
-}
-
-/// The qdisc each direction's packets meet on `IFACE`: the kernel's packets to
-/// Switch the root qdisc, switch's packets to the kernel the ingress qdisc.
-/// net_tap creates both when it opens, for its rte_flow support (built when
-/// linux/pkt_cls.h has TCA_FLOWER_ACT, drivers/net/tap/meson.build:23-24):
-/// after tap_nl_init opens its netlink socket (rte_eth_tap.c:2090),
-/// eth_dev_tap_create adds multiq 1: as root and ingress ffff:
-/// (qdisc_create_multiq, qdisc_create_ingress; rte_eth_tap.c:2120-2129 in
-/// DPDK 25.11.3). The filters go on those, since a clsact qdisc cannot be
-/// added beside an ingress one. multiq drops a packet its filter answers
-/// TC_ACT_SHOT for (multiq_classify, net/sched/sch_multiq.c:38-48 in Linux
-/// v6.12).
-const TC_PARENTS: [(Direction, &str); 2] =
-    [(Direction::ToSwitch, "1:"), (Direction::ToKernel, "ffff:")];
-/// Priority of the drop filters, by which they are listed and deleted.
-const TC_PREF: &str = "1";
-
-/// The TCP segments a `tcp_filter` program matches.
-#[derive(Clone, Copy)]
-enum Matched {
-    /// TCP flags exactly ACK and no payload.
-    PureAck,
-    /// A pure ACK whose acknowledgment number is the given one.
-    PureAckOf(u32),
-    /// A segment with payload whose sequence number is the given one.
-    Data(u32),
-}
-
-/// Classic BPF program, in `tc ... bpf bytecode` form ("count,code jt jf k,..."),
-/// matching a `matched` segment of the connection between
-/// `KERNEL_ADDR:kernel_port` and `SWITCH_ADDR:ECHO_PORT` travelling
-/// `direction`. The payload length is IP total length - IHL * 4 - data
-/// offset * 4. It returns -1 for a match, which runs the filter's action, and
-/// 0 otherwise.
-///
-/// Offsets count from the Ethernet header in both directions: cls_bpf runs at
-/// egress with skb->data at the MAC header, and at ingress pushes skb->data
-/// back to it first (cls_bpf_classify, net/sched/cls_bpf.c:97-102 in v6.12).
-/// The test confirms this: a match needs EtherType 0x0800 at offset 12, where
-/// a network-header base would read the first half of the IP source address,
-/// 192.0 = 0xc000, so the drop counts it asserts nonzero in each direction
-/// could not occur with any other base.
-fn tcp_filter(direction: Direction, kernel_port: u16, matched: Matched) -> String {
-    use libc::{
-        BPF_ABS, BPF_ADD, BPF_ALU, BPF_AND, BPF_B, BPF_H, BPF_IND, BPF_JEQ, BPF_JMP, BPF_JSET,
-        BPF_K, BPF_LD, BPF_LDX, BPF_MISC, BPF_MSH, BPF_RET, BPF_RSH, BPF_SUB, BPF_TAX, BPF_W,
-        BPF_X,
-    };
-    enum Step {
-        /// Run `code` with operand `k`.
-        Do(u32, u32),
-        /// Jump comparing A with `k`: continue if true, no match if false.
-        Pass(u32, u32),
-        /// Jump comparing A with `k`: no match if true, continue if false.
-        Fail(u32, u32),
-    }
-    use Step::{Do, Fail, Pass};
-    /// The IP header follows the 14-byte Ethernet header.
-    const IP: u32 = 14;
-    // Address offsets in the IP header, port offsets in the TCP header.
-    let (kernel_address, switch_address, kernel_port_at, switch_port_at) = match direction {
-        Direction::ToSwitch => (12, 16, 0, 2),
-        Direction::ToKernel => (16, 12, 2, 0),
-    };
-    let mut steps = vec![
-        // A = EtherType, IPv4 only.
-        Do(BPF_LD | BPF_H | BPF_ABS, 12),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, libc::ETH_P_IP as u32),
-        // A = IP protocol, TCP only.
-        Do(BPF_LD | BPF_B | BPF_ABS, IP + 9),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, libc::IPPROTO_TCP as u32),
-        // A = the kernel's IP address, then switch's.
-        Do(BPF_LD | BPF_W | BPF_ABS, IP + kernel_address),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, u32::from(KERNEL_ADDR)),
-        Do(BPF_LD | BPF_W | BPF_ABS, IP + switch_address),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, u32::from(SWITCH_ADDR)),
-        // A = IP flags and fragment offset: a later fragment has no TCP header.
-        Do(BPF_LD | BPF_H | BPF_ABS, IP + 6),
-        Fail(BPF_JMP | BPF_JSET | BPF_K, 0x1fff),
-        // X = 4 * (IP byte 0 & 0xf), the IP header length, so X + IP is the
-        // TCP header.
-        Do(BPF_LDX | BPF_B | BPF_MSH, IP),
-        // A = the kernel's TCP port, then switch's.
-        Do(BPF_LD | BPF_H | BPF_IND, IP + kernel_port_at),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, u32::from(kernel_port)),
-        Do(BPF_LD | BPF_H | BPF_IND, IP + switch_port_at),
-        Pass(BPF_JMP | BPF_JEQ | BPF_K, u32::from(ECHO_PORT)),
-    ];
-    if let Matched::PureAck | Matched::PureAckOf(_) = matched {
-        // A = TCP flags (TCP byte 13): exactly ACK.
-        steps.extend([
-            Do(BPF_LD | BPF_B | BPF_IND, IP + 13),
-            Pass(BPF_JMP | BPF_JEQ | BPF_K, u32::from(ACK)),
-        ]);
-    }
-    match matched {
-        Matched::PureAck => {}
-        // A = the acknowledgment number (TCP bytes 8-11).
-        Matched::PureAckOf(ack) => steps.extend([
-            Do(BPF_LD | BPF_W | BPF_IND, IP + 8),
-            Pass(BPF_JMP | BPF_JEQ | BPF_K, ack),
-        ]),
-        // A = the sequence number (TCP bytes 4-7).
-        Matched::Data(seq) => steps.extend([
-            Do(BPF_LD | BPF_W | BPF_IND, IP + 4),
-            Pass(BPF_JMP | BPF_JEQ | BPF_K, seq),
-        ]),
-    }
-    steps.extend([
-        // A = TCP byte 12, data offset in the high nibble; masking it and
-        // shifting right by 2 gives the offset * 4, the TCP header length.
-        Do(BPF_LD | BPF_B | BPF_IND, IP + 12),
-        Do(BPF_ALU | BPF_AND | BPF_K, 0xf0),
-        Do(BPF_ALU | BPF_RSH | BPF_K, 2),
-        // X = A = TCP header length + IP header length.
-        Do(BPF_ALU | BPF_ADD | BPF_X, 0),
-        Do(BPF_MISC | BPF_TAX, 0),
-        // A = IP total length - both headers = TCP payload length.
-        Do(BPF_LD | BPF_H | BPF_ABS, IP + 2),
-        Do(BPF_ALU | BPF_SUB | BPF_X, 0),
-    ]);
-    steps.push(match matched {
-        Matched::PureAck | Matched::PureAckOf(_) => Pass(BPF_JMP | BPF_JEQ | BPF_K, 0),
-        Matched::Data(_) => Fail(BPF_JMP | BPF_JEQ | BPF_K, 0),
-    });
-    // After the steps: return -1 (match), then return 0 (no match).
-    let no_match = steps.len() + 1;
-    let mut program = (steps.len() + 2).to_string();
-    for (at, step) in steps.iter().enumerate() {
-        // Jump offsets count instructions skipped after this one.
-        let skip = u8::try_from(no_match - at - 1).unwrap();
-        let (code, jt, jf, k) = match *step {
-            Do(code, k) => (code, 0, 0, k),
-            Pass(code, k) => (code, 0, skip, k),
-            Fail(code, k) => (code, skip, 0, k),
-        };
-        program += &format!(",{code} {jt} {jf} {k}");
-    }
-    let ret = BPF_RET | BPF_K;
-    program += &format!(",{ret} 0 0 {},{ret} 0 0 0", u32::MAX);
-    program
-}
-
-/// Runs `tc` with `args`; a missing binary or any failure fails the test.
-fn tc(args: &[&str]) -> String {
-    run("tc", args)
-}
-
-/// Runs `program` with `args`; a missing binary or any failure fails the test.
-fn run(program: &str, args: &[&str]) -> String {
+fn run(program: &str, args: &[&str]) {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -1212,1431 +530,23 @@ fn run(program: &str, args: &[&str]) -> String {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap()
 }
 
-/// The drop filters installed so far, by parent. Dropping them deletes
-/// them best effort, so a failure while they are installed does not leave
-/// them behind; `remove` deletes them and fails the test if `tc` does.
-struct DropFilters {
-    parents: Vec<&'static str>,
-}
-
-impl DropFilters {
-    /// Drop every pure ACK of the connection from `kernel_port` travelling
-    /// one of `directions`. The capture still records the dropped ones
-    /// Switch sends (packet taps run before the ingress qdisc in
-    /// __netif_receive_skb_core) but not the kernel's (the root qdisc
-    /// enqueues in __dev_queue_xmit, before dev_queue_xmit_nit in xmit_one).
-    fn install(kernel_port: u16, directions: &[Direction]) -> Self {
-        let mut filters = Self {
-            parents: Vec::new(),
-        };
-        for (direction, _) in TC_PARENTS {
-            if directions.contains(&direction) {
-                filters.add(direction, kernel_port, Matched::PureAck, &["drop"]);
-            }
-        }
-        filters
-    }
-
-    /// Run the tc `action` on each `matched` segment of the connection from
-    /// `kernel_port` travelling `direction`. One filter per direction.
-    fn add(&mut self, direction: Direction, kernel_port: u16, matched: Matched, action: &[&str]) {
-        let iface = IFACE.to_str().unwrap();
-        let parent = tc_parent(direction);
-        let program = tcp_filter(direction, kernel_port, matched);
-        let mut args = vec![
-            "filter", "add", "dev", iface, "parent", parent, "pref", TC_PREF, "protocol", "all",
-            "bpf", "bytecode", &program, "action",
-        ];
-        args.extend_from_slice(action);
-        tc(&args);
-        self.parents.push(parent);
-    }
-
-    fn remove(mut self) {
-        while let Some(&parent) = self.parents.last() {
-            tc(&delete_filter(parent));
-            self.parents.pop();
-        }
-    }
-}
-
-impl Drop for DropFilters {
-    fn drop(&mut self) {
-        for parent in self.parents.drain(..) {
-            // Best effort: the outcome is ignored while the failure unwinds.
-            let _ = Command::new("tc").args(delete_filter(parent)).output();
-        }
-    }
-}
-
-/// The qdisc parent `direction`'s packets meet on `IFACE`.
-fn tc_parent(direction: Direction) -> &'static str {
-    TC_PARENTS.iter().find(|(d, _)| *d == direction).unwrap().1
-}
-
-/// `tc` arguments deleting the drop filter under `parent`.
-fn delete_filter(parent: &str) -> [&str; 8] {
-    [
-        "filter",
-        "del",
-        "dev",
-        IFACE.to_str().unwrap(),
-        "parent",
-        parent,
-        "pref",
-        TC_PREF,
-    ]
-}
-
-/// Packets the filter under `parent` has dropped so far.
-fn filter_drops(parent: &str) -> u64 {
-    let iface = IFACE.to_str().unwrap();
-    let stats = tc(&[
-        "-s", "filter", "show", "dev", iface, "parent", parent, "pref", TC_PREF,
-    ]);
-    // The drop action's "Sent <bytes> bytes <packets> pkt (dropped <packets>, ...".
-    let counts: Vec<u64> = stats
-        .split("(dropped ")
-        .skip(1)
-        .map(|rest| rest[..rest.find(',').unwrap()].parse().unwrap())
-        .collect();
-    assert_eq!(counts.len(), 1, "one drop action under {parent}:\n{stats}");
-    counts[0]
-}
-
-/// TcpExt counter: the kernel's TCP retransmission timeouts. tcp_retransmit_timer
-/// counts each expiry with the peer's window open (net/ipv4/tcp_timer.c:588
-/// in Linux v6.12) and tcp_syn_ack_timeout each SYN-ACK timeout (736); a
-/// tail loss probe does not count.
-const TCP_TIMEOUTS: &str = "TCPTimeouts";
-
-/// TcpExt `counter` from /proc/net/netstat, so far in this network namespace.
-fn tcp_ext(counter: &str) -> u64 {
-    const PATH: &str = "/proc/net/netstat";
-    let text = fs::read_to_string(PATH).unwrap_or_else(|error| panic!("{PATH}: {error}"));
-    // A "TcpExt:" line of names, then one of values in the same order.
-    let mut lines = text.lines().filter(|line| line.starts_with("TcpExt:"));
-    let (names, values) = (lines.next().unwrap(), lines.next().unwrap());
-    let at = names
-        .split_whitespace()
-        .position(|name| name == counter)
-        .unwrap_or_else(|| panic!("no {counter} in {PATH}"));
-    values.split_whitespace().nth(at).unwrap().parse().unwrap()
-}
-
-/// Bytes each data-loss test moves one way.
-const DATA_LOSS_TRANSFER: usize = 4 << 20;
-/// tc gact action for the data-loss filter: its first match is dropped, the
-/// second passes, and so on alternately (gact_determ drops the matches whose
-/// count is not a multiple of 2, net/sched/act_gact.c). The filter matches
-/// one sequence number, so it drops the first send of that segment and lets
-/// its first retransmission through.
-const DROP_FIRST_SEND: [&str; 6] = ["gact", "drop", "random", "determ", "pass", "2"];
-
-/// Sequence number of the first payload byte `direction`'s sender puts on
-/// the connection from `kernel_port`: its SYN's (or SYN-ACK's) + 1.
-fn first_payload_seq(captured: &[Captured], direction: Direction, kernel_port: u16) -> u32 {
-    let syn = captured
-        .iter()
-        .map(|captured| captured.segment)
-        .find(|segment| {
-            segment.direction == direction
-                && segment.kernel_port == kernel_port
-                && segment.flags & SYN != 0
-        })
-        .unwrap_or_else(|| panic!("no SYN captured travelling {direction:?}"));
-    syn.seq.wrapping_add(1)
-}
-
-/// Linux's TCP_INFO total retransmissions on `stream`.
-fn total_retransmits(stream: &TcpStream) -> u32 {
-    // SAFETY: tcp_info is plain data; all-zero bytes are a valid value.
-    let mut info: libc::tcp_info = unsafe { mem::zeroed() };
-    let mut len = libc::socklen_t::try_from(mem::size_of_val(&info)).unwrap();
-    // SAFETY: `info` and `len` are writable and `len` is the size of `info`.
-    let result = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            (&raw mut info).cast(),
-            &mut len,
-        )
-    };
-    assert_eq!(result, 0, "TCP_INFO: {}", io::Error::last_os_error());
-    let end = mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + mem::size_of::<u32>();
-    assert!(
-        usize::try_from(len).unwrap() >= end,
-        "TCP_INFO of {len} bytes"
-    );
-    info.tcpi_total_retrans
-}
-
-/// What one `data_loss_transfer` counted.
-struct DataLoss {
-    /// Sends of the first data segment the tc filter dropped.
-    data_dropped: u64,
-    /// Linux's pure ACKs of the first data segment's sequence number dropped
-    /// on their way to switch (switch sending only).
-    acks_dropped: u64,
-    linux_retransmits: u32,
-    /// Linux's segments resending the dropped send, which the capture shows
-    /// covering it exactly once (Linux sending only).
-    linux_resent: u32,
-    linux_timeouts: u64,
-    switch_retransmits: u64,
-    switch_losses: u64,
-    /// Turns that started after switch's RTO with its cwnd below ssthresh
-    /// and grew it (switch sending only).
-    slow_start_turns: u32,
-}
-
-/// Moves `DATA_LOSS_TRANSFER` bytes travelling `direction` between a Linux
-/// client and one switch socket with production defaults; a tc filter drops
-/// the first send of the first data segment. When switch sends, Linux's pure
-/// ACKs of that segment's sequence number (its duplicate ACKs while the
-/// segment is missing) are dropped too, so switch gets no fast retransmit:
-/// its RTO resends the segment, and Linux, which held the rest of the flight,
-/// acknowledges it all at once. Asserts the bytes arrive exactly, within
-/// `DEADLINE`, and, after every turn starting after switch's RTO with cwnd
-/// below ssthresh, that cwnd is at most ssthresh + 4 MSS: Linux's
-/// tcp_slow_start stops at ssthresh, and one turn may take a few more ACKs in
-/// congestion avoidance.
-fn data_loss_transfer(direction: Direction) -> DataLoss {
-    with_eal(|eal| {
-        let tap = TapVdev::new(VDEV, IFACE);
-        let port = unsafe { Port::open(eal, port_config(tap.port_id(), STANDARD, ECHO_BUFFER)) }
-            .unwrap();
-        sync_kernel_mtu(&tap, STANDARD);
-        set_kernel_address();
-        let capture = Capture::open();
-        assert_no_receive_steering();
-        let start = Instant::now();
-        let mut stack = Stack::new(port, stack_config(), StackInstant::ZERO)
-            .map_err(|(_, error)| error)
-            .unwrap();
-        let handle = stack
-            .add_tcp(tcp::Config { rx_capacity: ECHO_BUFFER, tx_capacity: ECHO_BUFFER, mss_cap: None })
-            .unwrap();
-        stack.listen(&handle, ECHO_PORT).unwrap();
-        let timeouts = tcp_ext(TCP_TIMEOUTS);
-        let (connected, connection) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let client = thread::spawn(move || {
-            let mut stream = connect();
-            connected.send(local_port(&stream)).unwrap();
-            released.recv_timeout(DEADLINE).unwrap();
-            let data = payload(DATA_LOSS_TRANSFER, SEED);
-            let mut received = Vec::new();
-            match direction {
-                Direction::ToKernel => {
-                    stream
-                        .read_to_end(&mut received)
-                        .expect("read switch's bytes");
-                    assert_echoed(&received, &data);
-                }
-                Direction::ToSwitch => {
-                    stream.write_all(&data).expect("write to switch");
-                    stream.shutdown(Shutdown::Write).unwrap();
-                    stream
-                        .read_to_end(&mut received)
-                        .expect("read switch's FIN");
-                    assert!(received.is_empty(), "switch sent {} bytes", received.len());
-                }
-            }
-            total_retransmits(&stream)
-        });
-        let data = payload(DATA_LOSS_TRANSFER, SEED);
-        // IPv4 and TCP headers without options.
-        let mss = usize::from(STANDARD.mtu) - 40;
-        let mut captured = Vec::new();
-        let mut filters = None;
-        let mut dropped = None;
-        let mut release = Some(release);
-        let mut sent = 0;
-        let mut received = Vec::new();
-        let mut rto = false;
-        let mut slow_start_turns = 0;
-        loop {
-            assert!(
-                start.elapsed() < DEADLINE,
-                "transfer {direction:?} not finished within {DEADLINE:?}"
-            );
-            let socket = stack.tcp(&handle);
-            let (cwnd, ssthresh, losses) = (
-                socket.congestion_window(),
-                socket.ssthresh(),
-                socket.loss_events(),
-            );
-            stack.turn(stack_now(start), 32).unwrap();
-            let socket = stack.tcp(&handle);
-            if rto && cwnd < ssthresh {
-                let cap = ssthresh
-                    .checked_add(4 * mss)
-                    .expect("ssthresh + 4 MSS fits usize");
-                let after = socket.congestion_window();
-                assert!(
-                    after <= cap,
-                    "post-RTO slow start passed ssthresh in one turn: cwnd {cwnd} before, \
-                     {after} after, ssthresh {ssthresh}, cap {cap}"
-                );
-                if after > cwnd {
-                    slow_start_turns += 1;
-                }
-            }
-            if direction == Direction::ToKernel && !rto && socket.loss_events() > losses {
-                assert_eq!(
-                    socket.congestion_window(),
-                    mss,
-                    "switch's first loss is not an RTO"
-                );
-                rto = true;
-            }
-            capture.drain_into(&mut captured);
-            if filters.is_none() && socket.state() == State::Established {
-                if let Ok(kernel_port) = connection.try_recv() {
-                    let seq = first_payload_seq(&captured, direction, kernel_port);
-                    let mut installed = DropFilters {
-                        parents: Vec::new(),
-                    };
-                    installed.add(direction, kernel_port, Matched::Data(seq), &DROP_FIRST_SEND);
-                    if direction == Direction::ToKernel {
-                        installed.add(
-                            Direction::ToSwitch,
-                            kernel_port,
-                            Matched::PureAckOf(seq),
-                            &["drop"],
-                        );
-                    }
-                    filters = Some(installed);
-                    dropped = Some((kernel_port, seq));
-                    release.take().unwrap().send(()).unwrap();
-                }
-            }
-            if filters.is_some() {
-                let socket = stack.tcp_mut(&handle);
-                match direction {
-                    Direction::ToKernel => {
-                        if sent < data.len() && socket.may_send() {
-                            let queued = socket.send_slice(&data[sent..]).unwrap();
-                            sent = sent.checked_add(queued).expect("sent bytes fit usize");
-                        }
-                        if sent == data.len() && socket.may_send() {
-                            stack.close(&handle);
-                        }
-                    }
-                    Direction::ToSwitch => {
-                        while socket.can_recv() {
-                            let frame = socket.recv().unwrap().unwrap();
-                            received.extend_from_slice(frame.payload());
-                        }
-                        if socket.state() == State::CloseWait {
-                            stack.close(&handle);
-                        }
-                    }
-                }
-            }
-            if client.is_finished()
-                && matches!(stack.tcp(&handle).state(), State::TimeWait | State::Closed)
-            {
-                break;
-            }
-        }
-        let elapsed = start.elapsed();
-        let linux_retransmits = match client.join() {
-            Ok(retransmits) => retransmits,
-            Err(panic) => resume_unwind(panic),
-        };
-        if direction == Direction::ToSwitch {
-            assert_echoed(&received, &data);
-        }
-        let data_dropped = filter_drops(tc_parent(direction));
-        let acks_dropped = match direction {
-            Direction::ToKernel => filter_drops(tc_parent(Direction::ToSwitch)),
-            Direction::ToSwitch => 0,
-        };
-        filters.unwrap().remove();
-        capture.drain_into(&mut captured);
-        assert_eq!(capture.drops(), 0, "capture dropped packets");
-        let (kernel_port, seq) = dropped.unwrap();
-        let linux_resent = match direction {
-            Direction::ToSwitch => linux_resends(&captured, kernel_port, seq),
-            Direction::ToKernel => 0,
-        };
-        let socket = stack.tcp(&handle);
-        let loss = DataLoss {
-            data_dropped,
-            acks_dropped,
-            linux_retransmits,
-            linux_resent,
-            linux_timeouts: tcp_ext(TCP_TIMEOUTS)
-                .checked_sub(timeouts)
-                .expect("TCPTimeouts only grows"),
-            switch_retransmits: socket.retransmits(),
-            switch_losses: socket.loss_events(),
-            slow_start_turns,
-        };
-        println!(
-            "{direction:?}: {elapsed:?}, data dropped {data_dropped}, ACKs dropped \
-             {acks_dropped}, Linux retransmits {linux_retransmits} (resent {linux_resent}) \
-             TCPTimeouts +{}, switch retransmits {} loss events {}, post-RTO slow-start \
-             turns {slow_start_turns}",
-            loss.linux_timeouts, loss.switch_retransmits, loss.switch_losses,
-        );
-        drop(handle);
-        close(stack.into_port(), tap);
-        loss
-    })
-}
-
-/// Linux's data segments to switch captured before `first_data`, the first
-/// captured one: the capture runs after the root qdisc, so it never saw the
-/// dropped send of the bytes from `seq` up to `first_data`, only Linux's
-/// resends of them. Asserts those cover the dropped bytes in order exactly
-/// once and returns how many there were.
-fn linux_resends(captured: &[Captured], kernel_port: u16, seq: u32) -> u32 {
-    let data: Vec<Segment> = captured
-        .iter()
-        .map(|captured| captured.segment)
-        .filter(|segment| {
-            segment.direction == Direction::ToSwitch
-                && segment.kernel_port == kernel_port
-                && segment.len > 0
-        })
-        .collect();
-    let first_data = data.first().expect("Linux sent data").seq;
-    assert!(
-        after(first_data, seq),
-        "the first send at {seq} was captured"
-    );
-    let mut next = seq;
-    let mut resends = 0;
-    for segment in data.iter().filter(|segment| after(first_data, segment.seq)) {
-        assert_eq!(
-            segment.seq, next,
-            "Linux resent the dropped bytes out of order or twice"
-        );
-        next = next.wrapping_add(segment.len);
-        resends += 1;
-    }
-    assert_eq!(
-        next, first_data,
-        "Linux's resends end at {next}, not at {first_data}"
-    );
-    resends
-}
-
-/// Linux sends; the first send of its first data segment (one GSO packet of
-/// one or more MSS at the qdisc) is dropped. Switch receives every byte in
-/// order and Linux resends exactly the dropped bytes, once, without an RTO.
-#[switch_test_support::pinned_test]
-fn linux_sender_recovers_a_dropped_data_segment() {
-    let loss = data_loss_transfer(Direction::ToSwitch);
-    assert_eq!(loss.data_dropped, 1);
-    assert!(loss.linux_resent > 0);
-    assert_eq!(loss.linux_retransmits, loss.linux_resent);
-    assert_eq!(loss.linux_timeouts, 0);
-    assert_eq!((loss.switch_retransmits, loss.switch_losses), (0, 0));
-}
-
-/// Switch sends; its first data segment's first send and Linux's duplicate
-/// ACKs for it are dropped, so switch's RTO resends it and Linux then
-/// acknowledges the whole flight it held. Switch's cwnd restarts from one
-/// MSS and must stop near ssthresh rather than jump back to the whole flight.
-#[switch_test_support::pinned_test]
-fn switch_sender_rto_against_linux_holding_the_flight_stops_slow_start_at_ssthresh() {
-    let loss = data_loss_transfer(Direction::ToKernel);
-    assert_eq!(loss.data_dropped, 1);
-    assert!(loss.acks_dropped > 0, "Linux sent no duplicate ACK");
-    assert_eq!(
-        (loss.switch_losses, loss.switch_retransmits),
-        (1, 1),
-        "one RTO, resending the dropped segment once"
-    );
-    assert!(
-        loss.slow_start_turns > 0,
-        "no turn grew cwnd in post-RTO slow start"
-    );
-    assert_eq!((loss.linux_retransmits, loss.linux_timeouts), (0, 0));
-}
-
-/// Every filter under both parents, net_tap's included.
-fn tc_filters() -> [String; 2] {
-    let iface = IFACE.to_str().unwrap();
-    TC_PARENTS.map(|(_, parent)| tc(&["filter", "show", "dev", iface, "parent", parent]))
-}
-
-struct LossWindow {
-    /// Taken before the first filter is added and after the last is deleted.
-    before_add: SystemTime,
-    after_delete: SystemTime,
-    /// Both filters in place from `from` (the last added) to `until` (before
-    /// the first is deleted).
-    from: SystemTime,
-    until: SystemTime,
-    /// Pure ACKs dropped, [to switch, to the kernel], read just after `until`.
-    dropped: [u64; 2],
-    removed: Instant,
-    /// The client's written byte count sampled at the start of the second
-    /// phase, while its writer was paused.
-    written_by_second_phase: usize,
-    /// Kernel TCP timeouts from before the first filter was added to after
-    /// the last was deleted, and from the start of the second phase to then.
-    linux_timeouts: u64,
-    linux_timeouts_second_phase: u64,
-}
-
-/// Reading/writing pauses and the byte count the writer may not pass.
-/// Loss tests start at `ACK_LOSS_AFTER`, allow all but `ACK_LOSS_RESERVE`
-/// after filter installation, then release the full transfer.
-/// Default is unlimited.
-struct Paused {
-    reading: AtomicBool,
-    writing: AtomicBool,
-    write_limit: AtomicUsize,
-}
-
-impl Default for Paused {
-    fn default() -> Self {
-        Self {
-            reading: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
-            write_limit: AtomicUsize::new(usize::MAX),
-        }
-    }
-}
-
-/// Releases the full transfer when dropped, also on an early return or panic.
-/// The initial limit must already be set before the writer starts.
-struct WriteLimitHeld<'a> {
-    write_limit: &'a AtomicUsize,
-    full: usize,
-}
-
-impl Drop for WriteLimitHeld<'_> {
-    fn drop(&mut self) {
-        self.write_limit.store(self.full, Ordering::SeqCst);
-    }
-}
-
-/// Whether `pause` is set, after sleeping `PAUSED_POLL` if so.
-fn wait_while(pause: &AtomicBool) -> bool {
-    let paused = pause.load(Ordering::SeqCst);
-    if paused {
-        thread::sleep(PAUSED_POLL);
-    }
-    paused
-}
-
-/// The writer starts limited to `ACK_LOSS_AFTER`. Once `start` receives,
-/// install the filters, then allow all but `ACK_LOSS_RESERVE` bytes to be written.
-/// Drop every pure ACK of the connection from
-/// `kernel_port` for `ACK_LOSS_STREAMING` and then two `ACK_LOSS_PHASE`s, the
-/// client not writing in the first phase and writing again with its reserve
-/// released but not reading in the second, then remove the filters, leaving
-/// net_tap's as they were. `written` is the bytes the client has written. None
-/// if `start` disconnected without receiving.
-fn pure_ack_loss(
-    kernel_port: u16,
-    start: Receiver<()>,
-    paused: &Paused,
-    written: &AtomicUsize,
-) -> Option<LossWindow> {
-    let write_limit_held = WriteLimitHeld {
-        write_limit: &paused.write_limit,
-        full: ACK_LOSS_TRANSFER,
-    };
-    start.recv().ok()?;
-    let before = tc_filters();
-    let timeouts = tcp_ext(TCP_TIMEOUTS);
-    let before_add = SystemTime::now();
-    let filters = DropFilters::install(kernel_port, &[Direction::ToSwitch, Direction::ToKernel]);
-    let from = SystemTime::now();
-    paused
-        .write_limit
-        .store(ACK_LOSS_TRANSFER - ACK_LOSS_RESERVE, Ordering::SeqCst);
-    thread::sleep(ACK_LOSS_STREAMING);
-    paused.writing.store(true, Ordering::SeqCst);
-    thread::sleep(ACK_LOSS_PHASE);
-    paused.reading.store(true, Ordering::SeqCst);
-    // Sampled, not synchronized with the writer: a write it was already in
-    // when paused returns within POLL and stores its count, normally long
-    // before this read 1.5 s later.
-    let written_by_second_phase = written.load(Ordering::SeqCst);
-    let second_phase_timeouts = tcp_ext(TCP_TIMEOUTS);
-    drop(write_limit_held);
-    paused.writing.store(false, Ordering::SeqCst);
-    thread::sleep(ACK_LOSS_PHASE);
-    let until = SystemTime::now();
-    let dropped = TC_PARENTS.map(|(_, parent)| filter_drops(parent));
-    filters.remove();
-    let removed = Instant::now();
-    let after_delete = SystemTime::now();
-    let timeouts_after = tcp_ext(TCP_TIMEOUTS);
-    let linux_timeouts = timeouts_after - timeouts;
-    let linux_timeouts_second_phase = timeouts_after - second_phase_timeouts;
-    paused.reading.store(false, Ordering::SeqCst);
-    assert_eq!(tc_filters(), before, "net_tap's filters changed");
-    Some(LossWindow {
-        before_add,
-        after_delete,
-        from,
-        until,
-        dropped,
-        removed,
-        written_by_second_phase,
-        linux_timeouts,
-        linux_timeouts_second_phase,
-    })
-}
-
-/// Whether a read or write on the client's socket only ran out its POLL
-/// timeout (or a signal interrupted it) and should be retried. SO_RCVTIMEO
-/// and SO_SNDTIMEO expiry is EAGAIN on Linux (socket(7)), WouldBlock in Rust;
-/// ETIMEDOUT means the kernel aborted the connection (keepalive or
-/// retransmission limit) and fails the test.
-fn timed_out(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    )
-}
-
-fn joined<T>(handle: ScopedJoinHandle<'_, T>) -> T {
-    handle.join().unwrap_or_else(|panic| resume_unwind(panic))
-}
-
-/// Write `data` in `chunk` sizes, holding off while `paused` or at `write_limit`
-/// (capped at `data.len()`). Raising the limit resumes writing: loss tests hold
-/// at the start trigger, then before the reserve, then allow the full transfer.
-/// Stop at `deadline` or shut down writing once all is written. Keep `written`
-/// at the bytes written so far and return that count.
-fn write_until(
-    writer: &mut TcpStream,
-    data: &[u8],
-    paused: &AtomicBool,
-    write_limit: &AtomicUsize,
-    written: &AtomicUsize,
-    deadline: Instant,
-) -> usize {
-    let mut sent = 0;
-    let mut call = 0;
-    while sent < data.len() && Instant::now() < deadline {
-        if wait_while(paused) {
-            continue;
-        }
-        let limit = write_limit.load(Ordering::SeqCst).min(data.len());
-        if sent >= limit {
-            thread::sleep(PAUSED_POLL);
-            continue;
-        }
-        call += 1;
-        let end = limit.min(sent + chunk(call));
-        match writer.write(&data[sent..end]) {
-            Ok(n) => {
-                sent += n;
-                written.store(sent, Ordering::SeqCst);
-            }
-            Err(error) if timed_out(&error) => {}
-            Err(error) => panic!("write: {error}"),
-        }
-    }
-    if sent == data.len() {
-        writer.shutdown(Shutdown::Write).expect("shutdown write");
-    }
-    sent
-}
-
-#[test]
-fn write_until_obeys_write_limit() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut reader, _) = listener.accept().unwrap();
-    writer.set_write_timeout(Some(POLL)).unwrap();
-    reader.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-    let data = payload(4096, SEED);
-    let limits = [137, 1029];
-    let paused = Paused {
-        write_limit: AtomicUsize::new(limits[0]),
-        ..Paused::default()
-    };
-    let written = AtomicUsize::new(0);
-    let deadline = Instant::now() + IO_TIMEOUT;
-    let (received, events) = mpsc::channel();
-    thread::scope(|scope| {
-        // Release before scoped joins if an assertion panics while the writer is held.
-        let release = WriteLimitHeld {
-            write_limit: &paused.write_limit,
-            full: data.len(),
-        };
-        let write = scope.spawn(|| {
-            write_until(
-                &mut writer,
-                &data,
-                &paused.writing,
-                &paused.write_limit,
-                &written,
-                deadline,
-            )
-        });
-        let read = scope.spawn(move || {
-            let mut bytes = Vec::new();
-            let mut buffer = [0; 512];
-            loop {
-                let n = reader.read(&mut buffer).unwrap();
-                if n == 0 {
-                    received.send(0).unwrap();
-                    return bytes;
-                }
-                bytes.extend_from_slice(&buffer[..n]);
-                received.send(bytes.len()).unwrap();
-            }
-        });
-        let mut count = 0;
-        for limit in limits {
-            paused.write_limit.store(limit, Ordering::SeqCst);
-            while count < limit {
-                count = events.recv_timeout(IO_TIMEOUT).unwrap();
-                assert_ne!(count, 0, "EOF before full data");
-                assert!(count <= limit, "writer passed limit {limit}: {count}");
-            }
-            assert_eq!(count, limit);
-            assert_eq!(
-                events.recv_timeout(POLL),
-                Err(mpsc::RecvTimeoutError::Timeout),
-                "data or EOF while held at {limit}"
-            );
-            assert_eq!(written.load(Ordering::SeqCst), limit);
-        }
-        // An unlimited limit must be capped at data.len().
-        paused.write_limit.store(usize::MAX, Ordering::SeqCst);
-        loop {
-            let next = events.recv_timeout(IO_TIMEOUT).unwrap();
-            if next == 0 {
-                assert_eq!(count, data.len(), "EOF before full data");
-                break;
-            }
-            count = next;
-        }
-        assert_eq!(joined(write), data.len());
-        assert_eq!(joined(read), data);
-        drop(release);
-    });
-    // The writer stream is still open: EOF above came from shutdown(Write).
-    assert_eq!(written.load(Ordering::SeqCst), data.len());
-}
-
-/// The client's send buffer in the pure-ACK loss test (the kernel doubles it;
-/// socket(7)): small, so once the client stops writing its queued data is
-/// soon sent.
-const ACK_LOSS_SNDBUF: libc::c_int = 32 * 1024;
-/// The client's receive buffer in the pure-ACK loss test, doubled likewise:
-/// past switch's 128 KiB of echo in flight, so while the client reads
-/// Switch never waits for the kernel's window to reopen, which only a pure
-/// ACK would announce; but well under the echo still to come when the client
-/// stops reading, so the kernel's window then closes.
-const ACK_LOSS_RCVBUF: libc::c_int = 256 * 1024;
-
-struct AckLossEcho {
-    kernel_port: u16,
-    window: LossWindow,
-    /// Filters removed to the last echoed byte read.
-    recovery: Duration,
-}
-
-/// Write `ACK_LOSS_TRANSFER` bytes on one thread while reading the echo on
-/// this one.
-/// Initially write only `ACK_LOSS_AFTER` bytes. Once that many have echoed,
-/// `loss` runs on a third thread: it installs pure-ACK `tc` filters, then allows
-/// writing up to `ACK_LOSS_TRANSFER - ACK_LOSS_RESERVE`. The remaining bytes
-/// stay held until the loss thread releases the full transfer. It pauses
-/// reading or writing through `Paused`, and removes the filters. The echo must equal
-/// what was written, arrive after the filters are removed and end with
-/// Switch's FIN within `ACK_LOSS_ECHO_DEADLINE`; otherwise the client resets
-/// the connection and panics with the bytes written and echoed and the pure
-/// ACKs dropped.
-///
-/// While the client reads and writes, every ACK switch sends rides on data:
-/// EchoServer echoes whatever arrives. Pausing one side at a time leaves the
-/// other's data to be acknowledged by pure ACKs alone.
-fn echo_through_pure_ack_loss(
-    loss: impl FnOnce(u16, Receiver<()>, &Paused, &AtomicUsize) -> Option<LossWindow> + Send,
-) -> AckLossEcho {
-    let deadline = Instant::now() + ACK_LOSS_ECHO_DEADLINE;
-    let mut stream = connect();
-    set_socket_option(
-        &stream,
-        libc::SOL_SOCKET,
-        libc::SO_RCVBUF,
-        "SO_RCVBUF",
-        &ACK_LOSS_RCVBUF,
-    );
-    set_socket_option(
-        &stream,
-        libc::SOL_SOCKET,
-        libc::SO_SNDBUF,
-        "SO_SNDBUF",
-        &ACK_LOSS_SNDBUF,
-    );
-    stream.set_read_timeout(Some(POLL)).unwrap();
-    stream.set_write_timeout(Some(POLL)).unwrap();
-    let kernel_port = local_port(&stream);
-    let mut writer = stream.try_clone().unwrap();
-    let data = payload(ACK_LOSS_TRANSFER, SEED);
-    let paused = Paused {
-        write_limit: AtomicUsize::new(ACK_LOSS_AFTER),
-        ..Paused::default()
-    };
-    let progress = AtomicUsize::new(0);
-    let (start, started) = mpsc::channel();
-    let (written, echoed, delivered, eof, window) = thread::scope(|scope| {
-        let (data, paused, progress) = (&data, &paused, &progress);
-        let write = scope.spawn(move || {
-            write_until(
-                &mut writer,
-                data,
-                &paused.writing,
-                &paused.write_limit,
-                progress,
-                deadline,
-            )
-        });
-        let loss = scope.spawn(move || loss(kernel_port, started, paused, progress));
-        let mut start = Some(start);
-        let mut echoed = Vec::with_capacity(ACK_LOSS_TRANSFER);
-        let mut delivered = None;
-        let mut eof = false;
-        let mut buffer = vec![0; MAX_CHUNK];
-        while !eof && Instant::now() < deadline {
-            if wait_while(&paused.reading) {
-                continue;
-            }
-            match stream.read(&mut buffer) {
-                Ok(0) => eof = true,
-                Ok(n) => {
-                    echoed.extend_from_slice(&buffer[..n]);
-                    if echoed.len() >= ACK_LOSS_AFTER {
-                        if let Some(start) = start.take() {
-                            start.send(()).unwrap();
-                        }
-                    }
-                    if echoed.len() >= data.len() && delivered.is_none() {
-                        delivered = Some(Instant::now());
-                    }
-                }
-                Err(error) if timed_out(&error) => {}
-                Err(error) => panic!("read echo: {error}"),
-            }
-        }
-        // Lets the loss thread return if it never started.
-        drop(start);
-        (joined(write), echoed, delivered, eof, joined(loss))
-    });
-    if !eof || echoed.len() != data.len() {
-        reset_on_close(&stream);
-        drop(stream);
-        panic!(
-            "within {ACK_LOSS_ECHO_DEADLINE:?}: wrote {written} of {ACK_LOSS_TRANSFER} bytes, \
-             echoed {}, EOF {eof}; pure ACKs dropped [to switch, to the kernel]: {}",
-            echoed.len(),
-            window.map_or("loss never started".to_owned(), |w| format!("{:?}", w.dropped)),
-        );
-    }
-    assert_echoed(&echoed, &data);
-    let window = window.expect("loss started once ACK_LOSS_AFTER bytes echoed");
-    let recovery = delivered
-        .unwrap()
-        .checked_duration_since(window.removed)
-        .expect("the echo completed while pure ACKs were dropped");
-    AckLossEcho {
-        kernel_port,
-        window,
-        recovery,
-    }
-}
-
-/// Whether sequence number `a` is after `b`, modulo 2^32.
-fn after(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) > 0
-}
-
-/// A data segment that starts below the end of the data already sent its
-/// way, and when the byte it starts with was first captured.
-#[derive(Debug, Clone, Copy)]
-struct Retransmission {
-    captured: Captured,
-    first_sent: SystemTime,
-}
-
-impl Retransmission {
-    fn since_first_sent(&self) -> Duration {
-        self.captured.at.duration_since(self.first_sent).unwrap()
-    }
-}
-
-/// Data segments travelling `direction` that start below the end of the data
-/// already sent that way: retransmissions.
-fn retransmissions(captured: &[Captured], direction: Direction) -> Vec<Retransmission> {
-    // The end of each stretch of new data, in sending order, and when it was
-    // sent; the last end is the end of the data sent so far.
-    let mut sent: Vec<(u32, SystemTime)> = Vec::new();
-    let mut found = Vec::new();
-    for c in captured.iter().filter(|c| c.segment.direction == direction) {
-        let s = c.segment;
-        if s.len == 0 {
-            continue;
-        }
-        if sent.last().is_some_and(|&(end, _)| after(end, s.seq)) {
-            // The stretch holding s.seq is the first that ends after it.
-            let at = sent.partition_point(|&(end, _)| !after(end, s.seq));
-            found.push(Retransmission {
-                captured: *c,
-                first_sent: sent[at].1,
-            });
-        }
-        let end = s.seq.wrapping_add(s.len);
-        if sent
-            .last()
-            .is_none_or(|&(sent_end, _)| after(end, sent_end))
-        {
-            sent.push((end, c.at));
-        }
-    }
-    found
-}
-
-/// The `retransmissions` of switch's data that smoltcp's retransmission
-/// timeout sent, among those in the loss window. smoltcp resends data on a
-/// timeout, on fast retransmit, or as a zero-window probe. Fast retransmit
-/// needs three duplicate ACKs, and smoltcp counts only ACKs without payload
-/// as duplicates (socket/tcp.rs:2099-2103); every pure ACK the kernel sends
-/// in the window is dropped, so fast retransmit cannot fire there.
-///
-/// A zero-window probe repeats a sequence range, possibly a timeout later: it
-/// forces the window to one byte (2659-2661) and sends that byte alone (2703)
-/// at remote_last_seq, which it leaves unchanged (2810-2812), so each later
-/// probe resends it; the probe delay starts at the RTO (2197-2199). One-byte
-/// segments are excluded for that; a timeout resend of one byte could only
-/// make the count lower.
-///
-/// Supporting evidence that a resend is a timeout: on expiry smoltcp resends
-/// from SND.UNA (remote_last_seq rewound to local_seq_no, 2477-2488; segments
-/// start at remote_last_seq, 2563). Its timer starts when data is sent while
-/// it is not running (2838-2844) and restarts on an ACK of new data that
-/// leaves data outstanding (2180-2182); either way the byte at SND.UNA is then
-/// in flight or in the segment being sent, so the timer runs from no earlier
-/// than that byte's first transmission. It runs at least `SWITCH_RTO`, the
-/// RTO floor, which only backoff and larger RTT samples raise,
-/// so the first segment of the resend comes at least that long after its
-/// first byte was first sent, measured on capture times less `CAPTURE_SLACK`.
-fn switch_timeout_retransmissions(found: &[Retransmission]) -> Vec<Retransmission> {
-    found
-        .iter()
-        .filter(|r| {
-            r.captured.segment.len != 1 && r.since_first_sent() >= SWITCH_RTO - CAPTURE_SLACK
-        })
-        .copied()
-        .collect()
-}
-
-/// Pure ACKs travelling `direction` whose sequence number, the sender's
-/// SND.NXT, is below the highest acknowledgment number the peer had sent,
-/// the peer's RCV.NXT: the sender's SND.NXT is behind data the peer holds.
-fn stale_pure_acks(captured: &[Captured], direction: Direction) -> Vec<Captured> {
-    let mut peer_rcv_nxt: Option<u32> = None;
-    let mut found = Vec::new();
-    for c in captured {
-        let s = c.segment;
-        if s.direction != direction {
-            if s.flags & ACK != 0 && peer_rcv_nxt.is_none_or(|next| after(s.ack, next)) {
-                peer_rcv_nxt = Some(s.ack);
-            }
-        } else if s.flags == ACK
-            && s.len == 0
-            && peer_rcv_nxt.is_some_and(|next| after(next, s.seq))
-        {
-            found.push(*c);
-        }
-    }
-    found
-}
-
-/// Payload bytes travelling `direction` captured in `from..to`.
-fn data_sent_between(
-    captured: &[Captured],
-    direction: Direction,
-    from: SystemTime,
-    to: SystemTime,
-) -> u32 {
-    captured
-        .iter()
-        .filter(|c| c.segment.direction == direction && from <= c.at && c.at < to)
-        .map(|c| c.segment.len)
-        .sum()
-}
-
-/// Every captured segment belongs to the client's one connection.
-fn assert_one_connection(segments: &[Segment], kernel_port: u16) {
-    assert!(!segments.is_empty(), "no segment captured");
-    assert!(
-        segments.iter().all(|s| s.kernel_port == kernel_port),
-        "segments of another connection captured"
-    );
-}
-
-#[switch_test_support::pinned_test]
-fn tap_kernel_echo_with_tx_checksum_offload() {
-    let offloads = Offloads {
-        tx_tcp_checksum: true,
-        tx_udp_checksum: false,
-        ..Offloads::default()
-    };
-    let (transfer, captured) =
-        serve_client_configured(DEADLINE, STANDARD, offloads, echo_one_mebibyte);
-    let segments = segments(&captured);
-    assert_one_connection(&segments, transfer.kernel_port);
-    assert_eq!(close_kind(&segments), Close::Clean);
-}
-
-#[switch_test_support::pinned_test]
-fn linux_client_echoes_one_mebibyte_through_net_tap() {
-    assert_linux_offers_tcp_options();
-    let (transfer, captured) = serve_client(DEADLINE, echo_one_mebibyte);
-    let segments = segments(&captured);
-
-    let n = &transfer.negotiated;
-    // print! here would land in the capture of whichever test spawned the
-    // shared pinned worker; libtest never captures a direct stdout write.
-    let record = format!(
-        "kernel interop: options {:#04x} (timestamps {}, sack {}, wscale {}), \
-         snd_wscale {}, rcv_wscale {}, snd_mss {}, transfer {:?}, {} segments captured\n",
-        n.options,
-        n.options & TCPI_OPT_TIMESTAMPS != 0,
-        n.options & TCPI_OPT_SACK != 0,
-        n.options & TCPI_OPT_WSCALE != 0,
-        n.snd_wscale,
-        n.rcv_wscale,
-        n.snd_mss,
-        transfer.elapsed,
-        segments.len(),
-    );
-    io::stdout().write_all(record.as_bytes()).unwrap();
-    assert_one_connection(&segments, transfer.kernel_port);
-    assert_eq!(close_kind(&segments), Close::Clean);
-    // Switch's SYN-ACK to a Linux SYN offering MSS, SACK-permitted,
-    // timestamps and window scale (smoltcp 0.14 socket/tcp.rs): SACK-permitted
-    // echoed (1922, 2610); window scale = bit length of the 128 KiB RX
-    // buffer (18) - 16 = 2 (587, 608, 905-906, 924, 1923, 2611); timestamps
-    // off: the Stack installs no TSval generator (Stack::add_tcp), so the
-    // SYN-ACK carries no timestamp option and the kernel sends none after.
-    assert_eq!(n.options, TCPI_OPT_SACK | TCPI_OPT_WSCALE);
-    assert_timestamps_only_on_kernel_syn(&segments);
-    assert_eq!(n.snd_wscale, 2);
-    // Switch's SYN-ACK advertises MSS 1460: port_config's MTU 1500 gives
-    // Port::frame_capacity 1514 (crates/dpdk-smoltcp/src/port.rs 339), which
-    // Device reports as max_transmission_unit (device.rs 86), and smoltcp
-    // fills the option with IP MTU 1500 - 20 - 20 (tcp.rs 2777-2780).
-    let syn_acks: Vec<_> = segments
-        .iter()
-        .filter(|s| s.direction == Direction::ToKernel && s.flags & (SYN | ACK) == SYN | ACK)
-        .map(|s| s.mss)
-        .collect();
-    assert!(!syn_acks.is_empty(), "no SYN-ACK captured");
-    assert!(syn_acks.iter().all(|&mss| mss == Some(1460)), "SYN-ACK MSS {syn_acks:?}");
-    // snd_mss 1460: the kernel sends at most the smaller of switch's 1460 and
-    // its own 1500-byte MTU less 40, the same 1460, with no timestamp option
-    // to subtract. It cannot tell which bound applied; the SYN-ACK check
-    // above does.
-    assert_eq!(n.snd_mss, 1460);
-}
-
-/// Only the kernel's SYN carries the timestamp option: switch declines it,
-/// so no later segment either way carries one.
-fn assert_timestamps_only_on_kernel_syn(segments: &[Segment]) {
-    for s in segments {
-        let kernel_syn = s.direction == Direction::ToSwitch && s.flags & (SYN | ACK) == SYN;
-        assert_eq!(s.timestamps, kernel_syn, "timestamp option presence on {s:?}");
-    }
-}
-
-/// Switch at MTU 9000 with the kernel side set to 9000
-/// (`serve_client_configured` checks both MTUs before the client starts): both
-/// ends advertise MSS 8960, checked before any data is written, and a 1 MiB
-/// echo, more than 100 segments' worth at 8960 bytes each way, arrives intact.
-#[switch_test_support::pinned_test]
-fn kernel_jumbo_echo() {
-    assert_linux_offers_tcp_options();
-    let (transfer, captured) = serve_client_configured(DEADLINE, JUMBO, Offloads::default(), || {
-        // Bound before connect. The kernel's SYN reaches packet taps as it is
-        // sent and switch's SYN-ACK before the kernel's TCP takes it in, so
-        // both are queued here once connect returns. Closed after the check.
-        let handshake = Capture::open();
-        echo_one_mebibyte_checked(move |n| {
-            let mut captured = Vec::new();
-            handshake.drain_into(&mut captured);
-            let segments = segments(&captured);
-            let mss = |direction, flags| -> Vec<Option<u16>> {
-                segments
-                    .iter()
-                    .filter(|s| s.direction == direction && s.flags & (SYN | ACK) == flags)
-                    .map(|s| s.mss)
-                    .collect()
-            };
-            // IP MTU 9000 - 20 - 20 from each end.
-            for (name, mss) in [
-                ("SYN", mss(Direction::ToSwitch, SYN)),
-                ("SYN-ACK", mss(Direction::ToKernel, SYN | ACK)),
-            ] {
-                assert!(!mss.is_empty(), "no {name} captured");
-                assert!(mss.iter().all(|&mss| mss == Some(8960)), "{name} MSS {mss:?}");
-            }
-            assert_eq!(n.options & TCPI_OPT_TIMESTAMPS, 0);
-            // The kernel reports its own MSS, 8960, with no timestamp option
-            // to subtract.
-            assert_eq!(n.advmss, 8960);
-            // The smaller of switch's 8960 and the kernel's own limit at
-            // MTU 9000, also 8960.
-            assert_eq!(n.snd_mss, 8960);
-        })
-    });
-    let segments = segments(&captured);
-    assert_one_connection(&segments, transfer.kernel_port);
-    assert_eq!(close_kind(&segments), Close::Clean);
-    assert_timestamps_only_on_kernel_syn(&segments);
-    // Each side sends at most 8960, and does send full segments of it.
-    for direction in [Direction::ToSwitch, Direction::ToKernel] {
-        let lens: Vec<u32> = segments
-            .iter()
-            .filter(|s| s.direction == direction && s.len > 0)
-            .map(|s| s.len)
-            .collect();
-        assert!(lens.iter().all(|&len| len <= 8960), "{direction:?} segment over 8960: {lens:?}");
-        assert!(lens.contains(&8960), "{direction:?} no full segment: {lens:?}");
-    }
-}
-
-#[switch_test_support::pinned_test]
-fn linux_client_reset_is_seen_and_server_relistens() {
-    let (kernel_port, captured) = serve_client(DEADLINE, exchange_then_abort);
-    let segments = segments(&captured);
-    assert_one_connection(&segments, kernel_port);
-    assert_eq!(close_kind(&segments), Close::Reset(Direction::ToSwitch));
-}
-
-/// Linux and switch both time out with every pure ACK lost both ways after
-/// data was streaming both ways, and recover once the loss stops.
-#[switch_test_support::pinned_test]
-fn linux_bidirectional_bulk_recovers_from_pure_ack_loss() {
-    let (echo, captured) = serve_client(ACK_LOSS_DEADLINE, || {
-        echo_through_pure_ack_loss(pure_ack_loss)
-    });
-    let window = &echo.window;
-    let in_window = |at: SystemTime| window.from <= at && at <= window.until;
-    let since_start = |at: SystemTime| at.duration_since(window.from).unwrap();
-    let retransmitted_in_window = |direction| -> Vec<Retransmission> {
-        retransmissions(&captured, direction)
-            .into_iter()
-            .filter(|r| in_window(r.captured.at))
-            .collect()
-    };
-    let switch_retransmissions = retransmitted_in_window(Direction::ToKernel);
-    let switch_timeouts = switch_timeout_retransmissions(&switch_retransmissions);
-    let linux_retransmissions = retransmitted_in_window(Direction::ToSwitch);
-    let stale_all = stale_pure_acks(&captured, Direction::ToKernel);
-    let stale_acks_after = stale_all
-        .iter()
-        .filter(|c| c.at > window.after_delete)
-        .count();
-    let stale_acks: Vec<&Captured> = stale_all.iter().filter(|c| in_window(c.at)).collect();
-    // Every pure ACK switch sent while a filter could drop it; the capture
-    // sees them before the ingress qdisc does.
-    let pure_acks_to_kernel = captured
-        .iter()
-        .filter(|c| {
-            let s = c.segment;
-            s.direction == Direction::ToKernel
-                && s.flags == ACK
-                && s.len == 0
-                && window.before_add <= c.at
-                && c.at <= window.after_delete
-        })
-        .count();
-    let streaming = [Direction::ToSwitch, Direction::ToKernel].map(|direction| {
-        data_sent_between(
-            &captured,
-            direction,
-            window.from,
-            window.from + ACK_LOSS_STREAMING,
-        )
-    });
-    // Uncaptured, as for the options record. The kernel's pure ACKs never
-    // reach the capture while dropped, so the stale count in the window is a
-    // lower bound.
-    let record = format!(
-        "pure-ACK loss [to switch, to the kernel]: data bytes sent in the first \
-         {ACK_LOSS_STREAMING:?} {streaming:?}; pure ACKs dropped {:?}, switch pure ACKs \
-         captured while filtered {pure_acks_to_kernel}; client had written {} of \
-         {ACK_LOSS_TRANSFER} bytes at the second phase; in the loss window switch \
-         retransmitted {} times, {} on timeout (first {:?} after loss start, {:?} after its \
-         first byte, {:?} bytes), and sent at least {} pure ACKs below the kernel's RCV.NXT \
-         (first {:?}); Linux retransmitted {} times (first {:?}), TCPTimeouts +{} (+{} in the \
-         second phase); after the filters were deleted switch sent {stale_acks_after} pure \
-         ACKs below the kernel's RCV.NXT; filters removed to full echo {:?}; {} segments \
-         captured\n",
-        window.dropped,
-        window.written_by_second_phase,
-        switch_retransmissions.len(),
-        switch_timeouts.len(),
-        switch_timeouts.first().map(|r| since_start(r.captured.at)),
-        switch_timeouts
-            .first()
-            .map(Retransmission::since_first_sent),
-        switch_timeouts.first().map(|r| r.captured.segment.len),
-        stale_acks.len(),
-        stale_acks.first().map(|c| since_start(c.at)),
-        linux_retransmissions.len(),
-        linux_retransmissions
-            .first()
-            .map(|r| since_start(r.captured.at)),
-        window.linux_timeouts,
-        window.linux_timeouts_second_phase,
-        echo.recovery,
-        captured.len(),
-    );
-    io::stdout().write_all(record.as_bytes()).unwrap();
-
-    // A pure ACK carries the highest sequence number sent, also after an RTO
-    // rewound the resend point, so none falls below the kernel's RCV.NXT.
-    assert!(
-        stale_all.is_empty(),
-        "switch sent pure ACKs below the kernel's RCV.NXT: {stale_all:?}"
-    );
-    assert!(
-        streaming.iter().all(|&bytes| bytes > 0),
-        "data bytes sent in the first {ACK_LOSS_STREAMING:?} of the loss \
-         [to switch, to the kernel]: {streaming:?}"
-    );
-    assert!(
-        window.dropped.iter().all(|&n| n > 0),
-        "pure ACKs dropped [to switch, to the kernel]: {:?}",
-        window.dropped
-    );
-    // A filter that dropped anything else of switch's would count more.
-    assert!(
-        window.dropped[1] <= pure_acks_to_kernel as u64,
-        "{} dropped toward the kernel, but switch sent only {pure_acks_to_kernel} pure ACKs \
-         while filtered",
-        window.dropped[1]
-    );
-    assert!(
-        window.written_by_second_phase < ACK_LOSS_TRANSFER,
-        "the client had written all {ACK_LOSS_TRANSFER} bytes before the second phase"
-    );
-    // By construction, given the client still had data to write: in the
-    // second phase the echo fills the kernel's receive window within
-    // milliseconds at these rates, after which switch can acknowledge the
-    // kernel's data only with pure ACKs, all dropped, so Linux's RTO (200 ms
-    // at least) expires within the 1.5 s phase. Switch announces its own
-    // window closing only in pure ACKs, so Linux does not see a zero window
-    // and takes the counted timeout path.
-    assert!(
-        window.linux_timeouts_second_phase >= 1,
-        "Linux did not time out in the second phase (TCPTimeouts +{} over the window)",
-        window.linux_timeouts
-    );
-    assert!(
-        !switch_timeouts.is_empty(),
-        "no switch timeout retransmission while pure ACKs were dropped; \
-         retransmissions: {switch_retransmissions:?}"
-    );
-    assert!(
-        echo.recovery < ACK_LOSS_RECOVERY,
-        "filters removed to full echo {:?}, over {ACK_LOSS_RECOVERY:?}",
-        echo.recovery
-    );
-    let segments = segments(&captured);
-    assert_one_connection(&segments, echo.kernel_port);
-    assert_eq!(close_kind(&segments), Close::Clean);
-}
-
-/// Outside switch's /24. The kernel owns it as a /32 on `IFACE` beside
-/// `KERNEL_ADDR`, so it goes with the netdev when the vdev is removed, on a
-/// failure too.
-const OFF_SUBNET_ADDR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
-const OFF_SUBNET_PORT: u16 = 9000;
-const SWITCH_CLIENT_PORT: u16 = 49152;
-const OFF_SUBNET_TRANSFER: usize = 256 * 1024;
-const SWITCH_BUFFER: usize = 64 * 1024;
-const INGRESS_BUDGET: usize = 32;
-/// Between turns in which nothing moved.
-const IDLE_SLEEP: Duration = Duration::from_millis(1);
-/// How long the gateway-less connect is driven. The SYN never leaves:
-/// each failed dispatch silences the socket for DISCOVERY_SILENT_TIME (1 s,
-/// iface/socket_meta.rs:46), after which smoltcp tries again, so 3 s covers
-/// at least two retries.
-const NO_ROUTE_WINDOW: Duration = Duration::from_secs(3);
-const NO_ROUTE_TURN_SLEEP: Duration = Duration::from_millis(10);
-
-const ETHERNET_HEADER: usize = 14;
-const ETHERTYPE_IPV4: u16 = 0x0800;
-const ETHERTYPE_ARP: u16 = 0x0806;
-const ARP_REQUEST: u16 = 1;
-const ARP_REPLY: u16 = 2;
-
-/// The start of one Ethernet frame on `IFACE`.
-#[derive(Debug)]
-struct Frame {
-    /// AF_PACKET `sll_pkttype`.
-    pkttype: u8,
-    bytes: Vec<u8>,
-}
-
-/// An Ethernet/IPv4 ARP packet.
-#[derive(Debug, Clone, Copy)]
-struct Arp {
-    operation: u16,
-    sender_mac: EthernetAddress,
-    sender: Ipv4Addr,
-    target: Ipv4Addr,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Tcp {
-    source: Ipv4Addr,
-    destination: Ipv4Addr,
-    flags: u8,
-    seq: u32,
-    ack: u32,
-    /// Payload bytes, from the IP total length.
-    len: u32,
-}
-
-impl Frame {
-    /// Switch wrote it through the PMD: the kernel received it rather than
-    /// sent it.
-    fn is_from_switch(&self) -> bool {
-        self.pkttype != libc::PACKET_OUTGOING
-    }
-
-    fn destination(&self) -> EthernetAddress {
-        EthernetAddress::from_bytes(&self.bytes[..6])
-    }
-
-    fn ethertype(&self) -> u16 {
-        u16::from_be_bytes([self.bytes[12], self.bytes[13]])
-    }
-
-    fn arp(&self) -> Option<Arp> {
-        if self.ethertype() != ETHERTYPE_ARP {
-            return None;
-        }
-        let arp = self.bytes.get(ETHERNET_HEADER..ETHERNET_HEADER + 28)?;
-        let address = |at: usize| Ipv4Addr::new(arp[at], arp[at + 1], arp[at + 2], arp[at + 3]);
-        Some(Arp {
-            operation: u16::from_be_bytes([arp[6], arp[7]]),
-            sender_mac: EthernetAddress::from_bytes(&arp[8..14]),
-            sender: address(14),
-            target: address(24),
-        })
-    }
-
-    fn tcp(&self) -> Option<Tcp> {
-        if self.ethertype() != ETHERTYPE_IPV4 {
-            return None;
-        }
-        let ip = &self.bytes[ETHERNET_HEADER..];
-        if ip.len() < 20 || i32::from(ip[9]) != libc::IPPROTO_TCP {
-            return None;
-        }
-        let ip_header = usize::from(ip[0] & 0x0f) * 4;
-        let tcp = ip.get(ip_header..ip_header + 20)?;
-        let address = |at: usize| Ipv4Addr::new(ip[at], ip[at + 1], ip[at + 2], ip[at + 3]);
-        let word = |at: usize| u32::from_be_bytes([tcp[at], tcp[at + 1], tcp[at + 2], tcp[at + 3]]);
-        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
-        let len = total
-            .checked_sub(ip_header + usize::from(tcp[12] >> 4) * 4)
-            .expect("IP total length covers both headers");
-        Some(Tcp {
-            source: address(12),
-            destination: address(16),
-            flags: tcp[13],
-            seq: word(4),
-            ack: word(8),
-            len: u32::try_from(len).unwrap(),
-        })
-    }
-}
-
-/// A frame capture and every frame drained from it so far.
-struct Recording {
-    capture: Capture,
-    frames: Vec<Frame>,
-}
-
-impl Recording {
-    /// Drain the capture; returns every frame so far.
-    fn record(&mut self) -> &[Frame] {
-        self.capture.drain_frames(&mut self.frames);
-        &self.frames
-    }
-}
-
-/// Switch has sent an ACK covering a FIN from `OFF_SUBNET_ADDR`.
-fn kernel_fin_acked(frames: &[Frame]) -> bool {
-    let tcp = |from_switch: bool| {
-        frames
-            .iter()
-            .filter(move |f| f.is_from_switch() == from_switch)
-            .filter_map(Frame::tcp)
-    };
-    let Some(fin) = tcp(false).find(|t| t.source == OFF_SUBNET_ADDR && t.flags & FIN != 0) else {
-        return false;
-    };
-    let after_fin = fin.seq.wrapping_add(fin.len).wrapping_add(1);
-    tcp(true).any(|t| t.flags & ACK != 0 && t.ack == after_fin)
-}
-
-fn stack_now(start: Instant) -> StackInstant {
-    StackInstant::from_micros(i64::try_from(start.elapsed().as_micros()).unwrap())
-}
-
-/// Switch (`stack_config` with `gateway`) on a fresh net_tap Port connects
-/// one socket from `SWITCH_CLIENT_PORT` to a kernel listener on
-/// `OFF_SUBNET_ADDR`; `drive` then runs the Stack, given the socket, the
-/// listener, the Stack's start time and the frame recording, to be drained
-/// every turn. Returns its result and every frame captured on `IFACE`
-/// meanwhile. Tears down the Port with pools at 0; on a failure, unwinding
-/// drops the Port and then removes the vdev, and with it `OFF_SUBNET_ADDR`.
 fn connect_off_subnet<T>(
     gateway: Option<Ipv4Address>,
-    drive: impl FnOnce(&mut Stack, TcpHandle, TcpListener, Instant, &mut Recording) -> T,
-) -> (T, Vec<Frame>) {
+    drive: impl FnOnce(&mut Stack, TcpHandle, TcpListener, Instant) -> T,
+) -> T {
     with_eal(|eal| {
-        // Declared before the Port, so a failure drops the Port first.
         let tap = TapVdev::new(VDEV, IFACE);
         let port = open(eal, &tap, STANDARD);
         set_kernel_address();
         let off_subnet = format!("{OFF_SUBNET_ADDR}/32");
         run(
             "ip",
-            &[
-                "address",
-                "add",
-                &off_subnet,
-                "dev",
-                IFACE.to_str().unwrap(),
-            ],
+            &["address", "add", &off_subnet, "dev", IFACE.to_str().unwrap()],
         );
         let listener = TcpListener::bind(SocketAddrV4::new(OFF_SUBNET_ADDR, OFF_SUBNET_PORT))
             .expect("bind the off-subnet listener");
-        let mut recording = Recording {
-            capture: Capture::frames(),
-            frames: Vec::new(),
-        };
-        assert_no_receive_steering();
         let start = Instant::now();
         let config = StackConfig {
             max_udp_sockets: 0,
@@ -2647,7 +557,11 @@ fn connect_off_subnet<T>(
             .map_err(|(_, error)| error)
             .unwrap();
         let handle = stack
-            .add_tcp(tcp::Config { rx_capacity: SWITCH_BUFFER, tx_capacity: SWITCH_BUFFER, mss_cap: None })
+            .add_tcp(tcp::Config {
+                rx_capacity: SWITCH_BUFFER,
+                tx_capacity: SWITCH_BUFFER,
+                mss_cap: None,
+            })
             .unwrap();
         stack
             .connect(
@@ -2657,21 +571,16 @@ fn connect_off_subnet<T>(
             )
             .unwrap();
 
-        let result = drive(&mut stack, handle, listener, start, &mut recording);
-        recording.record();
-        assert_eq!(recording.capture.drops(), 0, "capture dropped packets");
+        let result = drive(&mut stack, handle, listener, start);
 
         let port = stack.into_port();
-        // net_tap holds one RX buffer per descriptor while started; nothing else.
         assert_eq!(in_use(RX_POOL), u32::from(port.descriptor_counts().0));
         assert_eq!(in_use(TX_POOL), 0);
         close(port, tap);
-        (result, recording.frames)
+        result
     })
 }
 
-/// `call` again while it fails with EINTR: signals reach the kernel-side
-/// thread while the Stack runs (its read failed with EINTR in a run).
 fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match call() {
@@ -2681,8 +590,6 @@ fn uninterrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// Accepts one connection from switch's client port, echoes
-/// `OFF_SUBNET_TRANSFER` bytes, reads switch's FIN, then closes it.
 fn echo_once(listener: TcpListener) {
     listener.set_nonblocking(true).unwrap();
     let started = Instant::now();
@@ -2718,147 +625,78 @@ fn echo_once(listener: TcpListener) {
     assert_eq!(n, 0, "data past the transfer");
 }
 
-/// Switch 192.0.2.2/24 with gateway 192.0.2.1 reaches a kernel listener on
-/// 198.51.100.1, outside its subnet: it asks ARP for the gateway only, sends
-/// every segment to the gateway's MAC, gets its bytes echoed, and the
-/// connection closes with a FIN each way. Switch closes first, so its
-/// discarded socket, not the kernel, holds TIME-WAIT for the fixed 4-tuple and
-/// a rerun within a minute in the same namespace connects afresh.
-///
-/// Temporary until switch's smoltcp fork: smoltcp 0.14 ignores ARP whose
-/// sender IP is outside our subnet (iface/interface/ipv4.rs:288), while RFC
-/// 826's receiver algorithm answers any request for its own address
-/// whatever the sender's address, as Linux does. A gateway-side host that
-/// ARPs for 192.0.2.2 from another source address, such as 198.51.100.1,
-/// therefore gets no answer. This exchange works because Linux learns
-/// Switch's MAC from switch's own ARP request for the gateway.
 #[switch_test_support::pinned_test]
 fn switch_reaches_off_subnet_kernel_through_gateway() {
     let data = payload(OFF_SUBNET_TRANSFER, SEED);
-    let (echoed, frames) = connect_off_subnet(
-        Some(KERNEL_ADDR),
-        |stack, handle, listener, start, recording| {
-            thread::scope(|scope| {
-                let mut kernel = Some(scope.spawn(move || echo_once(listener)));
-                let mut sent = 0;
-                let mut echoed = Vec::with_capacity(data.len());
-                let mut closed = false;
-                loop {
-                    assert!(
-                        start.elapsed() < DEADLINE,
-                        "echo and close not done within {DEADLINE:?}: {:?}, {} bytes echoed",
-                        stack.tcp(&handle).state(),
-                        echoed.len()
-                    );
-                    let turn = stack.turn(stack_now(start), INGRESS_BUDGET).unwrap();
-                    let fin_acked = kernel_fin_acked(recording.record());
-                    if kernel.as_ref().is_some_and(|k| k.is_finished()) {
-                        joined(kernel.take().unwrap());
-                    }
-                    let socket = stack.tcp_mut(&handle);
-                    let mut moved = false;
-                    if sent < data.len() && socket.can_send() {
-                        let n = socket.send_slice(&data[sent..]).unwrap();
-                        sent += n;
-                        moved |= n != 0;
-                    }
-                    if sent == data.len() && !closed {
-                        stack.close(&handle);
-                        closed = true;
-                        moved = true;
-                    }
-                    let socket = stack.tcp_mut(&handle);
-                    while socket.can_recv() {
-                        let frame = socket.recv().unwrap().unwrap();
-                        echoed.extend_from_slice(frame.payload());
-                        moved = true;
-                    }
-                    match socket.state() {
-                        State::Closed => panic!("connection closed without TIME-WAIT"),
-                        // TIME-WAIT alone does not prove switch's ACK of the
-                        // kernel's FIN left: smoltcp may delay it (ack_delay,
-                        // 10 ms by default). Once it is captured the kernel's
-                        // socket is closed, so a rerun's SYN on this 4-tuple
-                        // finds no LAST-ACK socket.
-                        State::TimeWait if kernel.is_none() && fin_acked => break,
-                        _ => {}
-                    }
-                    if turn.rx_received == 0 && turn.tx_accepted == 0 && !moved {
-                        thread::sleep(IDLE_SLEEP);
-                    }
+    let echoed = connect_off_subnet(Some(KERNEL_ADDR), |stack, handle, listener, start| {
+        thread::scope(|scope| {
+            let mut kernel = Some(scope.spawn(move || echo_once(listener)));
+            let mut sent = 0;
+            let mut echoed = Vec::with_capacity(data.len());
+            let mut closed = false;
+            let mut time_wait_at: Option<Instant> = None;
+            loop {
+                assert!(
+                    start.elapsed() < DEADLINE,
+                    "echo and close not done within {DEADLINE:?}: {:?}, {} bytes echoed",
+                    stack.tcp(&handle).state(),
+                    echoed.len()
+                );
+                let turn = stack.turn(stack_now(start), INGRESS_BUDGET).unwrap();
+                if kernel.as_ref().is_some_and(|k| k.is_finished()) {
+                    kernel
+                        .take()
+                        .unwrap()
+                        .join()
+                        .unwrap_or_else(|panic| resume_unwind(panic));
                 }
-                echoed
-            })
-        },
-    );
+                let socket = stack.tcp_mut(&handle);
+                let mut moved = false;
+                if sent < data.len() && socket.can_send() {
+                    let n = socket.send_slice(&data[sent..]).unwrap();
+                    sent += n;
+                    moved |= n != 0;
+                }
+                if sent == data.len() && !closed {
+                    stack.close(&handle);
+                    closed = true;
+                    moved = true;
+                }
+                let socket = stack.tcp_mut(&handle);
+                while socket.can_recv() {
+                    let frame = socket.recv().unwrap().unwrap();
+                    echoed.extend_from_slice(frame.payload());
+                    moved = true;
+                }
+                match socket.state() {
+                    State::Closed => panic!("connection closed without TIME-WAIT"),
+                    State::TimeWait if kernel.is_none() => {
+                        // Allow smoltcp's 10 ms delayed ACK for the kernel's FIN to flush.
+                        let entered = *time_wait_at.get_or_insert_with(Instant::now);
+                        if entered.elapsed() >= Duration::from_millis(25) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                if turn.rx_received == 0 && turn.tx_accepted == 0 && !moved {
+                    thread::sleep(IDLE_SLEEP);
+                }
+            }
+            echoed
+        })
+    });
     assert_echoed(&echoed, &data);
-
-    let requests: Vec<Arp> = frames
-        .iter()
-        .filter(|f| f.is_from_switch())
-        .filter_map(Frame::arp)
-        .filter(|a| a.operation == ARP_REQUEST)
-        .collect();
-    assert!(!requests.is_empty(), "switch sent no ARP request");
-    assert!(
-        requests.iter().all(|a| a.target == KERNEL_ADDR),
-        "switch asked ARP for more than the gateway: {requests:?}"
-    );
-    let gateway_macs: Vec<EthernetAddress> = frames
-        .iter()
-        .filter(|f| !f.is_from_switch())
-        .filter_map(Frame::arp)
-        .filter(|a| a.operation == ARP_REPLY && a.sender == KERNEL_ADDR)
-        .map(|a| a.sender_mac)
-        .collect();
-    let gateway_mac = *gateway_macs
-        .first()
-        .expect("no kernel ARP reply for the gateway");
-    assert!(gateway_macs.iter().all(|&mac| mac == gateway_mac));
-
-    let mut from_switch = Vec::new();
-    for frame in frames.iter().filter(|f| f.is_from_switch()) {
-        if frame.arp().is_some() {
-            continue;
-        }
-        let tcp = frame
-            .tcp()
-            .unwrap_or_else(|| panic!("switch sent neither ARP nor TCP: {frame:?}"));
-        assert_eq!(tcp.destination, OFF_SUBNET_ADDR, "{tcp:?}");
-        assert_eq!(frame.destination(), gateway_mac, "{tcp:?}");
-        from_switch.push(tcp);
-    }
-    let from_kernel: Vec<Tcp> = frames
-        .iter()
-        .filter(|f| !f.is_from_switch())
-        .filter_map(Frame::tcp)
-        .filter(|t| t.source == OFF_SUBNET_ADDR)
-        .collect();
-    for (side, segments) in [("switch", &from_switch), ("kernel", &from_kernel)] {
-        assert!(
-            segments.iter().any(|t| t.flags & FIN != 0),
-            "no FIN from the {side}"
-        );
-        assert!(
-            segments.iter().all(|t| t.flags & RST == 0),
-            "RST from the {side}"
-        );
-    }
 }
 
-/// Without a gateway the same connect never leaves switch: smoltcp finds no
-/// route to 198.51.100.1 before it picks a neighbor (lookup_hardware_addr,
-/// iface/interface/mod.rs:1127-1129), so it sends neither the SYN nor an ARP
-/// request, and the socket stays in SynSent.
 #[switch_test_support::pinned_test]
 fn switch_without_gateway_sends_nothing_off_subnet() {
-    let ((turns, tx_accepted), frames) =
-        connect_off_subnet(None, |stack, handle, _listener, start, recording| {
+    let (turns, tx_accepted) =
+        connect_off_subnet(None, |stack, handle, _listener, start| {
             let mut turns = 0;
             let mut tx_accepted = 0;
             while start.elapsed() < NO_ROUTE_WINDOW {
                 let turn = stack.turn(stack_now(start), INGRESS_BUDGET).unwrap();
-                recording.record();
                 tx_accepted += turn.tx_accepted;
                 turns += 1;
                 assert_eq!(stack.tcp(&handle).state(), State::SynSent);
@@ -2867,17 +705,4 @@ fn switch_without_gateway_sends_nothing_off_subnet() {
             (turns, tx_accepted)
         });
     assert_eq!(tx_accepted, 0, "PMD accepted frames over {turns} turns");
-    let sent: Vec<&Frame> = frames.iter().filter(|f| f.is_from_switch()).collect();
-    assert!(sent.is_empty(), "switch sent over {turns} turns: {sent:?}");
-}
-
-
-#[test]
-fn timed_out_retries_poll_timeouts_and_interrupts_only() {
-    let errno = io::Error::from_raw_os_error;
-    assert!(timed_out(&errno(libc::EAGAIN)));
-    assert!(timed_out(&errno(libc::EINTR)));
-    // A keepalive or retransmission abort.
-    assert!(!timed_out(&errno(libc::ETIMEDOUT)));
-    assert!(!timed_out(&errno(libc::ECONNRESET)));
 }

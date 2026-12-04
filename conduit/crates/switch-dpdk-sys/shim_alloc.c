@@ -111,35 +111,3 @@ switch_pktmbuf_alloc_refill(struct rte_mempool *mp,
   return m;
 }
 
-//=============================================================================
-// Header-segment prepend
-//=============================================================================
-
-// Fresh direct segment h from head's own pool (cache from head's priv slot, as
-// free does), linked in front of head. h carries len bytes at the end of its
-// buffer (data_off = buf_len - len), DPDK's header-copy metadata from head
-// (__rte_pktmbuf_copy_hdr, ol_flags without INDIRECT/EXTERNAL, as
-// rte_pktmbuf_copy), and the packet totals. No field of head's chain is written.
-// Limits are checked before allocating, so refusal allocates nothing.
-__attribute__((nonnull(1), cold)) struct rte_mbuf *
-switch_pktmbuf_prepend_seg(struct rte_mbuf *head, uint16_t len) {
-  if ((uint32_t)head->nb_segs + 1 > RTE_MBUF_MAX_NB_SEGS)
-    return NULL;
-  if (len > rte_pktmbuf_data_room_size(head->pool))
-    return NULL;
-
-  struct rte_mbuf *h =
-      switch_pktmbuf_alloc_fast(head->pool, switch_cache_get_fast(head));
-  if (h == NULL)
-    return NULL;
-
-  __rte_pktmbuf_copy_hdr(h, head);
-  h->ol_flags = head->ol_flags & ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
-  h->data_off = h->buf_len - len;
-  h->data_len = len;
-  h->pkt_len = head->pkt_len + len;
-  h->nb_segs = head->nb_segs + 1;
-  h->next = head;
-  return h;
-}
-
