@@ -222,3 +222,92 @@ fn remote_teardown_rejects_retained_tx_and_rx_frames() {
         mixed.close();
     });
 }
+
+#[test]
+fn config_defaults_and_presets() {
+    let net_cfg = switch_net::NetConfig::default();
+    assert_eq!(net_cfg.ingress_budget, switch_net::DEFAULT_INGRESS_BUDGET);
+    let remote_cfg = switch_net::RemoteConfig::default();
+    assert_eq!(remote_cfg.tx_frames, switch_net::DEFAULT_TX_FRAMES);
+    let for_tcp = switch_net::RemoteConfig::for_tcp(&tcp_config(), 1500);
+    assert!(for_tcp.tx_frames >= 6);
+}
+
+// `local.port == 0` picks distinct unused ephemeral ports automatically across both backends.
+support::both_backends!(ephemeral_local_port_connects_concurrent_streams_conduit, ephemeral_local_port_connects_concurrent_streams_junction, |backend| {
+    with_eal(|eal| {
+        let mut mixed = Mixed::with_sockets(eal, ["epha", "ephb"], 2, 0, backend);
+        let peer1 = mixed.peer.add_tcp(tcp_config()).unwrap();
+        let peer2 = mixed.peer.add_tcp(tcp_config()).unwrap();
+        mixed.peer.listen(&peer1, PEER_PORT).unwrap();
+        mixed.peer.listen(&peer2, PEER_PORT).unwrap();
+
+        let c1 = mixed.handle().tcp_connect(tcp_config(), peer_endpoint(PEER_PORT), local(0));
+        let c2 = mixed.handle().tcp_connect(tcp_config(), peer_endpoint(PEER_PORT), local(0));
+        let s1 = mixed.spawn(c1);
+        let s2 = mixed.spawn(c2);
+        let stream1 = mixed.wait(&s1).expect("first ephemeral connect");
+        let stream2 = mixed.wait(&s2).expect("second ephemeral connect");
+        mixed.until(|m| {
+            m.peer.tcp(&peer1).state() == tcp::State::Established
+                && m.peer.tcp(&peer2).state() == tcp::State::Established
+        });
+        let p1 = mixed.peer.tcp(&peer1).remote_endpoint().unwrap().port;
+        let p2 = mixed.peer.tcp(&peer2).remote_endpoint().unwrap().port;
+        assert!(p1 >= 49152 && p2 >= 49152 && p1 != p2, "expected distinct ephemeral ports, got {p1} and {p2}");
+
+        // Non-blocking try_recv / try_room / try_tx_frame sanity check on open stream.
+        let (mut rx, tx) = stream1.split();
+        assert!(matches!(rx.try_recv(), Ok(None)));
+        assert!(matches!(tx.try_room(64), Poll::Ready(Ok(()))));
+        assert!(!tx.is_delivered());
+        assert!(mixed.handle().try_tx_frame().is_some());
+
+        drop((rx, tx, stream2, peer1, peer2));
+        mixed.close();
+    });
+});
+
+// `Net::close` rejects while a handle is alive (`CloseError::InUse`) and tears down cleanly once dropped.
+#[switch_test_support::pinned_test]
+fn net_close_reports_in_use_and_closes_cleanly() {
+    use std::time::Duration;
+    with_eal(|eal| {
+        let mut fixtures = [
+            switch_test_kit::ring_port::RingPort::new("clsa", 16, 16),
+            switch_test_kit::ring_port::RingPort::new("clsb", 16, 16),
+        ];
+        let stack_cfg = dpdk_smoltcp::StackConfig {
+            max_sockets: 1,
+            max_udp_sockets: 0,
+            ..switch_test_kit::pair::config(switch_test_kit::pair::Side::A)
+        };
+        let mut port_cfg = fixtures[0].config();
+        let rx_res = dpdk_smoltcp::rx_reserve(
+            port_cfg.rx_descriptors,
+            port_cfg.rx_burst,
+            stack_cfg.rx_staging,
+            port_cfg.rx_pool.cache_size,
+        );
+        port_cfg.rx_pool.count = u32::try_from(rx_res + 32).unwrap();
+        let tx_res = dpdk_smoltcp::frame_reserve(port_cfg.tx_descriptors, stack_cfg.tx_pending);
+        port_cfg.frame_pool.count = u32::try_from(tx_res + 32).unwrap();
+        let port = fixtures[0].open_with(eal, port_cfg);
+        let stack = dpdk_smoltcp::Stack::new(port, stack_cfg, switch_test_kit::pair::T0).ok().unwrap();
+        let net = switch_net::Net::new(stack, switch_net::NetConfig::default());
+        let handle = net.handle();
+        let net = match net.close(Duration::from_secs(1)) {
+            Err(switch_net::CloseError::InUse(net)) => net,
+            other => panic!("expected InUse, got {other:?}"),
+        };
+        drop(handle);
+        net.close(Duration::from_secs(1)).expect("close after dropping handle");
+        for f in fixtures.iter_mut() {
+            f.drain();
+        }
+        for f in fixtures {
+            f.close();
+        }
+    });
+}
+

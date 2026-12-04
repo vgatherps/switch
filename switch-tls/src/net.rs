@@ -155,6 +155,28 @@ impl FrameTx for SwitchTx {
     async fn delivered(&mut self) {
         self.tcp.delivered().await
     }
+
+    fn try_alloc(&mut self) -> Poll<Result<switch_net::OwnedFrame, NetError>> {
+        if let Some(frame) = self.handle.try_tx_frame() {
+            Poll::Ready(Ok(frame))
+        } else if self.tcp.is_delivered() {
+            Poll::Ready(Err(NetError::InvalidState))
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn try_room(&mut self, len: usize) -> Poll<Result<(), NetError>> {
+        self.tcp.try_room(len)
+    }
+
+    fn try_delivered(&mut self) -> Poll<()> {
+        if self.tcp.is_delivered() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 /// Why [`tls_connect`], [`Tls::ready`] or [`Tls::close`] failed.

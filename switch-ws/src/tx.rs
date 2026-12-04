@@ -754,6 +754,49 @@ impl<L: PlainTx> TxCore<L> {
         }
     }
 
+    /// Synchronous, non-blocking single step of `next_job`; returns `true` if a job completed
+    /// or `false` if idle or a lower-layer check returned `Pending`. Never parks or allocates.
+    pub(crate) fn try_step_sync(&mut self) -> bool {
+        match self.next_job() {
+            Job::Idle => return false,
+            Job::Resend(len) => match self.lower.try_room(len) {
+                Poll::Ready(Ok(())) => self.resend(),
+                Poll::Ready(Err(_)) => self.stop(),
+                Poll::Pending => return false,
+            },
+            Job::Frame(len, work) => match self.lower.try_room(len) {
+                Poll::Ready(Ok(())) => match self.lower.try_alloc() {
+                    Poll::Ready(Ok(f)) => self.emit(f, len, work),
+                    Poll::Ready(Err(_)) => self.stop(),
+                    Poll::Pending => return false,
+                },
+                Poll::Ready(Err(_)) => self.stop(),
+                Poll::Pending => return false,
+            },
+            Job::Fin => self.fin(),
+            Job::Delivered => match self.lower.try_delivered() {
+                Poll::Ready(()) => self.delivered(),
+                Poll::Pending => return false,
+            },
+        }
+        true
+    }
+
+    /// Synchronous non-blocking counterpart to [`service`](Self::service): flushes every ready
+    /// send job (refused frame, TLS pending alert/KeyUpdate, pong, close echo, close_notify, FIN)
+    /// without waiting, stopping at the first pending job or after one large-message fragment.
+    pub(crate) fn service_sync(&mut self) {
+        loop {
+            let job = self.next_job();
+            if job == Job::Idle {
+                return;
+            }
+            if !self.try_step_sync() || matches!(job, Job::Frame(_, Work::Fragment)) {
+                return;
+            }
+        }
+    }
+
     /// Everything left, through the transport's end, as far as it goes without the peer.
     #[cfg(test)]
     pub(crate) async fn finish(&mut self) {

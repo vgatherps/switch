@@ -79,6 +79,56 @@ impl fmt::Display for UpgradeError {
 
 impl std::error::Error for UpgradeError {}
 
+/// Options for opening a client WebSocket connection with [`crate::net::ws_connect_with`] or
+/// [`crate::net::wss_connect_with`].
+///
+/// Combines message [`Limits`](crate::Limits) with optional custom HTTP Upgrade request headers
+/// (such as `Authorization`, `X-API-Key`, or `Origin`). Header names and values are validated
+/// against RFC 9110 §5.6.2 / §5.5 rules when building the upgrade request; reserved WebSocket
+/// handshake headers (`Host`, `Upgrade`, `Connection`, `Sec-WebSocket-*`) cannot be overridden.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectOptions {
+    /// Receive and send message size limits.
+    pub limits: crate::Limits,
+    headers: Vec<(String, String)>,
+}
+
+impl ConnectOptions {
+    /// Creates default options with [`Limits::default`](crate::Limits::default) and no extra headers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the message size limits.
+    pub fn limits(mut self, limits: crate::Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Appends one custom HTTP Upgrade request header (e.g. `"Authorization"`, `"X-API-Key"`, `"Origin"`).
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Appends multiple custom HTTP Upgrade request headers.
+    pub fn headers<K, V>(mut self, headers: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (name, value) in headers {
+            self.headers.push((name.into(), value.into()));
+        }
+        self
+    }
+
+    /// The configured extra HTTP Upgrade request headers, in insertion order.
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+}
+
 /// The upgrade request for `path` on `host:port` with the 16 random bytes `key`, and the
 /// base64 key the response must answer. `default_port` is the scheme's (wss 443, ws 80).
 #[cfg(test)]
@@ -543,5 +593,23 @@ mod tests {
             let err = request_with_headers("h", 443, 443, "/", [0; 16], &[bad]).unwrap_err();
             assert!(matches!(err, UpgradeError::Malformed(_)), "expected Malformed for {bad:?}, got {err:?}");
         }
+    }
+
+    #[test]
+    fn connect_options_builder_configures_limits_and_headers() {
+        let limits = crate::Limits { max_message: 1024, max_send: 512 };
+        let opts = ConnectOptions::new()
+            .limits(limits)
+            .header("Authorization", "Bearer tok")
+            .headers([("X-API-Key", "k1"), ("Origin", "https://ex.test")]);
+        assert_eq!(opts.limits, limits);
+        assert_eq!(
+            opts.extra_headers(),
+            &[
+                ("Authorization".to_owned(), "Bearer tok".to_owned()),
+                ("X-API-Key".to_owned(), "k1".to_owned()),
+                ("Origin".to_owned(), "https://ex.test".to_owned()),
+            ]
+        );
     }
 }

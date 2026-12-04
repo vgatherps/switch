@@ -25,20 +25,17 @@ use std::time::Duration;
 
 use switch::Runtime;
 use switch::net::{Clock, Error, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, tcp};
-use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
+use switch::nic::{Config, open, tcp_sizing};
 
 const BUFFER: usize = 64 * 1024;
-const INGRESS_BUDGET: usize = 32;
 /// The longest sleep after a round that moved nothing: the kernel peer shares the CPU.
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
 const LIMIT: Duration = Duration::from_secs(30);
-/// There is no ephemeral port allocator; the local port must be nonzero.
-const LOCAL_PORT: u16 = 40000;
 
 /// Runs the conversation and returns its result through the task's `JoinHandle`.
 #[switch::task]
 async fn talk(handle: NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
-    let local = IpListenEndpoint { addr: None, port: LOCAL_PORT };
+    let local = IpListenEndpoint { addr: None, port: 0 };
     let stream = handle.tcp_connect(socket, server, local).await?;
     let (mut rx, mut tx) = stream.split();
 
@@ -88,14 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tx_capacity: BUFFER,
         mss_cap: Some(config.path_mtu(*server.ip()) - 40),
     };
-    let sizing = Sizing {
-        frame_share: tcp::tx_mbuf_budget(&socket, usize::from(config.mtu)),
-        max_sockets: 1,
-        max_udp_sockets: 0,
-        rx_staging: 32,
-        tx_pending: 32,
-        neighbor_capacity: DEFAULT_NEIGHBOR_CAPACITY,
-    };
+    let sizing = tcp_sizing(1, &socket, config.mtu);
 
     // Every receive and every poll gets its time from this one clock.
     let clock = Clock::new();
@@ -105,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", opened.report);
     let _eal = opened.eal;
 
-    let mut net = Net::new(opened.stack, NetConfig { ingress_budget: INGRESS_BUDGET });
+    let mut net = Net::new(opened.stack, NetConfig::default());
     let mut rt = Runtime::new(clock.ns());
     let server = IpEndpoint::new((*server.ip()).into(), server.port());
     let mut job = rt.spawner().spawn_join(talk(net.handle(), server, socket))?;
@@ -128,8 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     rt.shutdown();
-    let stack = net.into_stack().map_err(|_net| "a socket or handle outlived the task")?;
-    stack.into_port().try_close().map_err(|(_port, error)| format!("port close: {error}"))?;
+    net.close(Duration::from_secs(10))?;
     println!("port closed");
     result
 }

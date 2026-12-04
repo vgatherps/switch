@@ -318,4 +318,16 @@ impl<L: FrameTx> FrameTx for TlsTx<L> {
     async fn delivered(&mut self) {
         self.lower.delivered().await
     }
+
+    fn try_alloc(&mut self) -> core::task::Poll<Result<L::Frame, Self::Error>> {
+        self.lower.try_alloc().map(|r| r.map_err(TxError::Lower))
+    }
+
+    fn try_room(&mut self, len: usize) -> core::task::Poll<Result<(), Self::Error>> {
+        self.lower.try_room(len + OVERHEAD).map(|r| r.map_err(TxError::Lower))
+    }
+
+    fn try_delivered(&mut self) -> core::task::Poll<()> {
+        self.lower.try_delivered()
+    }
 }

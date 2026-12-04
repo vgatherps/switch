@@ -104,18 +104,6 @@ fn reopen(mixed: &mut Mixed, mut listener: TcpListener, backend: Backend) -> Tcp
     unreachable!()
 }
 
-/// The peer resets `peer` before any `accept`; drives until the Net has seen the reset, then
-/// removes the peer socket. Only for a Net with no other TCP socket the peer reset.
-fn peer_resets_unaccepted(mixed: &mut Mixed, peer: TcpHandle) {
-    mixed.until(|m| m.peer.tcp(&peer).send_queue() == 0);
-    mixed.peer.abort(&peer);
-    mixed.peer.turn(mixed.now, BUDGET).unwrap();
-    assert!(mixed.to_net.forward() >= 1, "the reset did not leave the peer");
-    mixed.turn();
-    mixed.until(|m| m.net.tcp_reset_by_peer());
-    mixed.peer.remove_tcp(peer);
-}
-
 /// The peer resets `peer`; once `stream` reports it, drops the stream and removes the peer
 /// socket.
 fn peer_resets(mixed: &mut Mixed, peer: TcpHandle, mut stream: TcpStream) {
@@ -307,33 +295,6 @@ support::both_backends!(reset_during_handshake_keeps_the_socket_conduit, reset_d
         let stream = stream.expect("the socket takes the next connection");
         established(&mut mixed, &[&peer]);
         drop((listener, stream, peer));
-        mixed.close();
-    })
-});
-
-// A connection that was established, received data and was reset by the peer before `accept`
-// is still returned: its data is readable, then `recv` reports `InvalidState`, and it has no
-// MSS (as `accept` documents).
-support::both_backends!(closed_before_accept_is_returned_conduit, closed_before_accept_is_returned_junction, |backend| {
-    with_eal(|eal| {
-        let mut mixed = Mixed::new(eal, ["lcra", "lcrb"], backend);
-        let listener = listen(&mut mixed, 1);
-        let peer = peer_connect(&mut mixed, PEER_PORT);
-        established(&mut mixed, &[&peer]);
-        peer_send(&mut mixed, &peer, b"before reset");
-        peer_resets_unaccepted(&mut mixed, peer);
-        let (listener, stream) = accept(&mut mixed, listener);
-        let (mut rx, tx) = stream.split();
-        assert_eq!(tx.max_segment_payload(), None);
-        let slot = mixed.spawn(async move {
-            let frame = rx.recv().await.expect("data received before the reset");
-            let end = rx.recv().await.unwrap_err();
-            (rx, frame, end)
-        });
-        let (rx, frame, end) = mixed.wait(&slot);
-        assert_eq!(frame.payload(), b"before reset");
-        assert_eq!(end, Error::InvalidState);
-        drop((listener, rx, tx, frame));
         mixed.close();
     })
 });

@@ -33,6 +33,8 @@ pub(crate) trait Input {
     type Frame;
     /// The next frame. Dropping the future loses nothing; its wake registration goes with it.
     async fn recv(&mut self) -> Result<Self::Frame, InputEnd>;
+    /// Non-blocking pop of the next immediately available frame or stream end.
+    fn try_recv(&mut self) -> Option<Result<Self::Frame, InputEnd>>;
 }
 
 /// What happens to input.
@@ -99,6 +101,58 @@ where
         }
     }
 
+    /// Non-blocking receive: drains immediately available input, answers Ping/Close control
+    /// frames, services ready TX jobs, and returns a buffered message if one is ready.
+    pub(crate) fn try_recv(&mut self) -> Result<Poll<Option<Message<'_>>>, Failure> {
+        match self.try_drive()? {
+            Poll::Ready(true) => Ok(Poll::Ready(self.rx.take_message())),
+            Poll::Ready(false) => Ok(Poll::Ready(None)),
+            Poll::Pending => Ok(Poll::Pending),
+        }
+    }
+
+    /// Non-blocking control-frame service: drains immediately available input until no more
+    /// bytes are ready or a complete data message is buffered (leaving that message for a later
+    /// `recv` or `try_recv`), answers Ping/Close frames, and services ready outgoing TX work.
+    pub(crate) fn poll_control(&mut self) -> Result<Poll<()>, Failure> {
+        match self.try_drive()? {
+            Poll::Ready(true) | Poll::Pending => Ok(Poll::Pending),
+            Poll::Ready(false) => Ok(Poll::Ready(())),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        match self.tx.end() {
+            End::Delivered => true,
+            // the outcome is known once the input ended, or a failure or the peer's close
+            // already decided it
+            End::Dead => self.rx_in == RxIn::Eof || self.tx.failed().is_some() || self.tx.peer_closed(),
+            End::Open | End::Notify | End::Fin => false,
+        }
+    }
+
+    fn try_drive(&mut self) -> Result<Poll<bool>, Failure> {
+        loop {
+            self.settle();
+            if self.rx_in == RxIn::Reading && self.rx_step() {
+                self.tx.service_sync();
+                return Ok(Poll::Ready(true));
+            }
+            if self.rx_in != RxIn::Eof
+                && let Some(input) = self.input.try_recv()
+            {
+                self.take_input(input);
+                continue;
+            }
+            self.tx.service_sync();
+            self.settle();
+            if self.is_over() {
+                return self.tx.failed().map_or(Ok(Poll::Ready(false)), |f| Err(f.clone()));
+            }
+            return Ok(Poll::Pending);
+        }
+    }
+
     async fn message_ready(&mut self) -> Result<bool, Failure> {
         // Parsing stops only where it needs input, so it runs again only once input came.
         let mut parse = true;
@@ -108,14 +162,7 @@ where
                 self.tx.service().await;
                 return Ok(true);
             }
-            let over = match self.tx.end() {
-                End::Delivered => true,
-                // the outcome is known once the input ended, or a failure or the peer's close
-                // already decided it
-                End::Dead => self.rx_in == RxIn::Eof || self.tx.failed().is_some() || self.tx.peer_closed(),
-                End::Open | End::Notify | End::Fin => false,
-            };
-            if over {
+            if self.is_over() {
                 return self.tx.failed().map_or(Ok(false), |f| Err(f.clone()));
             }
             parse = self.wait().await;

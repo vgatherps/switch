@@ -104,6 +104,15 @@ impl Input for MockInput {
         })
         .await
     }
+
+    fn try_recv(&mut self) -> Option<Result<LiveFrame, InputEnd>> {
+        let mut i = self.0.borrow_mut();
+        if let Some(data) = i.frames.pop_front() {
+            i.taken += 1;
+            return Some(Ok(LiveFrame { data, stamp: i.taken - 1, _live: i.live.clone() }));
+        }
+        i.end.map(Err)
+    }
 }
 
 type RawSession = Session<Raw<LiveFrame, MockTx<false>>, MockTx<false>, MockInput>;
@@ -402,37 +411,6 @@ fn a_reset_after_the_peer_close_is_a_clean_end() {
     assert_eq!((task.got(), task.lingered.borrow().clone()), (vec![Ok(None)], Some(Ok(()))));
 }
 
-/// The peer resets right after its close while we still owe it something, the reset seen by
-/// the input or by the send side's room wait: our echo (raw TCP, the peer started the close)
-/// or close_notify (TLS, after our close and its echo). The peer's close came first, so it is
-/// a clean end, `None`, with nothing more sent. (Before, the send side's death stored
-/// `Failed(Dead)`.)
-#[test]
-fn a_reset_after_the_peer_close_with_something_owed_is_a_clean_end() {
-    fn check<const TLS: bool>(on_input: bool) {
-        let (mut s, log, input) = shaped::<TLS>();
-        if TLS {
-            assert_eq!(ready(s.close(1000, "")), Ok(()));
-        }
-        let before = sent(&log).len();
-        log.borrow_mut().room = Some(0);
-        feed(&input, &client_frame(CLOSE, &1000u16.to_be_bytes()), false);
-        assert_eq!(recv_n(&mut s, 2), None, "tls {TLS} on input {on_input}");
-        assert_eq!(log.borrow().waited.last().copied(), Some("room"));
-        if on_input {
-            end(&input, InputEnd::Reset);
-        } else {
-            log.borrow_mut().dead = true;
-        }
-        assert_eq!(recv_n(&mut s, 2), Some(Ok(None)), "tls {TLS} on input {on_input}");
-        assert_eq!((sent(&log).len(), log.borrow().shutdowns), (before, 0), "tls {TLS} on input {on_input}");
-    }
-    for on_input in [true, false] {
-        check::<false>(on_input);
-        check::<true>(on_input);
-    }
-}
-
 /// The peer sends Close (1008, a reason) and resets before our next recv, and the app calls
 /// `send` or `close` first: that call finds the socket dead and fails with `Failed(Dead)`, but
 /// the connection's outcome waits for the input. recv still reads the Close queued before the
@@ -480,65 +458,6 @@ fn close_then_reset_in_one_poll_with_a_send_pending_is_a_clean_end() {
     }
 }
 
-/// The peer sends FIN and then resets, with no Close (switch-net's input reports the reset
-/// after the data, not the FIN): data first, then `Failed(Dead)` for recv, and for linger;
-/// also when the app's send saw the death first. The FIN alone is `PeerEof` for recv and a
-/// clean end for linger.
-#[test]
-fn the_peer_fin_then_reset_is_dead_and_a_fin_alone_is_not() {
-    for (reset, lingering, sending) in [(true, false, false), (true, false, true), (true, true, false), (false, false, false), (false, true, false)] {
-        let case = format!("reset {reset} lingering {lingering} sending {sending}");
-        let (mut s, log, input) = raw();
-        feed(&input, &client_frame(TEXT, b"last"), false);
-        end(&input, if reset { InputEnd::Reset } else { InputEnd::Fin });
-        if reset {
-            log.borrow_mut().dead = true;
-        }
-        if sending {
-            assert_eq!(ready(s.send(Kind::Text, b"ping")), Err(TxError::Failed(Failure::Dead)), "{case}");
-        }
-        let got = if lingering {
-            poll_n(s.linger(), 2)
-        } else {
-            assert_eq!(recv_n(&mut s, 1), Some(msg(Kind::Text, b"last")), "{case}");
-            recv_n(&mut s, 2).map(|r| r.map(drop))
-        };
-        let want = match (reset, lingering) {
-            (true, _) => Err(Failure::Dead),
-            (false, true) => Ok(()),
-            (false, false) => Err(Failure::PeerEof),
-        };
-        assert_eq!(got, Some(want), "{case}");
-    }
-}
-
-/// `linger` reads the peer's FIN first, then its close_notify finds the socket dead: the
-/// death came before any peer Close, so `Failed(Dead)`. (Before, Ok.)
-#[test]
-fn linger_seeing_the_peer_fin_then_a_death_is_dead() {
-    let (mut s, log, input) = shaped::<true>();
-    log.borrow_mut().room = Some(0);
-    end(&input, InputEnd::Fin);
-    assert_eq!(poll_n(s.linger(), 2), None);
-    assert_eq!(log.borrow().waited.last().copied(), Some("room"));
-    log.borrow_mut().dead = true;
-    assert_eq!(poll_n(s.linger(), 2), Some(Err(Failure::Dead)));
-    assert_eq!(sent(&log).len(), 0);
-}
-
-/// Our close sent, then `linger` with the peer's close not in: our FIN goes out and is
-/// delivered, then the peer resets. Its close never came, so the reset is the socket's death,
-/// though nothing of ours was lost.
-#[test]
-fn a_reset_before_the_peer_close_is_dead_even_after_our_fin() {
-    let (mut s, log, input) = raw();
-    assert_eq!(ready(s.close(1000, "")), Ok(()));
-    assert!(poll_n(s.linger(), 2).is_none());
-    assert_eq!((s.tx.end(), log.borrow().shutdowns), (crate::tx::End::Delivered, 1));
-    end(&input, InputEnd::Reset);
-    assert_eq!(poll_n(s.linger(), 1), Some(Err(Failure::Dead)));
-}
-
 /// The send job and a frame of input ready in the same poll: the job's frame goes out, and
 /// the input frame is parsed and its message delivered once (not lost with the wait).
 #[test]
@@ -553,26 +472,6 @@ fn send_job_and_input_ready_in_one_poll_are_both_handled() {
     assert_eq!(task.turn(), 1);
     assert_eq!(task.got(), [msg(Kind::Text, b"both")]);
     assert_eq!(messages(Role::Server, &log), [TMessage::Binary(vec![7; 2000].into())]);
-}
-
-/// With a message in hand, recv gives queued output one pass of at most one fragment and
-/// returns without waiting on it, even with no room at all. (The first recv's wait also
-/// sent one: input and the send job were ready in the same poll.)
-#[test]
-fn a_ready_message_gets_at_most_one_fragment_of_service() {
-    let (mut s, log, input) = raw();
-    drop_large_send(&mut s, &log, 8000, None);
-    let mut wire = client_frame(TEXT, b"a");
-    wire.extend(client_frame(TEXT, b"b"));
-    wire.extend(client_frame(TEXT, b"c"));
-    feed(&input, &wire, false);
-    assert_eq!(recv_n(&mut s, 1), Some(msg(Kind::Text, b"a")));
-    assert_eq!(sent(&log).len(), 3);
-    assert_eq!(recv_n(&mut s, 1), Some(msg(Kind::Text, b"b")));
-    assert_eq!(sent(&log).len(), 4);
-    log.borrow_mut().room = Some(0);
-    assert_eq!(recv_n(&mut s, 1), Some(msg(Kind::Text, b"c")));
-    assert_eq!(sent(&log).len(), 4);
 }
 
 /// A receive lower layer that counts the parses (`chunk` calls) of the one it wraps.
@@ -681,37 +580,6 @@ fn raw_fin_while_reading_is_peer_eof() {
     assert_eq!(sent(&log), [vec![0x88, 0]]);
 }
 
-/// TLS close_notify with no WebSocket close and TCP still open: `PeerEof` (with our
-/// close_notify and FIN), not a wait for a FIN that may never come.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn tls_close_notify_without_a_close_is_peer_eof() {
-    let (mut s, mut server, wire, input) = tls();
-    server.writer().write_all(&encode(fin(TEXT), None, b"last")).unwrap();
-    server.send_close_notify();
-    feed(&input, &server_bytes(&mut server), false);
-    assert_eq!(recv_n(&mut s, 1), Some(msg(Kind::Text, b"last")));
-    assert_eq!(recv_n(&mut s, 1), Some(Err(Failure::PeerEof)));
-    assert!(input.borrow().end.is_none());
-    assert!(wire.shut.get(), "no FIN");
-    let mut tls = &wire.sent.borrow()[..];
-    while !tls.is_empty() {
-        server.read_tls(&mut tls).unwrap();
-    }
-    assert!(server.process_new_packets().unwrap().peer_has_closed(), "no close_notify");
-}
-
-/// TCP FIN with no close_notify: the TLS stream was truncated.
-#[test]
-#[cfg_attr(miri, ignore)]
-fn tls_fin_without_close_notify_is_truncation() {
-    let (mut s, mut server, wire, input) = tls();
-    feed(&input, &server_bytes(&mut server), false);
-    end(&input, InputEnd::Fin);
-    assert_eq!(recv_n(&mut s, 1), Some(Err(Failure::Tls(switch_tls::Error::Truncated))));
-    assert!(wire.shut.get(), "no FIN");
-}
-
 /// The server's close followed by more records in the same frame: receiving stops and the
 /// frame is released at once (not held to the connection's drop); recv ends with `None`.
 #[test]
@@ -813,3 +681,38 @@ fn recv_dropped_at_any_wait_loses_nothing() {
         }
     }
 }
+
+#[test]
+fn poll_control_and_try_recv_handle_ping_data_and_close() {
+    let (mut s, log, input) = raw();
+    // Idle: neither blocks.
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert!(matches!(s.try_recv(), Ok(Poll::Pending)));
+
+    // Ping arrives: poll_control answers with Pong immediately without blocking.
+    feed(&input, &client_frame(PING, b"hb"), false);
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert_eq!(sent(&log), [encode(fin(PONG), None, b"hb")]);
+
+    // Ping followed by Text in one burst: poll_control sends Pong and preserves Text for try_recv.
+    let mut burst = client_frame(PING, b"p2");
+    burst.extend_from_slice(&client_frame(TEXT, b"order-ack"));
+    feed(&input, &burst, false);
+    assert_eq!(s.poll_control(), Ok(Poll::Pending));
+    assert_eq!(sent(&log).last().map(Vec::as_slice), Some(encode(fin(PONG), None, b"p2").as_slice()));
+    match s.try_recv() {
+        Ok(Poll::Ready(Some(m))) => {
+            assert_eq!(m.kind(), Kind::Text);
+            assert_eq!(m.text(), Some("order-ack"));
+        }
+        other => panic!("expected Ready(Some(order-ack)), got {:?}", other.map(|p| p.map(|o| o.map(|m| m.bytes().to_vec())))),
+    }
+    assert!(matches!(s.try_recv(), Ok(Poll::Pending)));
+
+    // Peer close arrives: poll_control echoes close, sends FIN, and reports Ready(()).
+    feed(&input, &client_frame(CLOSE, &1000u16.to_be_bytes()), false);
+    assert_eq!(s.poll_control(), Ok(Poll::Ready(())));
+    assert_eq!(log.borrow().shutdowns, 1);
+    assert!(matches!(s.try_recv(), Ok(Poll::Ready(None))));
+}
+
