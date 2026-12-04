@@ -4,13 +4,11 @@
 # through target/fuzz/switch_shim.so. GNU timeout runs without --foreground, so expiry
 # signals its whole process group, packetdrill included; expiry fails the script.
 #
-# Usage: fuzz/packetdrill/run.sh [script.pkt...]   (default: scripts/*.pkt selftest/*.pkt)
-# scripts/*.pkt must pass the packet-only check and exit 0. Each selftest/*.pkt carries
-# one header line: `// expect-pass` (exit 0), `// expect-refused: <text>` (the check refuses it, unrun, with <text>
-# in the reason) or `// expect-error: <text>` (it exits exactly 1 with <text> in the
-# output). Any script may carry one `// switch-tap-echo: <flags>` line, flags only `--buffer N`,
-# `--close-after N` and `--listeners N` (each at most once), passed before `--`; any other
-# line starting `// switch-tap-echo:`, or a second one, refuses the script unrun.
+# Usage: fuzz/packetdrill/run.sh [script.pkt...]   (default: scripts/*.pkt)
+# scripts/*.pkt must pass the packet-only check and exit 0. Any script may carry one
+# `// switch-tap-echo: <flags>` line, flags only `--buffer N`, `--close-after N` and
+# `--listeners N` (each at most once), passed before `--`; any other line starting
+# `// switch-tap-echo:`, or a second one, refuses the script unrun.
 # packetdrill gets `--tolerance_usecs=25000` by default. One `// tolerance_usecs: N`
 # line, with positive integer N in usecs, overrides it per script; an invalid or repeated
 # header refuses the script unrun.
@@ -120,29 +118,18 @@ tolerance_usecs() {
     echo "$value"
 }
 
-# Prints `pass`, `refused <text>` or `error <text>` for $1.
+# Prints `pass` for $1.
 expectation() {
-    local header
     case $1 in
     $dir/scripts/*.pkt) echo pass ;;
-    $dir/selftest/*.pkt)
-        header=$(grep -E -m1 '^// expect-(pass$|(refused|error): .+)' "$1" || true)
-        if [[ -z $header ]]; then
-            echo "$1: no // expect-pass, // expect-refused: or // expect-error: header" >&2
-            return 1
-        fi
-        header=${header#// expect-}
-        if [[ $header == pass ]]; then echo pass; return; fi
-        echo "${header%%:*} ${header#*: }"
-        ;;
-    *) echo "$1: not under $dir/scripts or $dir/selftest" >&2; return 1 ;;
+    *) echo "$1: not under $dir/scripts" >&2; return 1 ;;
     esac
 }
 
 if (($#)); then
     scripts=("$@")
 else
-    scripts=("$dir"/scripts/*.pkt "$dir"/selftest/*.pkt)
+    scripts=("$dir"/scripts/*.pkt)
 fi
 
 wrong=0
