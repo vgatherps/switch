@@ -1,5 +1,10 @@
+struct Pair {
+    left: u8,
+    right: u8,
+}
+
 #[switch_runtime::task]
-async fn destructured((left, right): (u8, u8)) {
+async fn destructured(Pair { left, right }: Pair) {
     let _ = (left, right);
 }
 

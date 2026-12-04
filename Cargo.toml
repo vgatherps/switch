@@ -26,8 +26,6 @@ members = [
     "switch",
     "examples",
     "switch-macros",
-    # switch-depot (task slot numbers for switch)
-    "switch-depot",
     # switch-net
     "switch-net",
     # switch-ws (WebSocket over conduit frames)
@@ -74,7 +72,6 @@ ceph-ring = { path = "cephalopod/crates/ring" }
 ceph-fifo = { path = "cephalopod/crates/fifo" }
 ceph-proto = { path = "cephalopod/crates/proto" }
 ceph-control = { path = "cephalopod/crates/control" }
-switch-depot = { path = "switch-depot" }
 dpdk-smoltcp = { path = "conduit/crates/dpdk-smoltcp" }
 switch-junction = { path = "switch-junction" }
 switch-junctiond = { path = "switch-junctiond" }

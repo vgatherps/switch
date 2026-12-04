@@ -1,7 +1,8 @@
 //! Intrusive timer wheel driven by caller-supplied absolute u64 ticks.
 //! Each of thirteen levels uses one five-bit timestamp digit; the top digit has four bits.
 
-use crate::intrusive::{ListHead, ListLinked, NIL, Timed};
+/// Sentinel index for an empty link.
+pub const NIL: u32 = u32::MAX;
 
 pub const DEFAULT_LEVELS: usize = 13;
 pub const DEFAULT_SLOTS: usize = 32;
@@ -16,9 +17,97 @@ pub enum WheelPosition {
     },
 }
 
-pub trait WheelEntry: Timed + ListLinked {
+/// Intrusive doubly-linked list pointers stored on each timer wheel entry.
+#[derive(Clone, Copy)]
+pub struct WheelLinks {
+    pub(crate) prev: u32,
+    pub(crate) next: u32,
+}
+
+impl WheelLinks {
+    pub const fn new() -> Self {
+        Self { prev: NIL, next: NIL }
+    }
+}
+
+impl Default for WheelLinks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub trait WheelEntry {
+    fn deadline(&self) -> u64;
+    fn wheel_links(&self) -> &WheelLinks;
+    fn wheel_links_mut(&mut self) -> &mut WheelLinks;
     fn wheel_position(&self) -> WheelPosition;
     fn set_wheel_position(&mut self, position: WheelPosition);
+}
+
+#[derive(Clone, Copy)]
+struct ListHead {
+    first: u32,
+    last: u32,
+}
+
+impl ListHead {
+    const fn new() -> Self {
+        Self { first: NIL, last: NIL }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first == NIL
+    }
+
+    fn push_back<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32) {
+        debug_assert!(idx != NIL);
+        let links = entries[idx as usize].wheel_links_mut();
+        links.prev = self.last;
+        links.next = NIL;
+        if self.last != NIL {
+            entries[self.last as usize].wheel_links_mut().next = idx;
+        } else {
+            self.first = idx;
+        }
+        self.last = idx;
+    }
+
+    fn remove<T: WheelEntry>(&mut self, entries: &mut [T], idx: u32) {
+        debug_assert!(idx != NIL);
+        let &WheelLinks { prev, next } = entries[idx as usize].wheel_links();
+        if prev != NIL {
+            entries[prev as usize].wheel_links_mut().next = next;
+        } else {
+            self.first = next;
+        }
+        if next != NIL {
+            entries[next as usize].wheel_links_mut().prev = prev;
+        } else {
+            self.last = prev;
+        }
+        let links = entries[idx as usize].wheel_links_mut();
+        links.prev = NIL;
+        links.next = NIL;
+    }
+
+    fn pop_front<T: WheelEntry>(&mut self, entries: &mut [T]) -> Option<u32> {
+        if self.first == NIL {
+            return None;
+        }
+        let idx = self.first;
+        let next = entries[idx as usize].wheel_links().next;
+        self.first = next;
+        if next != NIL {
+            entries[next as usize].wheel_links_mut().prev = NIL;
+        } else {
+            self.last = NIL;
+        }
+        let links = entries[idx as usize].wheel_links_mut();
+        links.prev = NIL;
+        links.next = NIL;
+        Some(idx)
+    }
 }
 
 pub struct TimerWheel {
@@ -240,31 +329,24 @@ mod model_tests;
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::intrusive::{IntrusiveLinks, Linked};
 
     #[derive(Default, Clone)]
     struct TestTimer {
-        links: IntrusiveLinks,
+        links: WheelLinks,
         deadline: u64,
         position: WheelPosition,
     }
 
-    impl Linked for TestTimer {
-        fn links(&self) -> &IntrusiveLinks {
-            &self.links
-        }
-        fn links_mut(&mut self) -> &mut IntrusiveLinks {
-            &mut self.links
-        }
-    }
-
-    impl Timed for TestTimer {
+    impl WheelEntry for TestTimer {
         fn deadline(&self) -> u64 {
             self.deadline
         }
-    }
-
-    impl WheelEntry for TestTimer {
+        fn wheel_links(&self) -> &WheelLinks {
+            &self.links
+        }
+        fn wheel_links_mut(&mut self) -> &mut WheelLinks {
+            &mut self.links
+        }
         fn wheel_position(&self) -> WheelPosition {
             self.position
         }
@@ -277,7 +359,7 @@ mod tests {
         deadlines
             .iter()
             .map(|&d| TestTimer {
-                links: IntrusiveLinks::new(),
+                links: WheelLinks::new(),
                 deadline: d,
                 position: WheelPosition::Unlinked,
             })

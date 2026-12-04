@@ -2,9 +2,8 @@
 
 use std::num::NonZeroU32;
 
-use crate::intrusive::{IntrusiveLinks, Linked, NIL, Timed};
 use crate::task::TaskHeader;
-use crate::timer_wheel::{TimerWheel, WheelEntry, WheelPosition};
+use crate::timer_wheel::{NIL, TimerWheel, WheelEntry, WheelLinks, WheelPosition};
 
 /// Handle to a registered timer slot. Callers own a token uniquely and cancel it at most once.
 /// Stored as `index + 1` in a `NonZeroU32` (since `index != NIL == u32::MAX`) so `Option<Token>`
@@ -37,7 +36,7 @@ enum State {
 }
 
 struct Entry {
-    wheel_links: IntrusiveLinks,
+    wheel_links: WheelLinks,
     position: WheelPosition,
     deadline: u64,
     state: State,
@@ -47,20 +46,16 @@ struct Entry {
     owner: *const TaskHeader,
 }
 
-impl Linked for Entry {
-    fn links(&self) -> &IntrusiveLinks {
-        &self.wheel_links
-    }
-    fn links_mut(&mut self) -> &mut IntrusiveLinks {
-        &mut self.wheel_links
-    }
-}
-impl Timed for Entry {
+impl WheelEntry for Entry {
     fn deadline(&self) -> u64 {
         self.deadline
     }
-}
-impl WheelEntry for Entry {
+    fn wheel_links(&self) -> &WheelLinks {
+        &self.wheel_links
+    }
+    fn wheel_links_mut(&mut self) -> &mut WheelLinks {
+        &mut self.wheel_links
+    }
     fn wheel_position(&self) -> WheelPosition {
         self.position
     }
@@ -135,7 +130,7 @@ impl TimerStore {
                 self.expired.reserve(needed - self.expired.len());
             }
             self.entries.push(Entry {
-                wheel_links: IntrusiveLinks::new(),
+                wheel_links: WheelLinks::new(),
                 position: WheelPosition::Unlinked,
                 deadline,
                 state: State::Free,

@@ -1,28 +1,21 @@
 use super::*;
-use crate::intrusive::{IntrusiveLinks, Linked, ListLinked, NIL, Timed};
 
 struct Entry {
-    links: IntrusiveLinks,
+    links: WheelLinks,
     deadline: u64,
     position: WheelPosition,
 }
 
-impl Linked for Entry {
-    fn links(&self) -> &IntrusiveLinks {
-        &self.links
-    }
-    fn links_mut(&mut self) -> &mut IntrusiveLinks {
-        &mut self.links
-    }
-}
-
-impl Timed for Entry {
+impl WheelEntry for Entry {
     fn deadline(&self) -> u64 {
         self.deadline
     }
-}
-
-impl WheelEntry for Entry {
+    fn wheel_links(&self) -> &WheelLinks {
+        &self.links
+    }
+    fn wheel_links_mut(&mut self) -> &mut WheelLinks {
+        &mut self.links
+    }
     fn wheel_position(&self) -> WheelPosition {
         self.position
     }
@@ -34,7 +27,7 @@ impl WheelEntry for Entry {
 fn entries(count: usize) -> Vec<Entry> {
     (0..count)
         .map(|_| Entry {
-            links: IntrusiveLinks::new(),
+            links: WheelLinks::new(),
             deadline: 0,
             position: WheelPosition::Unlinked,
         })
@@ -82,7 +75,7 @@ fn check(wheel: &TimerWheel, entries: &[Entry], live: &[Option<u64>], now: u64) 
                 assert!(i < entries.len());
                 assert!(!seen[i]);
                 seen[i] = true;
-                assert_eq!(entries[i].prev(), previous);
+                assert_eq!(entries[i].wheel_links().prev, previous);
                 assert_eq!(
                     entries[i].wheel_position(),
                     WheelPosition::Linked {
@@ -91,7 +84,7 @@ fn check(wheel: &TimerWheel, entries: &[Entry], live: &[Option<u64>], now: u64) 
                     }
                 );
                 previous = index;
-                index = entries[i].next();
+                index = entries[i].wheel_links().next;
             }
             assert_eq!(bucket.last, previous);
             if bucket.first != NIL {
@@ -115,8 +108,8 @@ fn check(wheel: &TimerWheel, entries: &[Entry], live: &[Option<u64>], now: u64) 
         assert_eq!(seen[i], live[i].is_some());
         if !seen[i] {
             assert_eq!(entry.wheel_position(), WheelPosition::Unlinked);
-            assert_eq!(entry.prev(), NIL);
-            assert_eq!(entry.next(), NIL);
+            assert_eq!(entry.wheel_links().prev, NIL);
+            assert_eq!(entry.wheel_links().next, NIL);
         }
     }
 }

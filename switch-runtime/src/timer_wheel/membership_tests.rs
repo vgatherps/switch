@@ -12,7 +12,7 @@ fn check_structure(wheel: &TimerWheel, entries: &[Entry]) {
                 let entry = &entries[index as usize];
                 assert!(!seen[index as usize], "duplicate list membership");
                 seen[index as usize] = true;
-                assert_eq!(entry.prev(), previous);
+                assert_eq!(entry.wheel_links().prev, previous);
                 assert_eq!(
                     entry.wheel_position(),
                     WheelPosition::Linked {
@@ -21,7 +21,7 @@ fn check_structure(wheel: &TimerWheel, entries: &[Entry]) {
                     }
                 );
                 previous = index;
-                index = entry.next();
+                index = entry.wheel_links().next;
             }
             assert_eq!(bucket.last, previous);
             if bucket.first != NIL {
@@ -37,8 +37,8 @@ fn check_structure(wheel: &TimerWheel, entries: &[Entry]) {
             entry.wheel_position() != WheelPosition::Unlinked
         );
         if !seen[index] {
-            assert_eq!(entry.prev(), NIL);
-            assert_eq!(entry.next(), NIL);
+            assert_eq!(entry.wheel_links().prev, NIL);
+            assert_eq!(entry.wheel_links().next, NIL);
         }
     }
 }
@@ -60,7 +60,10 @@ fn state(wheel: &TimerWheel, entries: &[Entry]) -> WheelState {
             .collect(),
         entries
             .iter()
-            .map(|entry| (entry.wheel_position(), entry.prev(), entry.next()))
+            .map(|entry| {
+                let links = entry.wheel_links();
+                (entry.wheel_position(), links.prev, links.next)
+            })
             .collect(),
         wheel.pending.to_vec(),
         wheel.current_tick(),

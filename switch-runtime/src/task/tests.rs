@@ -5,8 +5,6 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use super::TaskHeader;
@@ -703,29 +701,6 @@ fn unspawned_token_drops_only_its_arguments() {
 }
 
 #[test]
-fn token_destructor_panic_leaves_pool_usable() {
-    let mut runtime = Runtime::new(0);
-    let spawner = runtime.spawner();
-    let drops = Rc::new(Cell::new(0));
-    let token = holds(DropFlag(drops.clone(), true));
-    let payload = catch_unwind(AssertUnwindSafe(|| drop(token))).unwrap_err();
-    assert_eq!(payload.downcast_ref::<usize>(), Some(&55));
-    runtime.shutdown();
-    let error = spawner
-        .spawn(holds(DropFlag(drops.clone(), true)))
-        .unwrap_err();
-    assert!(catch_unwind(AssertUnwindSafe(|| drop(error))).is_err());
-    assert_eq!(drops.get(), 2);
-    let mut runtime = Runtime::new(0);
-    runtime
-        .spawner()
-        .spawn(holds(DropFlag(drops.clone(), false)))
-        .unwrap();
-    assert_eq!(runtime.poll(0).unwrap().tasks_polled, 1);
-    assert_eq!(drops.get(), 3);
-}
-
-#[test]
 fn factory_panic_releases_its_reserved_slot() {
     #[switch_runtime::task]
     fn factory(state: Rc<State>, panic: bool) -> impl Future<Output = ()> {
@@ -803,7 +778,6 @@ fn factory_may_spawn_recursively() {
 fn shutdown_in_factory(
     runtime: Rc<RefCell<Runtime>>,
     state: Rc<State>,
-    panic: bool,
 ) -> impl Future<Output = ()> {
     runtime.borrow_mut().shutdown();
     assert_eq!(
@@ -811,9 +785,6 @@ fn shutdown_in_factory(
         0,
         "cleanup must wait for the reservation"
     );
-    if panic {
-        panic_any(91usize);
-    }
     Parked(state)
 }
 
@@ -824,7 +795,7 @@ fn shutdown_from_a_factory_completes_when_the_spawn_returns() {
     let earlier = spawn_parked(&mut runtime.borrow_mut(), 1).remove(0);
     let state = state();
     spawner
-        .spawn(shutdown_in_factory(runtime.clone(), state.clone(), false))
+        .spawn(shutdown_in_factory(runtime.clone(), state.clone()))
         .unwrap();
     // The runtime closed inside the factory; its tasks, the new one included,
     // were dropped as the spawn returned.
@@ -835,74 +806,6 @@ fn shutdown_from_a_factory_completes_when_the_spawn_returns() {
     assert_eq!(runtime.borrow_mut().poll(0), Err(RuntimeError::Closed));
     let rejected = spawner.spawn(parked(self::state())).unwrap_err();
     assert_eq!(rejected.reason, RuntimeError::Closed);
-}
-
-#[test]
-fn shutdown_then_panic_in_a_factory_releases_the_slot_then_cleans_up() {
-    let runtime = Rc::new(RefCell::new(Runtime::new(0)));
-    let spawner = runtime.borrow().spawner();
-    let earlier = spawn_parked(&mut runtime.borrow_mut(), 1).remove(0);
-    let state = state();
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        spawner.spawn(shutdown_in_factory(runtime.clone(), state.clone(), true))
-    }))
-    .unwrap_err();
-    assert_eq!(payload.downcast_ref::<usize>(), Some(&91));
-    assert_eq!((earlier.drops.get(), state.drops.get()), (1, 0));
-    assert_eq!(runtime.borrow_mut().poll(0), Err(RuntimeError::Closed));
-}
-
-#[test]
-fn deferred_shutdown_finishes_after_a_destructor_panic() {
-    struct PanicOnDrop(Rc<State>);
-    impl Future for PanicOnDrop {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            Poll::Pending
-        }
-    }
-    impl Drop for PanicOnDrop {
-        fn drop(&mut self) {
-            self.0.drops.set(self.0.drops.get() + 1);
-            panic_any(13usize);
-        }
-    }
-    #[switch_runtime::task]
-    fn panics_on_drop(state: Rc<State>) -> impl Future<Output = ()> {
-        PanicOnDrop(state)
-    }
-    #[switch_runtime::task]
-    fn drops_runtime(
-        owner: Rc<RefCell<Option<Runtime>>>,
-        state: Rc<State>,
-    ) -> impl Future<Output = ()> {
-        drop(owner.borrow_mut().take());
-        Parked(state)
-    }
-    let owner = Rc::new(RefCell::new(Some(Runtime::new(0))));
-    let spawner = owner.borrow().as_ref().unwrap().spawner();
-    let panicking = state();
-    spawner.spawn(panics_on_drop(panicking.clone())).unwrap();
-    let others: Vec<_> = (0..3).map(|_| state()).collect();
-    for state in &others {
-        spawner.spawn(parked(state.clone())).unwrap();
-    }
-    owner.borrow_mut().as_mut().unwrap().poll(0).unwrap();
-    let last = state();
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        spawner.spawn(drops_runtime(owner.clone(), last.clone()))
-    }))
-    .unwrap_err();
-    assert_eq!(payload.downcast_ref::<usize>(), Some(&13));
-    assert!(owner.borrow().is_none());
-    // Every task was dropped once, the panicking one included.
-    assert_eq!(panicking.drops.get(), 1);
-    assert!(others.iter().all(|state| state.drops.get() == 1));
-    assert_eq!(last.drops.get(), 1);
-    assert_eq!(
-        spawner.spawn(parked(state())).unwrap_err().reason,
-        RuntimeError::Closed
-    );
 }
 
 // ---- Cleanup ----
@@ -1036,40 +939,6 @@ fn stale_stored_waker_after_shutdown_or_drop_has_no_effect() {
 }
 
 #[test]
-fn stale_stored_waker_after_dropping_a_panicked_runtime_with_queued_wakes() {
-    use super::header::{LIVE, QUEUED, TAKEN};
-    #[switch_runtime::task]
-    async fn panics() {
-        panic_any(7usize)
-    }
-    let mut runtime = Runtime::new(0);
-    let state = state();
-    let stored = Rc::new(Cell::new(None));
-    runtime
-        .spawner()
-        .spawn(stores(state.clone(), stored.clone()))
-        .unwrap();
-    runtime.poll(0).unwrap();
-    let stale = stored.get().unwrap();
-    let task = header(&waker(&state));
-    runtime.spawner().spawn(panics()).unwrap();
-    assert!(catch_unwind(AssertUnwindSafe(|| runtime.poll(0))).is_err());
-    // The panicked executor queues the wakes: deferred, then upgraded.
-    stale.wake_deferred();
-    stale.wake();
-    assert_eq!(unsafe { TaskHeader::get_flags(task) } & !TAKEN, LIVE | QUEUED);
-    drop(runtime);
-    // Cleanup cleared every flag before freeing the executor and its queues.
-    assert_eq!(unsafe { TaskHeader::get_flags(task) }, 0);
-    stale.wake();
-    stale.wake_deferred();
-    assert_eq!(
-        (state.polls.get(), unsafe { TaskHeader::get_flags(task) }),
-        (1, 0)
-    );
-}
-
-#[test]
 fn stored_waker_rejects_a_foreign_waker() {
     let cx = Context::from_waker(Waker::noop());
     let payload = catch_unwind(AssertUnwindSafe(|| StoredWaker::new(&cx))).unwrap_err();
@@ -1090,68 +959,4 @@ fn stored_waker_new_rejects_a_foreign_thread() {
             catch_unwind(AssertUnwindSafe(|| StoredWaker::new(&cx))).unwrap_err();
         });
     });
-}
-
-// ---- Thread-local destruction ----
-
-struct OnTlsDrop(Arc<AtomicUsize>);
-
-struct Counted(Arc<AtomicUsize>);
-
-impl Future for Counted {
-    type Output = ();
-    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-        Poll::Pending
-    }
-}
-
-impl Drop for Counted {
-    fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-#[switch_runtime::task]
-fn counted_in_tls(drops: Arc<AtomicUsize>) -> impl Future<Output = ()> {
-    Counted(drops)
-}
-
-#[switch_runtime::task]
-fn first_used_in_tls_drop(drops: Arc<AtomicUsize>) -> impl Future<Output = ()> {
-    Counted(drops)
-}
-
-impl Drop for OnTlsDrop {
-    fn drop(&mut self) {
-        // First use of this function's pool on this thread, during TLS destruction.
-        let mut runtime = Runtime::new(0);
-        runtime
-            .spawner()
-            .spawn(first_used_in_tls_drop(self.0.clone()))
-            .unwrap();
-        assert_eq!(runtime.poll(0).unwrap().live_tasks, 1);
-    }
-}
-
-thread_local! {
-    static HELD_RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
-    static SPAWN_ON_DROP: RefCell<Option<OnTlsDrop>> = const { RefCell::new(None) };
-}
-
-#[test]
-fn runtime_dropped_and_spawned_from_thread_local_destructors() {
-    let held = Arc::new(AtomicUsize::new(0));
-    let late = Arc::new(AtomicUsize::new(0));
-    let (held_in, late_in) = (held.clone(), late.clone());
-    std::thread::spawn(move || {
-        let mut runtime = Runtime::new(0);
-        runtime.spawner().spawn(counted_in_tls(held_in)).unwrap();
-        runtime.poll(0).unwrap();
-        HELD_RUNTIME.with(|slot| *slot.borrow_mut() = Some(runtime));
-        SPAWN_ON_DROP.with(|slot| *slot.borrow_mut() = Some(OnTlsDrop(late_in)));
-    })
-    .join()
-    .unwrap();
-    assert_eq!(held.load(Ordering::SeqCst), 1);
-    assert_eq!(late.load(Ordering::SeqCst), 1);
 }

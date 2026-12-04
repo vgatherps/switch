@@ -1,33 +1,18 @@
-//! # switch-depot
-//!
-//! A growable allocator of `u32` slot numbers. The runtime under the `switch` crate uses it
-//! to number task slots; applications do not use it.
-//!
-//! ```rust
-//! use switch_depot::DynDepot;
-//!
-//! let mut depot = DynDepot::new();
-//! assert_eq!(depot.alloc(), 0);
-//! assert_eq!(depot.alloc(), 1);
-//! assert_eq!(depot.alloc(), 2);
-//! depot.free(1);
-//! assert_eq!(depot.alloc(), 1); // the lowest free slot comes back first
-//! assert_eq!(depot.alloc(), 3);
-//! ```
+//! A growable allocator of `u32` slot numbers, used to number task slots.
 
 /// Slot numbers from 0, always the lowest free one first, so slots never used go out in
 /// increasing order. No capacity: it grows by 64 slots when every slot is taken.
 ///
 /// It keeps no handles or generations: the caller frees each slot it got exactly once.
 #[derive(Debug, Default)]
-pub struct DynDepot {
+pub(crate) struct DynDepot {
     free: Vec<u64>,
     summary: Vec<u64>,
 }
 
 impl DynDepot {
     /// An empty depot. Allocates nothing until the first [`alloc`](Self::alloc).
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             free: Vec::new(),
             summary: Vec::new(),
@@ -40,7 +25,7 @@ impl DynDepot {
     ///
     /// When growing would exceed 4,294,967,232 slots.
     #[inline]
-    pub fn alloc(&mut self) -> u32 {
+    pub(crate) fn alloc(&mut self) -> u32 {
         let Some(top) = self.summary.iter().position(|&bits| bits != 0) else {
             return self.grow();
         };
@@ -78,7 +63,7 @@ impl DynDepot {
     /// unused slot in an allocated bitmap word, panics only in debug builds; release builds
     /// do not detect it.
     #[inline]
-    pub fn free(&mut self, slot: u32) {
+    pub(crate) fn free(&mut self, slot: u32) {
         let word = slot as usize / 64;
         let free = &mut self.free[word];
         debug_assert_eq!(*free & 1 << (slot % 64), 0, "slot {slot} freed twice");
@@ -153,6 +138,9 @@ mod tests {
                 slots.free(slot);
             }
         }
-        assert!(cfg!(miri) || taken.len() > 64 * 64, "the walk stayed below one summary word");
+        assert!(
+            cfg!(miri) || taken.len() > 64 * 64,
+            "the walk stayed below one summary word"
+        );
     }
 }

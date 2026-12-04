@@ -1,6 +1,5 @@
 use super::benchmark_workloads::Entry;
 use super::*;
-use crate::intrusive::{IntrusiveLinks, Linked};
 
 fn check_future_positions(wheel: &TimerWheel, entries: &[Entry]) {
     let mut linked = 0;
@@ -62,8 +61,8 @@ fn equal_time_leaves_everything_untouched() {
         heads
     );
     assert_eq!(entries[0].wheel_position(), position);
-    assert_eq!(entries[0].prev(), NIL);
-    assert_eq!(entries[0].next(), NIL);
+    assert_eq!(entries[0].wheel_links().prev, NIL);
+    assert_eq!(entries[0].wheel_links().next, NIL);
     assert_eq!(expired, [77]);
     check_future_positions(&wheel, &entries);
     wheel.advance_to(&mut entries, 101, &mut expired);
@@ -152,25 +151,21 @@ fn arbitrary_starts_and_max_neighbor_use_absolute_deadlines() {
 }
 
 struct CountedEntry {
-    links: IntrusiveLinks,
+    links: WheelLinks,
     position: WheelPosition,
     dispositions: usize,
 }
 
-impl Linked for CountedEntry {
-    fn links(&self) -> &IntrusiveLinks {
-        &self.links
-    }
-    fn links_mut(&mut self) -> &mut IntrusiveLinks {
-        &mut self.links
-    }
-}
-impl Timed for CountedEntry {
+impl WheelEntry for CountedEntry {
     fn deadline(&self) -> u64 {
         u64::MAX
     }
-}
-impl WheelEntry for CountedEntry {
+    fn wheel_links(&self) -> &WheelLinks {
+        &self.links
+    }
+    fn wheel_links_mut(&mut self) -> &mut WheelLinks {
+        &mut self.links
+    }
     fn wheel_position(&self) -> WheelPosition {
         self.position
     }
@@ -185,7 +180,7 @@ impl WheelEntry for CountedEntry {
 #[test]
 fn single_max_deadline_needs_at_most_thirteen_dispositions() {
     let mut entries = [CountedEntry {
-        links: IntrusiveLinks::new(),
+        links: WheelLinks::new(),
         position: WheelPosition::Unlinked,
         dispositions: 0,
     }];

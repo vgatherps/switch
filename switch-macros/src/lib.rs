@@ -67,36 +67,44 @@ fn expand(function: ItemFn, crate_path: &TokenStream2, attribute: &str) -> syn::
         ));
     }
     let mut bindings = Vec::new();
-    for input in &mut sig.inputs {
+    for (index, input) in sig.inputs.iter_mut().enumerate() {
         let FnArg::Typed(input) = input else {
             return Err(Error::new(
                 input.span(),
                 format!("`#[{attribute}]` functions cannot take `self`"),
             ));
         };
-        let Pat::Ident(pattern) = input.pat.as_mut() else {
-            return Err(Error::new(
-                input.pat.span(),
-                format!("`#[{attribute}]` arguments must be plain identifiers"),
-            ));
-        };
-        if pattern.by_ref.is_some() || pattern.subpat.is_some() {
-            return Err(Error::new(
-                pattern.span(),
-                format!("`#[{attribute}]` arguments must be plain identifiers"),
-            ));
-        }
-        let cfgs = input
+        let cfgs: Vec<_> = input
             .attrs
             .iter()
-            .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"));
-        let ident = &pattern.ident;
-        // `mut` moves to the rebinding, where the body uses the argument.
-        let mutability = pattern.mutability.take();
-        bindings.push(quote!(#(#cfgs)* let #mutability #ident = #ident;));
+            .filter(|attr| attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr"))
+            .cloned()
+            .collect();
+        match input.pat.as_mut() {
+            Pat::Ident(pattern) if pattern.by_ref.is_none() && pattern.subpat.is_none() => {
+                let ident = &pattern.ident;
+                // `mut` moves to the rebinding, where the body uses the argument.
+                let mutability = pattern.mutability.take();
+                bindings.push(quote!(#(#cfgs)* let #mutability #ident = #ident;));
+            }
+            pat => {
+                check_pattern(pat, attribute)?;
+                let arg = quote::format_ident!("__arg_{index}", span = Span::mixed_site());
+                let replacement = Pat::Ident(syn::PatIdent {
+                    attrs: Vec::new(),
+                    by_ref: None,
+                    mutability: None,
+                    ident: arg.clone(),
+                    subpat: None,
+                });
+                let original = std::mem::replace(pat, replacement);
+                // Block expression forces a move even for wildcard patterns (`_`, `(_, _)`).
+                bindings.push(quote!(#(#cfgs)* let #original = { #arg };));
+            }
+        }
     }
 
-    let (future, declared, output) = if sig.asyncness.is_some() {
+    let (future, declared, output, capture) = if sig.asyncness.is_some() {
         let (output, body) = match &sig.output {
             ReturnType::Default => (quote!(()), quote!(#block)),
             // A `let` of the declared type gives the body's value a coercion
@@ -121,9 +129,10 @@ fn expand(function: ItemFn, crate_path: &TokenStream2, attribute: &str) -> syn::
             quote_spanned!(sig.ident.span()=> async move { #(#bindings)* #body }),
             None,
             output,
+            None,
         )
     } else {
-        let Some((bounds, output)) = future_bounds(&sig.output) else {
+        let Some((dyn_bounds, precise_capture, output)) = future_bounds(&sig.output) else {
             return Err(Error::new_spanned(
                 &sig.output,
                 format!("`#[{attribute}]` functions must be `async fn` or return `impl Future<Output = T>`"),
@@ -131,11 +140,12 @@ fn expand(function: ItemFn, crate_path: &TokenStream2, attribute: &str) -> syn::
         };
         // The closure cannot name its return type, so `token` checks the future.
         // The declared bounds still resolve here, as the user wrote them.
-        let declared = quote!(let _: ::std::marker::PhantomData<dyn #bounds>;);
+        let declared = quote!(let _: ::std::marker::PhantomData<dyn #dyn_bounds>;);
         (
             quote!({ #(#bindings)* #block }),
             Some(declared),
             quote!(#output),
+            precise_capture.map(|capture| quote!(+ #capture)),
         )
     };
 
@@ -146,7 +156,7 @@ fn expand(function: ItemFn, crate_path: &TokenStream2, attribute: &str) -> syn::
     let build = quote::format_ident!("build", span = Span::mixed_site());
     // Spanned at the function name, so a future that is not `'static` or does not
     // resolve to the declared output is reported there.
-    let token = quote_spanned!(name.span()=> #crate_path::SpawnToken<impl #crate_path::__private::Task<Output = #output>>);
+    let token = quote_spanned!(name.span()=> #crate_path::SpawnToken<impl #crate_path::__private::Task<Output = #output> #capture>);
     let closure = quote_spanned!(name.span()=> let #build = move || #future;);
     // The marker is a closure: its type is unique to this function and carries every
     // generic parameter of it, `impl Trait` arguments included, so each instantiation
@@ -164,8 +174,32 @@ fn expand(function: ItemFn, crate_path: &TokenStream2, attribute: &str) -> syn::
     })
 }
 
-/// The bounds of `impl Future<Output = T>`, optionally `+ 'static`, and `T`.
-fn future_bounds(output: &ReturnType) -> Option<(&Punctuated<TypeParamBound, Token![+]>, &Type)> {
+/// Validates supported argument patterns: plain identifiers, `_`, and tuples of them.
+fn check_pattern(pat: &Pat, attribute: &str) -> syn::Result<()> {
+    match pat {
+        Pat::Ident(ident) if ident.by_ref.is_none() && ident.subpat.is_none() => Ok(()),
+        Pat::Wild(_) => Ok(()),
+        Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                check_pattern(elem, attribute)?;
+            }
+            Ok(())
+        }
+        _ => Err(Error::new_spanned(
+            pat,
+            format!("`#[{attribute}]` arguments must be identifiers, `_`, or tuples of them"),
+        )),
+    }
+}
+
+/// The bounds of `impl Future<Output = T>`, optionally `+ 'static` and/or `+ use<...>`, and `T`.
+fn future_bounds(
+    output: &ReturnType,
+) -> Option<(
+    Punctuated<TypeParamBound, Token![+]>,
+    Option<&syn::PreciseCapture>,
+    &Type,
+)> {
     let ReturnType::Type(_, ty) = output else {
         return None;
     };
@@ -173,16 +207,24 @@ fn future_bounds(output: &ReturnType) -> Option<(&Punctuated<TypeParamBound, Tok
         return None;
     };
     let mut future = None;
+    let mut precise_capture = None;
+    let mut dyn_bounds = Punctuated::new();
     for bound in bounds {
         match bound {
-            TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => {}
-            TypeParamBound::Trait(bound) if future.is_none() => {
-                future = Some(future_output(&bound.path)?);
+            TypeParamBound::Lifetime(lifetime) if lifetime.ident == "static" => {
+                dyn_bounds.push(bound.clone());
+            }
+            TypeParamBound::Trait(trait_bound) if future.is_none() => {
+                future = Some(future_output(&trait_bound.path)?);
+                dyn_bounds.push(bound.clone());
+            }
+            TypeParamBound::PreciseCapture(capture) if precise_capture.is_none() => {
+                precise_capture = Some(capture);
             }
             _ => return None,
         }
     }
-    Some((bounds, future?))
+    Some((dyn_bounds, precise_capture, future?))
 }
 
 /// `T` of a `Future<Output = T>` path.

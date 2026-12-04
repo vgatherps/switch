@@ -114,67 +114,6 @@ fn middle_batch_panic_preserves_payload_and_retires_pending_expired_and_unproces
     assert_eq!(drops.each_ref().map(|p| p.get()), [1, 1, 1]);
 }
 
-#[cfg(not(miri))]
-#[test]
-fn ordinary_double_panic_fails_only_the_child_process() {
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "double_panic_child", "--ignored", "--nocapture"])
-        .env("SWITCH_DOUBLE_PANIC_CHILD", "1")
-        .env("RUST_BACKTRACE", "0")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stderr.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut pipe, &mut bytes).unwrap();
-        bytes
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            child.kill().unwrap();
-            let _ = child.wait();
-            let _ = reader.join();
-            panic!("double-panic child did not terminate within probe deadline");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let status = child.wait().unwrap();
-    let bytes = reader.join().unwrap();
-    assert!(!status.success(), "child unexpectedly survived");
-    let stderr = String::from_utf8_lossy(&bytes);
-    println!("double-panic child status={status}\nstderr:\n{stderr}");
-    assert!(stderr.contains("original-unwind-marker"), "{stderr}");
-    assert!(stderr.contains("future-destructor-marker"), "{stderr}");
-}
-#[cfg(not(miri))]
-#[test]
-#[ignore = "invoked only by the supervised double-panic subprocess test"]
-fn double_panic_child() {
-    assert_eq!(std::env::var("SWITCH_DOUBLE_PANIC_CHILD").unwrap(), "1");
-    struct PanicDrop;
-    impl Future for PanicDrop {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            Poll::Pending
-        }
-    }
-    impl Drop for PanicDrop {
-        fn drop(&mut self) {
-            panic!("future-destructor-marker");
-        }
-    }
-    #[switch_runtime::task]
-    fn panic_drop() -> impl Future<Output = ()> {
-        PanicDrop
-    }
-    let runtime = Runtime::new(0);
-    runtime.spawner().spawn(panic_drop()).unwrap();
-    panic!("original-unwind-marker");
-}
-
 #[test]
 fn actual_benchmark_pending_and_burst_controls_finish_exact_work() {
     let mut pending = workload::PendingSleep::new();

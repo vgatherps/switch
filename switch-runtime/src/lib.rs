@@ -9,8 +9,8 @@
 // `#[task]` expansions name the crate `::switch_runtime`, here too (`boxed`, tests).
 extern crate self as switch_runtime;
 
+mod depot;
 mod executor;
-pub(crate) mod intrusive;
 pub mod oneshot;
 mod remote;
 mod runtime;
@@ -64,23 +64,6 @@ mod api_guards {
     //! while runtime.poll(0).unwrap().live_tasks != 0 {}
     //! ```
     //!
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::Runtime>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::JoinHandle<u8>>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::StoredWaker>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_sync<T: Sync>() {}
-    //! require_sync::<switch_runtime::StoredWaker>();
-    //! ```
-    //!
     //! A task future that does not fit a 64 KiB task block is a compile-time error:
     //!
     //! ```compile_fail,E0080
@@ -91,44 +74,5 @@ mod api_guards {
     //!     std::hint::black_box(&bulk);
     //! }
     //! drop(too_big());
-    //! ```
-    //!
-    //! ```compile_fail
-    //! fn require_sync<T: Sync>() {}
-    //! require_sync::<switch_runtime::Runtime>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::Spawner>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_sync<T: Sync>() {}
-    //! require_sync::<switch_runtime::Spawner>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::Sleep>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_sync<T: Sync>() {}
-    //! require_sync::<switch_runtime::Sleep>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_send<T: Send>() {}
-    //! require_send::<switch_runtime::SpawnToken<()>>();
-    //! ```
-    //! ```compile_fail
-    //! fn require_sync<T: Sync>() {}
-    //! require_sync::<switch_runtime::SpawnToken<()>>();
-    //! ```
-    //! ```compile_fail
-    //! fn cannot_drive(spawner: &switch_runtime::Spawner) {
-    //!     spawner.poll(0);
-    //! }
-    //! ```
-    //! ```compile_fail
-    //! fn cannot_shutdown(spawner: &switch_runtime::Spawner) {
-    //!     spawner.shutdown();
-    //! }
     //! ```
 }

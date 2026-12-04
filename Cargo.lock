@@ -1408,10 +1408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "switch-depot"
-version = "0.1.0"
-
-[[package]]
 name = "switch-dpdk-sys"
 version = "0.1.0"
 dependencies = [
@@ -1553,7 +1549,6 @@ name = "switch-runtime"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "switch-depot",
  "switch-macros",
 ]
 

@@ -1,6 +1,0 @@
-[package]
-name = "switch-depot"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-description = "Growable slot-number allocator: lowest free slot first, no capacity"
