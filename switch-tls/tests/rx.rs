@@ -14,7 +14,7 @@ use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMess
 use rustls::{
     AlertDescription, ConnectionTrafficSecrets, ContentType, ProtocolVersion, SupportedCipherSuite,
 };
-use switch_tls::{Error, TlsRx, TlsTx};
+use switch_tls::{Error, FrameTx, TlsRx, TlsTx};
 
 /// Tickets, application data of several sizes, a key update, more data, close_notify.
 fn standard(peer: &mut Peer) -> Stream {
@@ -519,3 +519,53 @@ fn current_of_a_straddling_record_is_its_plaintext() {
     rx.consume(6);
     assert_eq!(rx.current(), "€".as_bytes());
 }
+
+/// A post-handshake Handshake record declaring a payload over 64 KiB fails cleanly with
+/// `HandshakePayloadTooLarge` without panicking when collecting alerts.
+#[test]
+fn oversized_post_handshake_message_returns_error_without_panicking() {
+    let mut stream = Stream::default();
+    let (mut tx, mut sealer) = Sealer::new(connect(None), &mut stream);
+    // HandshakeType::NewSessionTicket (4) with 24-bit length 0x01_00_00 (65536 > 65535).
+    sealer.seal(ContentType::Handshake, &[4, 0x01, 0x00, 0x00], &mut stream);
+
+    let received = receive(&mut tx, vec![stream.bytes]);
+    assert!(received.got.is_empty());
+    assert_eq!(
+        received.error,
+        Some(Error::Tls(rustls::Error::InvalidMessage(
+            rustls::InvalidMessage::HandshakePayloadTooLarge,
+        )))
+    );
+}
+
+/// A malformed post-handshake message split across records (`held > 0`) fails `process_msg`
+/// cleanly and queues exactly one fatal alert without re-deframing held bytes.
+#[test]
+fn split_invalid_post_handshake_message_queues_single_alert() {
+    let mut stream = Stream::default();
+    let peer = connect(None);
+    let wire = peer.wire.clone();
+    let (mut tx, mut sealer) = Sealer::new(peer, &mut stream);
+    // Split a KeyUpdate (type 24, length 1, invalid value 2) across two records so rustls
+    // holds the first record (`held > 0`) before failing `process_msg` on the second.
+    sealer.seal(ContentType::Handshake, &[24, 0x00], &mut stream);
+    let cut = stream.bytes.len();
+    sealer.seal(ContentType::Handshake, &[0x00, 0x01, 0x02], &mut stream);
+
+    let received = receive(&mut tx, split(&stream.bytes, &[cut]));
+    assert!(received.got.is_empty());
+    assert!(
+        matches!(received.error, Some(Error::Tls(_))),
+        "expected TLS error, got {:?}",
+        received.error
+    );
+    assert!(tx.has_pending(), "expected a queued fatal alert");
+    let f = ready(tx.alloc()).unwrap();
+    let alert = tx.take_pending(f).unwrap().expect("the alert");
+    tx.try_send(alert).unwrap();
+    assert!(!tx.has_pending(), "expected only one alert");
+    // Exactly one TLS 1.3 encrypted alert record: 5 B header + 2 B alert + 1 B type + 16 B tag.
+    assert_eq!(wire.sent.borrow().len(), 5 + 2 + 1 + 16);
+}
+

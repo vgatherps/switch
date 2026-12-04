@@ -63,6 +63,8 @@ impl fmt::Display for SetupError {
     }
 }
 
+impl std::error::Error for SetupError {}
+
 /// Raw TCP: frames go out as they are. Below [`TlsTx`], or alone for a plain stream.
 pub struct SwitchTx {
     handle: NetHandle,
@@ -251,18 +253,22 @@ impl Tls {
 /// them only on later turns, and a drop with server data unread aborts with RST at once. Best
 /// effort: the caller reports the TLS error, which matters more than a failed send.
 async fn abort(tx: &mut TlsTx<SwitchTx>) {
-    if tx.has_pending() {
-        let sent = async {
+    let sent = async {
+        let lower_room = tx.lower_room_cap();
+        while tx.has_pending() {
+            let n = tx.pending_len().min(lower_room);
+            tx.lower_room(n).await?;
             let f = tx.alloc().await?;
-            let (_, room) = tx.plain();
-            tx.room(room).await?;
-            if let Some(sealed) = tx.take_pending(f)? {
-                send_sealed(tx, sealed, room).await?;
+            if let Some(mut sealed) = tx.take_pending(f)? {
+                while let Err(s) = tx.try_send(sealed) {
+                    sealed = s;
+                    tx.lower_room(n).await?;
+                }
             }
-            Ok::<(), TxError<NetError>>(())
-        };
-        let _ = sent.await;
-    }
+        }
+        Ok::<(), TxError<NetError>>(())
+    };
+    let _ = sent.await;
     tx.shutdown();
     tx.delivered().await;
 }
@@ -381,6 +387,18 @@ pub async fn tls_connect(
         }
     }
     if conn.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+        let mut close = [0u8; 128];
+        let close_len = match conn.process_tls_records(&mut []).state {
+            Ok(ConnectionState::WriteTraffic(mut traffic)) => {
+                traffic.queue_close_notify(&mut close).ok()
+            }
+            _ => None,
+        };
+        if let Some(n) = close_len {
+            let _ = send_bytes(&mut raw, &close[..n]).await;
+        }
+        raw.shutdown();
+        raw.delivered().await;
         return Err(Error::Handshake(format!("negotiated {:?}; TLS 1.3 required", conn.protocol_version())));
     }
     Ok(Tls {
@@ -401,9 +419,9 @@ pub async fn tls_connect(
 pub async fn send_bytes<L: FrameTx>(lower: &mut L, bytes: &[u8]) -> Result<(), L::Error> {
     let (head, room) = lower.plain();
     for piece in bytes.chunks(room) {
+        lower.room(piece.len()).await?;
         let mut f = lower.alloc().await?;
         f.room_mut()[head..head + piece.len()].copy_from_slice(piece);
-        lower.room(piece.len()).await?;
         let sealed = lower.seal(f, piece.len())?;
         send_sealed(lower, sealed, piece.len()).await?;
     }

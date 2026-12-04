@@ -13,7 +13,7 @@ const MAX_HEAD: usize = 16 * 1024;
 /// `connect_ws`) check the server's response; the server (`accept_ws`) checks the client's
 /// request and sends nothing back when it refuses one.
 ///
-/// Both sides read the head through its blank line, at most 16 KiB, and parse at most 32
+/// Both sides read the head through its blank line, at most 16 KiB, and parse at most 64
 /// header lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeError {
@@ -22,7 +22,7 @@ pub enum UpgradeError {
     /// `wss://` only: the server sent close_notify before the head ended. (Over `ws://` a FIN
     /// there is `Error::Recv`.)
     Closed,
-    /// The head is not valid HTTP, or has more than 32 header lines; httparse's reason.
+    /// The head is not valid HTTP, or has more than 64 header lines; httparse's reason.
     Malformed(String),
     /// The head parsed as incomplete.
     Incomplete,
@@ -77,6 +77,8 @@ impl fmt::Display for UpgradeError {
     }
 }
 
+impl std::error::Error for UpgradeError {}
+
 /// The upgrade request for `path` on `host:port` with the 16 random bytes `key`, and the
 /// base64 key the response must answer. `default_port` is the scheme's (wss 443, ws 80).
 pub(crate) fn request(host: &str, port: u16, default_port: u16, path: &str, key: [u8; 16]) -> (String, String) {
@@ -107,7 +109,7 @@ pub(crate) fn read_head(head: &mut Vec<u8>, run: &[u8]) -> Result<(usize, bool),
 /// RFC 6455 §4.2.2: status 101, `Upgrade: websocket`, `Connection: upgrade`, the accept key
 /// derived from `key`, and no extension or subprotocol (we offer neither).
 pub(crate) fn check(head: &[u8], key: &str) -> Result<(), UpgradeError> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Response::new(&mut headers);
     match parsed.parse(head) {
         Ok(httparse::Status::Complete(_)) => {}
@@ -118,13 +120,13 @@ pub(crate) fn check(head: &[u8], key: &str) -> Result<(), UpgradeError> {
         return Err(UpgradeError::Status(parsed.code));
     }
     let header = |name: &str| parsed.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value);
-    if !header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket")) {
+    if !header("upgrade").is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"websocket")) {
         return Err(UpgradeError::NoUpgradeWebsocket);
     }
     if !connection_upgrade(parsed.headers) {
         return Err(UpgradeError::NoConnectionUpgrade);
     }
-    if single(parsed.headers, "Sec-WebSocket-Accept")? != Some(accept_key(key).as_bytes()) {
+    if single(parsed.headers, "Sec-WebSocket-Accept")?.map(|v| v.trim_ascii()) != Some(accept_key(key).as_bytes()) {
         return Err(UpgradeError::WrongAccept);
     }
     // RFC 6455 §4.1: the server may select only what the client offered.
@@ -141,7 +143,7 @@ pub(crate) fn check(head: &[u8], key: &str) -> Result<(), UpgradeError> {
 /// `Sec-WebSocket-Version: 13` and a `Sec-WebSocket-Key` that is base64 of 16 bytes gets the 101
 /// response. No extension or subprotocol is selected, so offers of them are ignored.
 pub(crate) fn accept(head: &[u8]) -> Result<String, UpgradeError> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
+    let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut headers);
     match parsed.parse(head) {
         Ok(httparse::Status::Complete(_)) => {}
@@ -156,7 +158,7 @@ pub(crate) fn accept(head: &[u8]) -> Result<String, UpgradeError> {
         return Err(UpgradeError::NotHttp11);
     }
     let header = |name: &str| parsed.headers.iter().find(|h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value);
-    if !header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket")) {
+    if !header("upgrade").is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"websocket")) {
         return Err(UpgradeError::NoUpgradeWebsocket);
     }
     if !connection_upgrade(parsed.headers) {
@@ -165,7 +167,7 @@ pub(crate) fn accept(head: &[u8]) -> Result<String, UpgradeError> {
     if header("host").is_none() {
         return Err(UpgradeError::NoHost);
     }
-    if header("sec-websocket-version") != Some(b"13") {
+    if header("sec-websocket-version").map(|v| v.trim_ascii()) != Some(b"13") {
         return Err(UpgradeError::Version);
     }
     let key = single(parsed.headers, "Sec-WebSocket-Key")?.ok_or(UpgradeError::NoKey)?.trim_ascii();
@@ -411,5 +413,32 @@ mod tests {
         assert_eq!(accept(request.as_bytes()), Err(UpgradeError::Duplicate("Sec-WebSocket-Key")));
         let accept_line = format!("sec-websocket-accept: {}\r\n", accept_key(KEY));
         assert_eq!(error(&response(&accept_line, "")), UpgradeError::Duplicate("Sec-WebSocket-Accept"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn upgrade_accepts_up_to_64_headers_and_ows() {
+        let extra: String = (0..40).map(|i| format!("X-Extra-{i}: value\r\n")).collect();
+        check(&response(&extra, ""), KEY).unwrap();
+
+        let padded_resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade:  websocket \t\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: \t{}  \r\n\r\n",
+            accept_key(KEY)
+        );
+        check(padded_resp.as_bytes(), KEY).unwrap();
+
+        let padded_req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: h\r\n\
+             Upgrade: \twebsocket  \r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {KEY} \r\n\
+             Sec-WebSocket-Version:  13 \t\r\n\
+             {extra}\r\n"
+        );
+        accept(padded_req.as_bytes()).unwrap();
     }
 }
