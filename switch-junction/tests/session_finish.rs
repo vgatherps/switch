@@ -581,3 +581,23 @@ fn connect_timeout_expires_when_host_withholds_welcome() {
     host.join().unwrap();
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn connect_timeout_zero_returns_timed_out() {
+    let path = std::env::temp_dir().join(format!(
+        "jnct-zero-timeout-{}-{}.sock",
+        std::process::id(),
+        NEXT_PATH.fetch_add(1, Ordering::Relaxed)
+    ));
+    let err = Session::connect_timeout(&path, 1, Duration::ZERO)
+        .err()
+        .expect("zero timeout must fail immediately");
+    assert!(
+        matches!(
+            err,
+            switch_junction::session::ConnectError::Io(ref io)
+                if io.kind() == io::ErrorKind::TimedOut
+        ),
+        "expected TimedOut, got {err:?}"
+    );
+}

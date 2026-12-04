@@ -392,3 +392,141 @@ fn udp_send_delivers_destination_and_payload_and_counts_unresolved_arp_drop() {
         f.close();
     });
 }
+
+#[switch_test_support::pinned_test]
+fn tcp_backlog_exceeding_cap_ends_session_with_protocol_error() {
+    with_eal(|eal| {
+        let mut f = Fixture::new(eal, ["jsbla", "jsblb"], 2, 0, 512);
+        let mut client = f.client(1);
+        let mut events = Vec::new();
+        let peer = f.peer.add_tcp(peer_tcp_config()).unwrap();
+        f.peer.listen(&peer, PEER_PORT).unwrap();
+        let mut config = tcp_config();
+        config.tx_capacity = 1;
+        let id = client
+            .connect_tcp(config, peer_endpoint(PEER_PORT), local(LOCAL_PORT))
+            .unwrap();
+        f.until(&mut client, &mut events, |f, events| {
+            events.contains(&(id, Event::Connected { mss: 1460 }))
+                && f.peer.tcp(&peer).state() == State::Established
+        });
+        let stream = f.streams[0];
+
+        // Cap is max(4 MiB, 2 * tx_capacity) = 4 MiB. Keep the peer silent so smoltcp's
+        // 1-byte send buffer never drains and every additional byte enters host backlog.
+        let chunk = [0x42u8; 240];
+        let cap = 4 * 1024 * 1024;
+        let mut queued = 0usize;
+        while f.protocol_errors.is_empty() {
+            assert!(
+                queued <= cap + 64 * 1024,
+                "exceeded 4 MiB backlog cap ({queued} bytes) without ProtocolError"
+            );
+            match client.send_tcp(id, &chunk) {
+                Ok(()) => queued += chunk.len(),
+                Err(switch_junction::session::SendError::Full) => {
+                    f.turn_network();
+                }
+                Err(error) => panic!("unexpected send error: {error:?}"),
+            }
+            if queued % (32 * 1024) < chunk.len() {
+                f.turn_network();
+            }
+        }
+        assert!(queued > cap, "ProtocolError fired before 4 MiB cap: {queued}");
+        assert_eq!(f.protocol_errors, [stream]);
+
+        // Drive control + network until the client observes EndReason::ProtocolError and the
+        // aborted session resets the peer socket.
+        let deadline = WallInstant::now() + WAIT;
+        let mut ended_reason = None;
+        while ended_reason.is_none() || !f.peer.tcp(&peer).reset_by_peer() {
+            assert!(
+                WallInstant::now() < deadline,
+                "client did not observe ProtocolError or peer was not reset"
+            );
+            f.turn_network();
+            f.to_peer.forward();
+            f.peer.turn(f.now, switch_test_kit::pair::BUDGET).unwrap();
+            f.to_net.forward();
+            if ended_reason.is_none() {
+                match client.poll_events(|id, event| events.push((id, event))) {
+                    Ok(()) => {}
+                    Err(switch_junction::session::Lost::Ended(reason)) => {
+                        ended_reason = Some(reason);
+                    }
+                    Err(other) => panic!("unexpected session loss: {other:?}"),
+                }
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            ended_reason,
+            Some(switch_junction::control::EndReason::ProtocolError)
+        );
+        f.peer.remove_tcp(peer);
+        drop(client);
+        f.close();
+    });
+}
+
+#[switch_test_support::pinned_test]
+fn tcp_backlog_drains_via_tx_readiness_during_concurrent_rx() {
+    with_eal(|eal| {
+        let mut f = Fixture::new(eal, ["jsbxa", "jsbxb"], 2, 0, 256);
+        let mut client = f.client(1);
+        let mut events = Vec::new();
+        let peer = f.peer.add_tcp(peer_tcp_config()).unwrap();
+        f.peer.listen(&peer, PEER_PORT).unwrap();
+        let mut config = tcp_config();
+        config.tx_capacity = 64;
+        let id = client
+            .connect_tcp(config, peer_endpoint(PEER_PORT), local(LOCAL_PORT))
+            .unwrap();
+        f.until(&mut client, &mut events, |f, events| {
+            events.contains(&(id, Event::Connected { mss: 1460 }))
+                && f.peer.tcp(&peer).state() == State::Established
+        });
+
+        let client_payload: Vec<u8> = (0..8192).map(|n| (n % 251) as u8).collect();
+        for chunk in client_payload.chunks(240) {
+            client.send_tcp(id, chunk).unwrap();
+        }
+        let peer_payload: Vec<u8> = (0..4096).map(|n| (n % 199) as u8).collect();
+        assert_eq!(
+            f.peer.tcp_mut(&peer).send_slice(&peer_payload),
+            Ok(peer_payload.len())
+        );
+
+        let mut peer_received = Vec::new();
+        let mut client_received = Vec::new();
+        let deadline = WallInstant::now() + WAIT;
+        while peer_received.len() < client_payload.len()
+            || client_received.len() < peer_payload.len()
+        {
+            assert!(
+                WallInstant::now() < deadline,
+                "concurrent backlog drain + RX stalled: peer_rx={} client_rx={}",
+                peer_received.len(),
+                client_received.len()
+            );
+            if !f.round_receive(&mut client, &mut events, |recv_id, _, frame| {
+                assert_eq!(recv_id, id);
+                client_received.extend_from_slice(&frame);
+            }) {
+                f.advance();
+            }
+            while f.peer.tcp(&peer).can_recv() {
+                let frame = f.peer.tcp_mut(&peer).recv().unwrap().unwrap();
+                peer_received.extend_from_slice(frame.payload());
+            }
+        }
+        assert_eq!(peer_received, client_payload);
+        assert_eq!(client_received, peer_payload);
+        assert!(f.protocol_errors.is_empty());
+
+        f.peer.remove_tcp(peer);
+        drop(client);
+        f.close();
+    });
+}

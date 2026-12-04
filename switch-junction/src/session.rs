@@ -217,21 +217,22 @@ struct Slot {
 /// takes a free slot and returns its [`SocketId`]. A slot moves through these states:
 ///
 /// ```text
-///             connect_tcp / listen_tcp / bind_udp
-///    free -----------------------------------------> open
-///     ^  ^                                            |  |
-///     |  |              Rejected(code)                |  |
-///     |  +--------------------------------------------+  |
-///     |                                                  | close / abort
-///     |                 Freed or Rejected(code)          v
-///     +--------------------------------------------- closing
+///             connect_tcp / listen_tcp / bind_udp        Connected / Bound
+///    free ---------------------------------------> pending -----------------> open
+///     ^  ^                                           |  |                      |
+///     |  |              Rejected(code)               |  |                      |
+///     |  +-------------------------------------------+  | close / abort        | close / abort
+///     |                                                 v                      v
+///     |                 Freed or Rejected(code)         +-------> closing <----+
+///     +--------------------------------------------------------------+
 ///
 ///    (the next open of a freed slot gets generation + 1)
 /// ```
 ///
-/// Other events leave the slot's state alone. A closing socket still occupies its slot, so
-/// [`OpenError::NoFreeSlot`] means every slot is open or closing. An id is stale when its slot
-/// has been opened again since; methods panic on a stale id, and packets for one are dropped.
+/// Other events leave the slot's state alone. A pending or closing socket still occupies its slot,
+/// so [`OpenError::NoFreeSlot`] means every slot is pending, open or closing. An id is stale when
+/// its slot has been opened again since; methods panic on a stale id, and packets for one are
+/// dropped.
 ///
 /// # Opening sockets
 ///
@@ -241,7 +242,8 @@ struct Slot {
 /// [`Event::Rejected`]. Wait for `Connected` or `Bound` before sending on the socket: opens
 /// travel over the control socket and sends through the send ring, which are not ordered, and
 /// a send that reaches the daemon before its open ends the session with
-/// [`EndReason::ProtocolError`]. The session does not check this. Addresses are IPv4 only.
+/// [`EndReason::ProtocolError`]. While a slot is pending, [`send_tcp`](Self::send_tcp) and
+/// [`send_udp`](Self::send_udp) return [`SendError::NotOpen`]. Addresses are IPv4 only.
 ///
 /// A TCP listener is one connection, not an accept queue: when a peer connects, the
 /// listening socket becomes that connection and gets `Connected`. To serve several
@@ -362,10 +364,25 @@ impl Session {
         max_sockets: u16,
         timeout: Option<Duration>,
     ) -> Result<Self, ConnectError> {
-        let deadline = timeout.map(|timeout| Instant::now() + timeout);
+        if timeout.is_some_and(|t| t.is_zero()) {
+            return Err(ConnectError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "session connect timed out",
+            )));
+        }
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let mut socket = UnixStream::connect(path).map_err(ConnectError::Io)?;
-        if let Some(timeout) = timeout {
-            socket.set_write_timeout(Some(timeout)).map_err(ConnectError::Io)?;
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnectError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "session connect timed out",
+                )));
+            }
+            socket
+                .set_write_timeout(Some(remaining))
+                .map_err(ConnectError::Io)?;
         }
         let mut bytes = Vec::new();
         ClientMessage::Hello {
@@ -415,7 +432,7 @@ impl Session {
                 Err(error) => return Err(ConnectError::Io(error)),
             }
         };
-        if timeout.is_some() {
+        if deadline.is_some() {
             socket.set_read_timeout(None).map_err(ConnectError::Io)?;
             socket.set_write_timeout(None).map_err(ConnectError::Io)?;
         }
@@ -570,12 +587,13 @@ impl Session {
     ///
     /// `Ok` means the record is in the send ring, nothing more: the daemon has not taken it and
     /// the peer has not received it. The daemon passes the bytes to its network stack as fast as
-    /// the stack accepts them and queues the rest without limit, so a peer that does not read
-    /// never makes this return `Full`. Received data chunks need not match these records. Send
-    /// only after the socket's [`Event::Connected`]. A send that reaches the daemon before
-    /// the socket's open request is a protocol error. A send to a socket whose open was
-    /// rejected, or to an opened TCP socket that cannot yet send, can be discarded after
-    /// `Ok` with no protocol-error event.
+    /// the stack accepts them and queues the rest in a per-socket host backlog capped at
+    /// `max(4 MiB, 2 * tx_capacity)`. Exceeding that backlog cap ends the session with
+    /// [`EndReason::ProtocolError`]. Received data chunks need not match these records. Send
+    /// only after the socket's [`Event::Connected`]; sending while the socket is still pending
+    /// returns [`SendError::NotOpen`]. A send to a socket whose open was rejected, or to an
+    /// opened TCP socket that cannot yet send, can be discarded after `Ok` with no
+    /// protocol-error event.
     ///
     /// # Panics
     /// Panics if [`finish`](Self::finish) has succeeded, for an out-of-range or stale id, or
