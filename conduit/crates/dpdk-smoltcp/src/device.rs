@@ -56,12 +56,9 @@ impl Device {
     /// the last flush and panics if the PMD refuses a frame.
     #[inline]
     pub(crate) fn flush(&mut self) -> Result<usize, PortError> {
+        self.port.check_ready()?;
         if self.tx.is_empty() {
-            return if self.port.is_ready() {
-                Ok(0)
-            } else {
-                Err(PortError::NotReady)
-            };
+            return Ok(0);
         }
         if self.port.tx_tcp_checksum() || self.port.tx_udp_checksum() {
             return self.prepare_and_offer();
