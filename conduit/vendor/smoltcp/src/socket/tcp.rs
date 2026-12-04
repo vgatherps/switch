@@ -252,14 +252,14 @@ impl SmoothedRtt {
         if self.have_measurement { self.srtt } else { 0 }
     }
 
-    /// RFC 6298 (2.1)-(2.5) RTO, before backoff, with `MIN_RTO` flooring the variance term
+    /// RFC 6298 (2.1)-(2.5) RTO, before backoff, with `min_rto_us` flooring the variance term
     /// instead of the whole RTO. The clock granularity G of (2.2)/(2.3) is ignored: the clock
-    /// counts microseconds and MIN_RTO is far above one tick.
-    fn retransmission_timeout(&self) -> Duration {
+    /// counts microseconds.
+    fn retransmission_timeout(&self, min_rto_us: u64, initial_rto_us: u64) -> Duration {
         if !self.have_measurement {
-            return DEFAULT_RTO;
+            return Duration::from_micros(initial_rto_us);
         }
-        let variance = (4 * u64::from(self.rttvar)).max(MIN_RTO.total_micros());
+        let variance = (4 * u64::from(self.rttvar)).max(min_rto_us);
         Duration::from_micros((u64::from(self.srtt) + variance).min(MAX_RTO.total_micros()))
     }
 
@@ -573,6 +573,10 @@ pub struct Socket<'a> {
     rx_buffer: RxBuffer,
     /// Duration for Delayed ACK in microseconds.
     ack_delay_us: u64,
+    /// Minimum RTO variance floor in microseconds (survives reset/reconnect).
+    min_rto_us: u64,
+    /// Initial RTO before the first RTT sample in microseconds (survives reset/reconnect).
+    initial_rto_us: u64,
     retransmits: u64,
     loss_events: u64,
     initial_window: usize,
@@ -679,6 +683,8 @@ impl<'a> Socket<'a> {
             loss_events: 0,
             in_rto_loss_episode: false,
             ack_delay_us: ACK_DELAY_DEFAULT.total_micros(),
+            min_rto_us: MIN_RTO.total_micros(),
+            initial_rto_us: DEFAULT_RTO.total_micros(),
             ack_delay_enabled: true,
             ack_at: Instant::ZERO,
             ack_kind: AckKind::Idle,
@@ -908,6 +914,54 @@ impl<'a> Socket<'a> {
         self.initial_window = bytes;
     }
 
+    /// Return the minimum RTO floor (variance floor after RTT measurement).
+    pub fn min_rto(&self) -> Duration {
+        Duration::from_micros(self.min_rto_us)
+    }
+
+    /// Set the minimum RTO floor (variance floor after RTT measurement).
+    ///
+    /// Defaults to 50 ms. For sub-millisecond datacenter links this may be lowered
+    /// (e.g. `Duration::from_micros(200)` or `Duration::from_millis(1)`). Survives
+    /// reset and reconnect.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `duration` is zero or exceeds 60 s (`MAX_RTO`).
+    pub fn set_min_rto(&mut self, duration: Duration) {
+        let micros = duration.total_micros();
+        assert!(micros > 0, "min_rto must be nonzero");
+        assert!(
+            micros <= MAX_RTO.total_micros(),
+            "min_rto must not exceed 60 s"
+        );
+        self.min_rto_us = micros;
+    }
+
+    /// Return the initial RTO used before the first RTT sample.
+    pub fn initial_rto(&self) -> Duration {
+        Duration::from_micros(self.initial_rto_us)
+    }
+
+    /// Set the initial RTO used before the first RTT sample.
+    ///
+    /// Defaults to 300 ms. For sub-millisecond datacenter links this may be lowered
+    /// (e.g. `Duration::from_millis(1)` or `Duration::from_micros(500)`). Survives
+    /// reset and reconnect.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `duration` is zero or exceeds 60 s (`MAX_RTO`).
+    pub fn set_initial_rto(&mut self, duration: Duration) {
+        let micros = duration.total_micros();
+        assert!(micros > 0, "initial_rto must be nonzero");
+        assert!(
+            micros <= MAX_RTO.total_micros(),
+            "initial_rto must not exceed 60 s"
+        );
+        self.initial_rto_us = micros;
+    }
+
     /// Fix this socket's base RTO for timer-ordering tests; see `SmoothedRtt::seed`.
     #[cfg(test)]
     pub(crate) fn seed_rto(&mut self, rto: Duration) {
@@ -918,7 +972,7 @@ impl<'a> Socket<'a> {
         // The base is at most 60 s, so 26 doublings cannot overflow and always reach the cap.
         let micros = self
             .rtte
-            .retransmission_timeout()
+            .retransmission_timeout(self.min_rto_us, self.initial_rto_us)
             .total_micros()
             .checked_mul(1u64 << self.rto_backoff.min(26))
             .expect("RTO duration overflow");
@@ -6638,9 +6692,11 @@ mod test {
 
     #[test]
     fn smoothed_rtt_follows_rfc6298() {
+        let min = MIN_RTO.total_micros();
+        let init = DEFAULT_RTO.total_micros();
         let mut r = SmoothedRtt::default();
         assert!(!r.have_measurement);
-        assert_eq!(r.retransmission_timeout(), DEFAULT_RTO);
+        assert_eq!(r.retransmission_timeout(min, init), DEFAULT_RTO);
         // Microseconds; divisions round up. 4·RTTVAR stays above the 50 ms floor throughout.
         // 101 ms first: SRTT = 101000, RTTVAR = 50500, RTO = 101000 + 4·50500 = 303000.
         // 102 ms: RTTVAR = (3·50500 + 1000)/4 = 38125, SRTT = (7·101000 + 102000)/8 = 101125,
@@ -6664,17 +6720,17 @@ mod test {
             r.on_ack(sent_at + Duration::from_millis(sample), seq);
             assert!(r.have_measurement);
             assert_eq!((r.srtt, r.rttvar), (srtt, rttvar));
-            assert_eq!(r.retransmission_timeout(), Duration::from_micros(rto));
+            assert_eq!(r.retransmission_timeout(min, init), Duration::from_micros(rto));
             assert_eq!(r.timestamp(), None);
         }
         // 30 µs: 4·RTTVAR = 60 µs is raised to the 50 ms floor, so SRTT + 50 ms = 50.03 ms.
         let mut r = SmoothedRtt::default();
         r.sample(30);
-        assert_eq!(r.retransmission_timeout(), Duration::from_micros(50_030));
+        assert_eq!(r.retransmission_timeout(min, init), Duration::from_micros(50_030));
         // 30 s: 30 + 4·15 = 90 s, capped at 60 s.
         let mut r = SmoothedRtt::default();
         r.sample(30_000_000);
-        assert_eq!(r.retransmission_timeout(), Duration::from_secs(60));
+        assert_eq!(r.retransmission_timeout(min, init), Duration::from_secs(60));
     }
 
     #[test]
@@ -6843,4 +6899,65 @@ mod test {
         }
     }
 
+    #[test]
+    fn set_min_rto_and_initial_rto_sub_ms_survive_reset() {
+        let mut s = socket();
+        assert_eq!(s.min_rto(), MIN_RTO);
+        assert_eq!(s.initial_rto(), DEFAULT_RTO);
+
+        let min_rto = Duration::from_micros(200);
+        let init_rto = Duration::from_micros(500);
+        s.set_min_rto(min_rto);
+        s.set_initial_rto(init_rto);
+        assert_eq!(s.min_rto(), min_rto);
+        assert_eq!(s.initial_rto(), init_rto);
+
+        // Initial SYN uses configured initial_rto (500 us).
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END.port).unwrap();
+        recv(&mut s, Instant::from_micros(1000), |result| {
+            assert_eq!(result.unwrap().control, TcpControl::Syn);
+        });
+        assert_eq!(
+            s.timer,
+            Timer::Retransmit {
+                expires_at: Instant::from_micros(1500),
+            }
+        );
+
+        // Complete handshake in 30 us -> measured RTO uses srtt(30) + max(4*rttvar(60), min_rto(200)) = 230 us.
+        assert_eq!(
+            send(
+                &mut s,
+                Instant::from_micros(1030),
+                &SEND_TEMPL.syn().seq(REMOTE_SEQ).ack(LOCAL_SEQ + 1),
+            ),
+            None
+        );
+        recv(&mut s, Instant::from_micros(1030), |result| {
+            assert_eq!(result.unwrap().control, TcpControl::None);
+        });
+        assert_eq!(s.send_slice(b"order"), Ok(5));
+        recv(&mut s, Instant::from_micros(2000), |result| {
+            assert_eq!(result.unwrap().payload, b"order");
+        });
+        assert_eq!(
+            s.timer,
+            Timer::Retransmit {
+                expires_at: Instant::from_micros(2230),
+            }
+        );
+
+        // Survives abort/reset and reconnect.
+        s.abort();
+        s.socket.connect(&mut s.cx, REMOTE_END, LOCAL_END.port).unwrap();
+        recv(&mut s, Instant::from_micros(5000), |result| {
+            assert_eq!(result.unwrap().control, TcpControl::Syn);
+        });
+        assert_eq!(
+            s.timer,
+            Timer::Retransmit {
+                expires_at: Instant::from_micros(5500),
+            }
+        );
+    }
 }

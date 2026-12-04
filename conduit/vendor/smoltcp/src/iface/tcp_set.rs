@@ -486,7 +486,7 @@ impl<'a> TcpSet<'a> {
     /// # Panics
     /// If the handle's slot index is out of range; in debug builds, as `get`.
     pub fn arm(&mut self, handle: SocketHandle, side: ReadySide, token: u32) {
-        self.debug_assert_live(handle);
+        self.assert_live(handle);
         self.sockets[handle.index].tokens[side as usize] = Some(token);
         self.flow_slots[handle.index].armed = true;
     }
@@ -494,15 +494,16 @@ impl<'a> TcpSet<'a> {
     /// Disarm `side` of the socket. Returns whether a token was armed there; `false` when none
     /// was, or it fired and waits in the fired list until popped. Handle checks as in `arm`.
     pub fn disarm(&mut self, handle: SocketHandle, side: ReadySide) -> bool {
-        self.debug_assert_live(handle);
+        self.assert_live(handle);
         let tokens = &mut self.sockets[handle.index].tokens;
         let armed = tokens[side as usize].take().is_some();
         self.flow_slots[handle.index].armed = tokens.iter().any(Option::is_some);
         armed
     }
 
-    fn debug_assert_live(&self, handle: SocketHandle) {
-        debug_assert!(
+    #[inline]
+    fn assert_live(&self, handle: SocketHandle) {
+        assert!(
             self.sockets.get(handle.index).is_some_and(|slot| {
                 slot.inner.is_some() && slot.generation == handle.generation
             }),
