@@ -9,10 +9,7 @@
 mod dpdk;
 mod frame;
 
-#[cfg(feature = "testing")]
-pub mod testing;
-
-pub use dpdk::{Mbuf, PoolConfig, PoolCreateError, PoolManager, RTE_MBUF_F_INDIRECT, SegmentIter};
+pub use dpdk::{Mbuf, PoolConfig, PoolCreateError, PoolManager};
 pub use frame::{FramePool, FRAME_DATA_OFF};
 #[cfg(feature = "testing")]
-pub use dpdk::{TestPoolGuard, acquire_test_pool, ensure_eal_init};
+pub use dpdk::ensure_eal_init;

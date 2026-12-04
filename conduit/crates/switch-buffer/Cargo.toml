@@ -26,11 +26,6 @@ quickcheck_macros.workspace = true
 # Tests, benches and doctests get the test-only EAL/pool helpers without --features.
 switch-buffer = { workspace = true, features = ["testing"] }
 
-[[test]]
-name = "props"
-path = "tests/props.rs"
-required-features = ["proptest"]
-
 [[bin]]
 name = "profile"
 path = "src/bin/profile.rs"
