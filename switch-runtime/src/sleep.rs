@@ -1,5 +1,6 @@
 //! Lazy timer future, bound permanently to its originating runtime.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -11,8 +12,6 @@ use crate::timer_registration::Token;
 /// Why a sleep could not be created, or why awaiting one failed. Returned by
 /// [`Spawner::sleep`](crate::Spawner::sleep), [`Spawner::sleep_until`](crate::Spawner::sleep_until)
 /// and awaiting a [`Sleep`].
-///
-/// Implements `Debug` but not `Display` or `std::error::Error`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepError {
     /// The runtime was shut down or dropped. At creation, or awaiting a sleep afterwards.
@@ -30,6 +29,20 @@ pub enum SleepError {
     /// entries already exist.
     RegistrationExhausted,
 }
+
+impl fmt::Display for SleepError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("runtime is closed"),
+            Self::Panicked => f.write_str("runtime panicked"),
+            Self::DeadlineOverflow => f.write_str("sleep deadline overflowed u64"),
+            Self::WrongRuntime => f.write_str("sleep polled outside its originating runtime"),
+            Self::RegistrationExhausted => f.write_str("timer registration table exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for SleepError {}
 
 impl From<Unavailable> for SleepError {
     fn from(value: Unavailable) -> Self {
@@ -63,6 +76,8 @@ pub struct Sleep {
     token: Option<Token>,
     result: Option<Result<(), SleepError>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Sleep>() == 24);
 
 impl Sleep {
     pub(crate) fn new(deadline: u64, control: Rc<Control>) -> Self {
@@ -107,7 +122,7 @@ impl Future for Sleep {
             if task.is_null() || !crate::waker::is_task_waker(cx.waker(), task) {
                 return this.complete(Err(SleepError::WrongRuntime));
             }
-            if let Some(token) = this.token
+            if let Some(ref token) = this.token
                 && (*root).timers.refresh(token, task)
             {
                 return Poll::Pending;

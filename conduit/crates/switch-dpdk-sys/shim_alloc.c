@@ -86,21 +86,28 @@ switch_pktmbuf_alloc_fast(struct rte_mempool *mp,
   MUSTTAIL return switch_pktmbuf_alloc_refill(mp, cache);
 }
 
-__attribute__((noinline)) static struct rte_mbuf *
-switch_pktmbuf_alloc_refill(struct rte_mempool *mp,
-                           struct rte_mempool_cache *cache) {
+__attribute__((noinline, cold, nonnull(1, 2))) struct rte_mbuf *
+switch_pktmbuf_alloc_refill_raw(struct rte_mempool *mp,
+                                struct rte_mempool_cache *cache) {
   int ret = rte_mempool_ops_dequeue_bulk(mp, cache->objs, cache->size + 1);
   if (__builtin_expect(ret < 0, 0)) {
     struct rte_mbuf *m;
     ret = rte_mempool_ops_dequeue_bulk(mp, (void **)&m, 1);
     if (ret < 0)
       return NULL;
-    switch_pktmbuf_reset(m);
     return m;
   }
   cache->len = cache->size;
-  struct rte_mbuf *m = (struct rte_mbuf *)cache->objs[cache->size];
-  switch_pktmbuf_reset(m);
+  return (struct rte_mbuf *)cache->objs[cache->size];
+}
+
+__attribute__((noinline)) static struct rte_mbuf *
+switch_pktmbuf_alloc_refill(struct rte_mempool *mp,
+                           struct rte_mempool_cache *cache) {
+  struct rte_mbuf *m = switch_pktmbuf_alloc_refill_raw(mp, cache);
+  if (m != NULL) {
+    switch_pktmbuf_reset(m);
+  }
   return m;
 }
 

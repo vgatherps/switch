@@ -38,8 +38,15 @@ impl TaskHeader {
 
     /// # Safety
     /// `this` points to a header inside a block; only the owner thread calls.
-    #[inline]
-    pub(crate) unsafe fn flags<'a>(this: *const Self) -> &'a Cell<u8> {
-        unsafe { &*addr_of!((*this).flags) }
+    #[inline(always)]
+    pub(crate) unsafe fn get_flags(this: *const Self) -> u8 {
+        unsafe { (*addr_of!((*this).flags)).get() }
+    }
+
+    /// # Safety
+    /// `this` points to a header inside a block; only the owner thread calls.
+    #[inline(always)]
+    pub(crate) unsafe fn set_flags(this: *const Self, value: u8) {
+        unsafe { (*addr_of!((*this).flags)).set(value) }
     }
 }

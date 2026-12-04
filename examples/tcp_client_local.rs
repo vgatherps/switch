@@ -19,15 +19,13 @@
 //! wait
 //! ```
 
-use std::cell::Cell;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::rc::Rc;
-use std::time::{Duration, Instant as WallInstant};
+use std::time::Duration;
 
 use switch::Runtime;
-use switch::net::{tcp, Error, Instant, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle};
-use switch::nic::{open, Config, Sizing, DEFAULT_NEIGHBOR_CAPACITY};
+use switch::net::{Clock, Error, IpEndpoint, IpListenEndpoint, Net, NetConfig, NetHandle, tcp};
+use switch::nic::{Config, DEFAULT_NEIGHBOR_CAPACITY, Sizing, open};
 
 const BUFFER: usize = 64 * 1024;
 const INGRESS_BUDGET: usize = 32;
@@ -37,53 +35,29 @@ const LIMIT: Duration = Duration::from_secs(30);
 /// There is no ephemeral port allocator; the local port must be nonzero.
 const LOCAL_PORT: u16 = 40000;
 
-/// Time since `start`, in the two units the program needs.
-struct Clock {
-    start: WallInstant,
-}
-
-impl Clock {
-    /// Network time, in microseconds.
-    fn now(&self) -> Instant {
-        self.sample().0
-    }
-
-    /// The runtime's tick, in nanoseconds.
-    fn ns(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).expect("elapsed time fits u64 nanoseconds")
-    }
-
-    /// Both, from one reading of the clock.
-    fn sample(&self) -> (Instant, u64) {
-        let nanos = self.ns();
-        let micros = i64::try_from(nanos / 1_000).expect("elapsed time fits i64 microseconds");
-        (Instant::from_micros(micros), nanos)
-    }
-}
-
-/// Runs the conversation and leaves its result in `done` for the loop in `main`.
+/// Runs the conversation and returns its result through the task's `JoinHandle`.
 #[switch::task]
-async fn hello(
-    handle: NetHandle,
-    server: IpEndpoint,
-    socket: tcp::Config,
-    done: Rc<Cell<Option<Result<(), Error>>>>,
-) {
-    done.set(Some(talk(&handle, server, socket).await));
-}
-
-async fn talk(handle: &NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
+async fn talk(handle: NetHandle, server: IpEndpoint, socket: tcp::Config) -> Result<(), Error> {
     let local = IpListenEndpoint { addr: None, port: LOCAL_PORT };
     let stream = handle.tcp_connect(socket, server, local).await?;
     let (mut rx, mut tx) = stream.split();
 
     let line = b"hello\n";
+    tx.room(line.len()).await?;
     let mut frame = handle.tx_frame().await;
     frame.as_mut()[..line.len()].copy_from_slice(line);
     frame.truncate(line.len());
-    let frame = frame.freeze();
-    tx.room(line.len()).await?;
-    tx.try_send(frame).map_err(|(_frame, error)| error)?;
+    let mut frame = frame.freeze();
+    loop {
+        match tx.try_send(frame) {
+            Ok(()) => break,
+            Err((returned, Error::Full)) => {
+                frame = returned;
+                tx.room(frame.len()).await?;
+            }
+            Err((_returned, error)) => return Err(error),
+        }
+    }
 
     loop {
         match rx.recv().await {
@@ -124,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Every receive and every poll gets its time from this one clock.
-    let clock = Clock { start: WallInstant::now() };
+    let clock = Clock::new();
     // SAFETY: this thread alone uses the card and everything made from it, and `_eal`
     // lives until the card is closed.
     let opened = unsafe { open(&config, &sizing, None, &mut || clock.now()) }?;
@@ -133,24 +107,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut net = Net::new(opened.stack, NetConfig { ingress_budget: INGRESS_BUDGET });
     let mut rt = Runtime::new(clock.ns());
-    let done = Rc::new(Cell::new(None));
     let server = IpEndpoint::new((*server.ip()).into(), server.port());
-    rt.spawner()
-        .spawn(hello(net.handle(), server, socket, Rc::clone(&done)))
-        .map_err(|error| format!("spawn: {:?}", error.reason))?;
+    let mut job = rt.spawner().spawn_join(talk(net.handle(), server, socket))?;
 
-    let result = loop {
-        if let Some(result) = done.take() {
-            break result;
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
+        if let Some(done) = job.try_take() {
+            break done
+                .map_err(|error| Box::<dyn std::error::Error>::from(error))
+                .and_then(|res| res.map_err(|error| format!("connection: {error}").into()));
         }
-        if clock.start.elapsed() > LIMIT {
-            return Err(format!("not finished after {LIMIT:?}").into());
+        if clock.elapsed() > LIMIT {
+            break Err(format!("not finished after {LIMIT:?}").into());
         }
         let (now, tick) = clock.sample();
-        let moved = switch::net::round(&mut net, &mut rt, now, tick)
-            .map_err(|error| format!("round: {error:?}"))?;
-        if !moved {
-            std::thread::sleep(IDLE_SLEEP);
+        match switch::net::round(&mut net, &mut rt, now, tick) {
+            Ok(false) => std::thread::sleep(IDLE_SLEEP),
+            Ok(true) => {}
+            Err(error) => break Err(error.into()),
         }
     };
 
@@ -158,5 +131,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stack = net.into_stack().map_err(|_net| "a socket or handle outlived the task")?;
     stack.into_port().try_close().map_err(|(_port, error)| format!("port close: {error}"))?;
     println!("port closed");
-    result.map_err(|error| format!("connection: {error}").into())
+    result
 }

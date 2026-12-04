@@ -427,7 +427,7 @@ fn recover_refuses_changed_descriptor_counts() {
         let fixture = Fixture::new();
         let mut port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
         port.recover().unwrap();
-        assert!(port.ready);
+        assert_eq!(port.state, PortState::Ready);
         assert_eq!(port.descriptor_counts(), (8, 16));
         port.queue_setup.rx_descriptors = 16;
         assert_eq!(
@@ -436,7 +436,7 @@ fn recover_refuses_changed_descriptor_counts() {
                 "device reset changed the negotiated descriptor counts"
             ))
         );
-        assert!(!port.ready);
+        assert_eq!(port.state, PortState::NotReady);
         let mut staged = VecDeque::with_capacity(4);
         assert_eq!(port.rx_burst(&mut staged), Err(PortError::NotReady));
         fixture.drain();
@@ -588,7 +588,7 @@ fn open_succeeds_when_rxq_info_unsupported() {
             ..Faults::default()
         });
         let port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
-        assert!(port.ready);
+        assert_eq!(port.state, PortState::Ready);
         assert_eq!(in_use(&port), (0, 0));
         port.try_close().unwrap();
         assert_no_pools();
@@ -606,7 +606,7 @@ fn open_succeeds_when_pmd_reports_single_segment_rx() {
             ..Faults::default()
         });
         let port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
-        assert!(port.ready);
+        assert_eq!(port.state, PortState::Ready);
         port.try_close().unwrap();
         assert_no_pools();
         drop(guard);
@@ -836,7 +836,7 @@ fn released_id_close_error_latches_and_never_retries_device_or_frees_empty_pools
                 code: -5
             }
         );
-        assert!(port.closed);
+        assert_eq!(port.state, PortState::CloseFailed(error));
         assert_eq!(unsafe { rte_eth_dev_is_valid_port(fixture.port_id) }, 0);
         drop(guard);
         let (stops, closes) = (STOP_CALLS.get(), CLOSE_CALLS.get());
@@ -860,7 +860,7 @@ fn released_id_close_error_latches_and_never_retries_device_or_frees_empty_pools
             ManuallyDrop::drop(&mut port.tx);
             ManuallyDrop::drop(&mut port.frame);
         }
-        port.released = true;
+        port.state = PortState::Released;
         drop(port);
         assert_no_pools();
     });
@@ -881,7 +881,7 @@ fn attached_ring_packet_survives_device_close_until_external_drain() {
         );
         let (port, error) = port.try_close().unwrap_err();
         assert_eq!(error, PortError::OutstandingBuffers { rx: 0, tx: 1, frame: 0 });
-        assert!(port.closed);
+        assert_eq!(port.state, PortState::Closed);
         let mut returned = [null_mut::<c_void>(); 1];
         assert_eq!(
             unsafe {
@@ -1335,8 +1335,7 @@ fn readiness_requires_successful_setup_and_is_revoked_on_refused_close() {
             let guard = FaultGuard::new(fault);
             let error = unsafe { Port::open(eal, fixture.config()) }.unwrap_err();
             let port = error.retained.unwrap();
-            assert!(!port.ready);
-            assert!(!port.stopped);
+            assert_eq!(port.state, PortState::NotReady);
             drop(guard);
             port.try_close().unwrap();
             fixture.close().unwrap();
@@ -1345,7 +1344,7 @@ fn readiness_requires_successful_setup_and_is_revoked_on_refused_close() {
 
         let fixture = Fixture::new();
         let port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
-        assert!(port.ready);
+        assert_eq!(port.state, PortState::Ready);
         let guard = FaultGuard::new(Faults {
             stop_before_call: true,
             ..Faults::default()
@@ -1358,8 +1357,7 @@ fn readiness_requires_successful_setup_and_is_revoked_on_refused_close() {
                 code: -5
             }
         );
-        assert!(!port.ready);
-        assert!(!port.stopped);
+        assert_eq!(port.state, PortState::NotReady);
         drop(guard);
         port.try_close().unwrap();
         fixture.close().unwrap();
@@ -1367,13 +1365,11 @@ fn readiness_requires_successful_setup_and_is_revoked_on_refused_close() {
 
         let fixture = Fixture::new();
         let port = unsafe { Port::open(eal, fixture.config()) }.unwrap();
-        assert!(port.ready);
+        assert_eq!(port.state, PortState::Ready);
         let packet = port.tx.alloc().unwrap();
         let (port, error) = port.try_close().unwrap_err();
         assert_eq!(error, PortError::OutstandingBuffers { rx: 0, tx: 1, frame: 0 });
-        assert!(!port.ready);
-        assert!(port.stopped);
-        assert!(port.closed);
+        assert_eq!(port.state, PortState::Closed);
         drop(packet);
         port.try_close().unwrap();
         fixture.close().unwrap();

@@ -7,7 +7,7 @@ The functions a program starts from are in [`net`]:
 - [`net::send_bytes`]: encrypts and sends bytes on the session's `tx` half.
 - [`net::Error`]: what can fail.
 
-The client config is a `ClientConfig` from `rustls`, which this module re-exports.
+The client config is a `ClientConfig` from `rustls`, which this module re-exports; [`tls13_config`] builds a standard TLS 1.3-only config from a [`rustls::RootCertStore`].
 
 ```rust,no_run
 use std::sync::Arc;

@@ -18,7 +18,7 @@ impl Interface {
         handle: UdpHandle,
         to: Option<IpEndpoint>,
         len: usize,
-    ) -> Result<IpEndpoint, UdpSendError> {
+    ) -> Result<(IpEndpoint, u16), UdpSendError> {
         let socket = udp.get(handle);
         let to = match (to, socket.peer()) {
             (None, None) => return Err(UdpSendError::NoDestination),
@@ -26,6 +26,18 @@ impl Interface {
             (Some(to), _) | (None, Some(to)) => to,
         };
         let IpAddress::Ipv4(dst_addr) = to.addr;
+        if let Some(template) = &socket.template
+            && template.matches_destination(
+                self.inner.neighbor_cache.changes(),
+                dst_addr,
+                to.port,
+            )
+        {
+            if len > usize::from(template.max_payload()) {
+                return Err(UdpSendError::TooLarge);
+            }
+            return Ok((to, template.max_payload()));
+        }
         if dst_addr.is_unspecified()
             || dst_addr.is_multicast()
             || self.inner.has_interface_addr(to.addr)
@@ -35,16 +47,16 @@ impl Interface {
         {
             return Err(UdpSendError::Unaddressable);
         }
-        if len
-            > self
-                .inner
-                .path_ip_mtu(&to.addr)
-                .checked_sub(28)
-                .expect("IP MTU is smaller than IPv4 and UDP headers")
-        {
+        let max_payload = self
+            .inner
+            .path_ip_mtu(&to.addr)
+            .checked_sub(28)
+            .expect("IP MTU is smaller than IPv4 and UDP headers");
+        if len > max_payload {
             return Err(UdpSendError::TooLarge);
         }
-        Ok(to)
+        let max_payload = u16::try_from(max_payload).unwrap_or(u16::MAX);
+        Ok((to, max_payload))
     }
 
     /// Copy `payload` into a frame from the UDP set's frame source and send it as one datagram
@@ -62,9 +74,9 @@ impl Interface {
         to: Option<IpEndpoint>,
         payload: &[u8],
     ) -> Result<(), UdpSendError> {
-        let to = self.udp_destination(udp, handle, to, payload.len())?;
+        let (to, max_payload) = self.udp_destination(udp, handle, to, payload.len())?;
         let frame = udp_copy(udp, payload)?;
-        self.udp_send_unique(device, udp, handle, to, frame)
+        self.udp_send_unique(device, udp, handle, to, max_payload, frame)
             .map_err(|(_, error)| error)
     }
 
@@ -88,8 +100,8 @@ impl Interface {
         frame: ImmutableFrame,
     ) -> Result<(), (ImmutableFrame, UdpSendError)> {
         assert_eq!(frame.ctx(), udp.source.origin(), "foreign TX frame producer");
-        let to = match self.udp_destination(udp, handle, to, frame.len()) {
-            Ok(to) => to,
+        let (to, max_payload) = match self.udp_destination(udp, handle, to, frame.len()) {
+            Ok(dest) => dest,
             Err(error) => return Err((frame, error)),
         };
         match frame.try_own() {
@@ -98,13 +110,13 @@ impl Interface {
                 #[allow(unsafe_code)]
                 let at_start = unsafe { crate::phy::frame_at_start(&unique) };
                 if at_start {
-                    self.udp_send_unique(device, udp, handle, to, unique)
+                    self.udp_send_unique(device, udp, handle, to, max_payload, unique)
                         .map_err(|(unique, error)| (unique.freeze(), error))
                 } else {
-                    self.udp_send_copy(device, udp, handle, to, unique.freeze())
+                    self.udp_send_copy(device, udp, handle, to, max_payload, unique.freeze())
                 }
             }
-            Err(shared) => self.udp_send_copy(device, udp, handle, to, shared),
+            Err(shared) => self.udp_send_copy(device, udp, handle, to, max_payload, shared),
         }
     }
 
@@ -118,13 +130,14 @@ impl Interface {
         udp: &mut UdpSet,
         handle: UdpHandle,
         to: IpEndpoint,
+        max_payload: u16,
         shared: ImmutableFrame,
     ) -> Result<(), (ImmutableFrame, UdpSendError)> {
         let copy = match udp_copy(udp, &shared) {
             Ok(copy) => copy,
             Err(error) => return Err((shared, error)),
         };
-        self.udp_send_unique(device, udp, handle, to, copy)
+        self.udp_send_unique(device, udp, handle, to, max_payload, copy)
             .map_err(|(_, error)| (shared, error))
     }
 
@@ -136,6 +149,7 @@ impl Interface {
         udp: &mut UdpSet,
         handle: UdpHandle,
         to: IpEndpoint,
+        max_payload: u16,
         mut frame: OwnedFrame,
     ) -> Result<(), (OwnedFrame, UdpSendError)> {
         let IpAddress::Ipv4(dst_addr) = to.addr;
@@ -209,6 +223,7 @@ impl Interface {
                 udp_repr.src_port,
                 udp_repr.dst_port,
                 changes,
+                max_payload,
             ));
         }
         self.inner.dispatch_neighbor_probe(device);
@@ -282,7 +297,8 @@ impl InterfaceInner {
         let Ok(packet) = UdpPacket::new_checked(ip_payload) else {
             return None;
         };
-        if !meta.l4_checksum_verified
+        if self.caps.checksum.udp.rx()
+            && !meta.l4_checksum_verified
             && packet.checksum() != 0
             && !packet.verify_checksum(&ipv4_repr.src_addr.into(), &ipv4_repr.dst_addr.into())
         {

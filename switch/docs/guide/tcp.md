@@ -44,13 +44,24 @@ use switch::net::{Error, NetHandle, TcpTx};
 
 async fn send_all(handle: &NetHandle, tx: &mut TcpTx, mut rest: &[u8]) -> Result<(), Error> {
     let max_payload = tx.max_segment_payload().ok_or(Error::Closed)?;
+    let max_len = max_payload.min(handle.frame_capacity());
     while !rest.is_empty() {
+        let len = rest.len().min(max_len);
+        tx.room(len).await?;
         let mut frame = handle.tx_frame().await;
-        let len = rest.len().min(max_payload).min(frame.as_mut().len());
         frame.as_mut()[..len].copy_from_slice(&rest[..len]);
         frame.truncate(len);
-        tx.room(len).await?;
-        tx.try_send(frame.freeze()).map_err(|(_frame, error)| error)?;
+        let mut frame = frame.freeze();
+        loop {
+            match tx.try_send(frame) {
+                Ok(()) => break,
+                Err((returned, Error::Full)) => {
+                    frame = returned;
+                    tx.room(frame.len()).await?;
+                }
+                Err((_returned, error)) => return Err(error),
+            }
+        }
         rest = &rest[len..];
     }
     Ok(())

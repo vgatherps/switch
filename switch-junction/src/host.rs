@@ -16,7 +16,7 @@
 //! Session slots and FIFO registrations remain owned until writer handback, even after
 //! control disconnect. A new Hello can report SessionsFull until that handback arrives.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -131,10 +131,10 @@ impl Connection {
         write_queued(&mut self.socket, &mut self.output, &mut self.written)
     }
 
-    // Terminal messages get exactly one nonblocking write attempt, including queued events.
+    // Terminal messages get one nonblocking flush pass, retrying EINTR and partial writes.
     fn end(&mut self, reason: EndReason) {
         self.queue(HostMessage::End(reason));
-        let _ = self.socket.write(&self.output[self.written..]);
+        let _ = self.flush();
     }
 }
 
@@ -726,6 +726,7 @@ impl HostControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc;
 

@@ -1459,7 +1459,11 @@ impl<'a> Socket<'a> {
             };
             let count = (data.len() - written)
                 .min(frame_payload)
-                .min(self.tx_queue.byte_room());
+                .min(self.tx_queue.byte_room())
+                .min(buf.len());
+            if count == 0 {
+                break;
+            }
             buf.as_mut()[..count].copy_from_slice(&data[written..written + count]);
             buf.truncate(count);
             self.tx_queue.push(buf.freeze());
@@ -3111,6 +3115,7 @@ impl<'a> Socket<'a> {
                     let size = effective_mss.min(self.tx_queue.len());
                     repr.seq_number = self.local_seq_no;
                     if self.tx_queue.segment_spans_frames(0, size) {
+                        coalesced_payload = core::mem::take(&mut cx.tx_scratch);
                         self.tx_queue.copy_segment(0, size, &mut coalesced_payload);
                         repr.payload = &coalesced_payload;
                         payload_len = size;
@@ -3177,6 +3182,7 @@ impl<'a> Socket<'a> {
                     if retransmitting
                         && self.tx_queue.segment_spans_frames(offset, segment_size)
                     {
+                        coalesced_payload = core::mem::take(&mut cx.tx_scratch);
                         self.tx_queue
                             .copy_segment(offset, segment_size, &mut coalesced_payload);
                         repr.payload = &coalesced_payload;
@@ -3193,6 +3199,7 @@ impl<'a> Socket<'a> {
                         repr.payload = bytes;
                         payload_len = bytes.len();
                     } else if segment_size != 0 {
+                        coalesced_payload = core::mem::take(&mut cx.tx_scratch);
                         self.tx_queue
                             .copy_segment(offset, segment_size, &mut coalesced_payload);
                         repr.payload = &coalesced_payload;
@@ -3285,6 +3292,9 @@ impl<'a> Socket<'a> {
         let whole_index = whole_frame.as_ref().map(|(index, _)| *index);
         let frame = whole_frame.map(|(_, frame)| frame);
         let (result, returned) = emit(cx, packet_meta, (ip_repr, repr, frame));
+        if coalesced_payload.capacity() != 0 {
+            cx.tx_scratch = coalesced_payload;
+        }
         if let Some(index) = whole_index {
             self.tx_queue.put_back(index, returned.expect("TCP frame was not returned"));
         } else {

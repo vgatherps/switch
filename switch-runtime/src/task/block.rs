@@ -285,7 +285,7 @@ impl TestBlock {
     pub(crate) fn task(&self, position: u32) -> *const TaskHeader {
         unsafe {
             let header = Meta::header(self.0, position);
-            TaskHeader::flags(header).set(super::header::LIVE);
+            TaskHeader::set_flags(header, super::header::LIVE);
             header
         }
     }

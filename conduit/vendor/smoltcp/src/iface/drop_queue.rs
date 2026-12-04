@@ -1,11 +1,17 @@
 use alloc::{rc::Rc, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use super::SocketHandle;
 use super::UdpHandle;
 
 #[derive(Clone, Debug)]
-pub struct DropQueue(Rc<RefCell<Dropped>>);
+pub struct DropQueue(Rc<DropQueueInner>);
+
+#[derive(Debug, Default)]
+struct DropQueueInner {
+    non_empty: Cell<bool>,
+    dropped: RefCell<Dropped>,
+}
 
 #[derive(Debug, Default)]
 struct Dropped {
@@ -16,29 +22,33 @@ struct Dropped {
 impl DropQueue {
     /// Capacities are the maximum number of live TCP and UDP handles, so pushes never allocate.
     pub fn with_capacity(tcp: usize, udp: usize) -> Self {
-        Self(Rc::new(RefCell::new(Dropped {
-            tcp: Vec::with_capacity(tcp),
-            udp: Vec::with_capacity(udp),
-        })))
+        Self(Rc::new(DropQueueInner {
+            non_empty: Cell::new(false),
+            dropped: RefCell::new(Dropped {
+                tcp: Vec::with_capacity(tcp),
+                udp: Vec::with_capacity(udp),
+            }),
+        }))
     }
 
     pub fn push_tcp(&self, handle: SocketHandle) {
-        let mut dropped = self.0.borrow_mut();
+        let mut dropped = self.0.dropped.borrow_mut();
         debug_assert!(dropped.tcp.len() < dropped.tcp.capacity());
         dropped.tcp.push(handle);
+        self.0.non_empty.set(true);
     }
 
     pub fn push_udp(&self, handle: UdpHandle) {
-        let mut dropped = self.0.borrow_mut();
+        let mut dropped = self.0.dropped.borrow_mut();
         debug_assert!(dropped.udp.len() < dropped.udp.capacity());
         dropped.udp.push(handle);
+        self.0.non_empty.set(true);
     }
 
     /// True when no dropped handles are queued.
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        let dropped = self.0.borrow();
-        dropped.tcp.is_empty() && dropped.udp.is_empty()
+        !self.0.non_empty.get()
     }
 
     /// Append queued handles to the supplied lists, retaining the queue's capacity.
@@ -47,9 +57,13 @@ impl DropQueue {
         tcp: &mut Vec<SocketHandle>,
         udp: &mut Vec<UdpHandle>,
     ) {
-        let mut dropped = self.0.borrow_mut();
+        if !self.0.non_empty.get() {
+            return;
+        }
+        let mut dropped = self.0.dropped.borrow_mut();
         tcp.append(&mut dropped.tcp);
         udp.append(&mut dropped.udp);
+        self.0.non_empty.set(false);
     }
 
     /// True when `self` and `other` are the same queue.

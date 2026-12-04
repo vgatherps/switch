@@ -325,7 +325,7 @@ impl<'a> TcpSet<'a> {
         self.update_identity(index);
         // A Closed socket with no peer has nothing to send; `connect` or `listen` marks it.
         if !idle {
-            self.mark_dirty(index);
+            self.schedule_dirty(index);
         }
         handle
     }
@@ -365,7 +365,26 @@ impl<'a> TcpSet<'a> {
     /// and panics if the socket it named was removed.
     pub fn get_mut(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'a> {
         self.item(handle);
-        self.mark_dirty(handle.index);
+        self.mark_dirty_and_fire(handle.index);
+        &mut self.item_at_mut(handle.index).expect("validated TCP slot is empty").socket
+    }
+
+    /// Get a mutable socket from the set by its handle, schedule its egress check, and
+    /// fire only `side`'s armed readiness token (leaving the opposite half armed).
+    #[inline]
+    pub fn get_mut_side(&mut self, handle: SocketHandle, side: ReadySide) -> &mut tcp::Socket<'a> {
+        self.item(handle);
+        self.fire_side(handle.index, side);
+        self.schedule_dirty(handle.index);
+        &mut self.item_at_mut(handle.index).expect("validated TCP slot is empty").socket
+    }
+
+    /// Get a mutable socket from the set by its handle and schedule its egress check
+    /// without firing armed readiness tokens.
+    #[inline]
+    pub fn get_mut_no_fire(&mut self, handle: SocketHandle) -> &mut tcp::Socket<'a> {
+        self.item(handle);
+        self.schedule_dirty(handle.index);
         &mut self.item_at_mut(handle.index).expect("validated TCP slot is empty").socket
     }
 
@@ -459,7 +478,7 @@ impl<'a> TcpSet<'a> {
     /// reaping and schedule the socket's readiness check.
     fn identity_changed(&mut self, index: usize) {
         self.check_reapable(index);
-        self.mark_dirty(index);
+        self.mark_dirty_and_fire(index);
     }
 
     /// Arm `token` for `side` of the socket, replacing a token armed there. Removing the
@@ -510,7 +529,15 @@ impl<'a> TcpSet<'a> {
         }
     }
 
-    /// Out of line, so `mark_dirty` stays small enough to inline.
+    /// Move the token armed on `side` of slot `index` to the fired list.
+    #[inline]
+    pub(crate) fn fire_side(&mut self, index: usize, side: ReadySide) {
+        if self.flow_slots[index].armed {
+            self.fire_armed_side(index, side);
+        }
+    }
+
+    /// Out of line, so `mark_dirty_and_fire` stays small enough to inline.
     #[inline(never)]
     fn fire_armed(&mut self, index: usize) {
         self.flow_slots[index].armed = false;
@@ -518,6 +545,16 @@ impl<'a> TcpSet<'a> {
             if let Some(token) = token.take() {
                 self.fired.push(token);
             }
+        }
+    }
+
+    /// Out of line, so `get_mut_side` stays small enough to inline.
+    #[inline(never)]
+    fn fire_armed_side(&mut self, index: usize, side: ReadySide) {
+        let tokens = &mut self.sockets[index].tokens;
+        if let Some(token) = tokens[side as usize].take() {
+            self.fired.push(token);
+            self.flow_slots[index].armed = tokens[1 - side as usize].is_some();
         }
     }
 
@@ -836,10 +873,21 @@ impl TcpSet<'_> {
         }
     }
 
-    /// Also fires the slot's tokens; the armed check shares the dirty check's slot load.
-    /// Always inlined: the out-of-line `fire_armed` call otherwise moves it out of `get_mut`.
+    /// Schedule slot `index` for egress classification without firing armed readiness tokens.
     #[inline(always)]
-    pub(crate) fn mark_dirty(&mut self, index: usize) {
+    pub(crate) fn schedule_dirty(&mut self, index: usize) {
+        if !self.flow_slots[index].dirty {
+            self.remove_deadline(index);
+            self.flow_slots[index].dirty = true;
+            self.dirty_list.push(index);
+        }
+    }
+
+    /// Schedule slot `index` for egress classification and fire its armed tokens; the armed
+    /// check shares the dirty check's slot load. Always inlined: the out-of-line `fire_armed`
+    /// call otherwise moves it out of `get_mut`.
+    #[inline(always)]
+    pub(crate) fn mark_dirty_and_fire(&mut self, index: usize) {
         let slot = &self.flow_slots[index];
         let (armed, dirty) = (slot.armed, slot.dirty);
         if armed {
@@ -910,7 +958,15 @@ impl TcpSet<'_> {
             let deadline = match self.flow_slots[index].deadline {
                 PollAt::Ingress => continue,
                 PollAt::Now => Instant::ZERO,
-                PollAt::Time(instant) => instant,
+                PollAt::Time(instant) if instant.total_micros() < 0 => instant,
+                PollAt::Time(instant) => Instant::from_micros(
+                    i64::try_from(
+                        deadline_tick(instant)
+                            .checked_mul(1000)
+                            .expect("TCP timer boundary overflow"),
+                    )
+                    .expect("TCP timer boundary exceeds Instant"),
+                ),
             };
             earliest = Some(earliest.map_or(deadline, |previous| previous.min(deadline)));
         }
@@ -949,7 +1005,7 @@ impl TcpSet<'_> {
         for position in 0..self.expired.len() {
             let index = self.expired[position] as usize;
             if self.flow_slots[index].is_waiting() {
-                self.mark_dirty(index);
+                self.schedule_dirty(index);
             } else {
                 self.push_ready(index, false);
             }
@@ -1620,6 +1676,39 @@ mod tests {
         assert_eq!(dh.index, ch.index);
         a_set.get_mut(dh);
         assert_eq!(fired(&mut a_set), []);
+    }
+
+    #[test]
+    fn get_mut_side_and_no_fire_do_not_cross_fire() {
+        use ReadySide::{Rx, Tx};
+
+        fn fired(set: &mut TcpSet) -> alloc::vec::Vec<u32> {
+            let mut fired: alloc::vec::Vec<u32> = core::iter::from_fn(|| set.pop_fired()).collect();
+            fired.sort_unstable();
+            fired
+        }
+
+        let mut set = TcpSet::new(4);
+        let h = set.add(socket());
+
+        set.arm(h, Rx, 1);
+        set.arm(h, Tx, 2);
+        set.get_mut_side(h, Tx);
+        assert_eq!(fired(&mut set), [2]);
+        assert!(set.disarm(h, Rx), "Rx token must remain armed after Tx-side mutation");
+
+        set.arm(h, Rx, 3);
+        set.arm(h, Tx, 4);
+        set.get_mut_side(h, Rx);
+        assert_eq!(fired(&mut set), [3]);
+        assert!(set.disarm(h, Tx), "Tx token must remain armed after Rx-side mutation");
+
+        set.arm(h, Rx, 5);
+        set.arm(h, Tx, 6);
+        set.get_mut_no_fire(h);
+        assert_eq!(fired(&mut set), []);
+        assert!(set.disarm(h, Rx));
+        assert!(set.disarm(h, Tx));
     }
 
     fn assert_panics(message: &str, f: impl FnOnce()) {

@@ -70,6 +70,8 @@ fn check(wheel: &TimerWheel, entries: &[Entry], live: &[Option<u64>], now: u64) 
     assert_eq!(wheel.has_pending(), count != 0);
 
     let mut seen = vec![false; entries.len()];
+    let mut active_levels: u16 = 0;
+    let mut brute_boundary: Option<u64> = None;
     for (level, buckets) in wheel.levels.iter().enumerate() {
         let mut pending = 0;
         for (slot, bucket) in buckets.iter().enumerate() {
@@ -94,10 +96,21 @@ fn check(wheel: &TimerWheel, entries: &[Entry], live: &[Option<u64>], now: u64) 
             assert_eq!(bucket.last, previous);
             if bucket.first != NIL {
                 pending |= 1 << slot;
+                let boundary = TimerWheel::bucket_boundary(now, level, slot as u32);
+                brute_boundary = Some(brute_boundary.map_or(boundary, |b| b.min(boundary)));
             }
         }
         assert_eq!(wheel.pending[level], pending);
+        if pending != 0 {
+            active_levels |= 1 << level;
+        }
     }
+    assert_eq!(wheel.active_levels, active_levels);
+    assert_eq!(wheel.next_boundary(), brute_boundary);
+    assert_eq!(
+        wheel.next_boundary,
+        brute_boundary.unwrap_or(u64::MAX)
+    );
     for (i, entry) in entries.iter().enumerate() {
         assert_eq!(seen[i], live[i].is_some());
         if !seen[i] {

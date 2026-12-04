@@ -100,6 +100,21 @@ unsafe extern "C" {
     /// No refcount check, no indirect/external handling.
     pub fn switch_pktmbuf_free_minimal(m: *mut rte_mbuf);
 
+    /// Cold slow path: refill `cache` from `mp` without resetting mbuf fields.
+    pub fn switch_pktmbuf_alloc_refill_raw(
+        mp: *mut rte_mempool,
+        cache: *mut rte_mempool_cache,
+    ) -> *mut rte_mbuf;
+
+    /// Cold slow path: flush excess entries from `cache` to `m->pool` and store `m`.
+    pub fn switch_pktmbuf_cache_flush_and_put(
+        cache: *mut rte_mempool_cache,
+        m: *mut rte_mbuf,
+    );
+
+    /// Cold slow path: handle non-direct or external-buffer single-segment free (`refcnt == 1`).
+    pub fn switch_pktmbuf_free_seg_slow(m: *mut rte_mbuf);
+
     /// Append `tail` to `head` without ownership or cycle checks.
     /// Writes lastseg(head).next, head.nb_segs, head.pkt_len and sets tail.pkt_len = tail.data_len.
     /// Returns 0 on success, -EOVERFLOW (nothing written) if the combined segment
@@ -271,16 +286,170 @@ unsafe extern "C" {
     pub fn switch_mempool_free_count(mp: *const rte_mempool, cache: *const rte_mempool_cache) -> u32;
 }
 
-/// Free an mbuf chain back to its pools through `switch_pktmbuf_free`, not DPDK's
-/// `rte_pktmbuf_free`.
+// Verify the bindgen layout of rte_mempool_cache matches the DPDK ABI our inline
+// Rust fast paths read and write directly.
+const _: () = {
+    assert!(std::mem::offset_of!(rte_mempool_cache, size) == 0);
+    assert!(std::mem::offset_of!(rte_mempool_cache, flushthresh) == 4);
+    assert!(std::mem::offset_of!(rte_mempool_cache, len) == 8);
+    assert!(std::mem::offset_of!(rte_mempool_cache, objs) == std::mem::align_of::<rte_mempool_cache>());
+};
+
+#[cold]
+#[inline(never)]
+unsafe fn alloc_refill_raw_cold(
+    mp: *mut rte_mempool,
+    cache: *mut rte_mempool_cache,
+) -> *mut rte_mbuf {
+    switch_pktmbuf_alloc_refill_raw(mp, cache)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn cache_flush_and_put_cold(cache: *mut rte_mempool_cache, m: *mut rte_mbuf) {
+    switch_pktmbuf_cache_flush_and_put(cache, m)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn free_seg_slow_cold(m: *mut rte_mbuf) {
+    switch_pktmbuf_free_seg_slow(m)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn free_chain_cold(m: *mut rte_mbuf) {
+    switch_pktmbuf_free(m)
+}
+
+/// Pop an mbuf directly from `cache` without resetting its metadata fields.
+///
+/// Falls back to the cold C refill path when `cache` is empty. Callers MUST
+/// initialize the hot metadata fields they rely on (`next`, `data_off`,
+/// `data_len`, `pkt_len`, `nb_segs`, `ol_flags`, `tx_offload`).
+///
+/// # Safety
+/// `mp` and `cache` must be valid and non-null, and `cache` must be the calling
+/// lcore's cache for `mp`.
+#[inline(always)]
+pub unsafe fn alloc_raw_fast(
+    mp: *mut rte_mempool,
+    cache: *mut rte_mempool_cache,
+) -> *mut rte_mbuf {
+    debug_assert!(!mp.is_null());
+    debug_assert!(!cache.is_null());
+    let len = (*cache).len;
+    if len > 0 {
+        let new_len = len - 1;
+        (*cache).len = new_len;
+        let m = (*cache).objs.as_ptr().add(new_len as usize).read() as *mut rte_mbuf;
+        debug_assert!(!m.is_null());
+        debug_assert_eq!((*m).pool, mp);
+        debug_assert_eq!((*m).refcnt(), 1);
+        return m;
+    }
+    alloc_refill_raw_cold(mp, cache)
+}
+
+/// Pop an mbuf directly from `cache` and reset its hot metadata fields once.
+///
+/// Only the hot TX/packet-framing metadata fields (`next`, `data_off`,
+/// `data_len`, `pkt_len`, `nb_segs`, `ol_flags`, `tx_offload`) are reset;
+/// non-hot RX metadata fields (`port`, `packet_type`, `vlan_tci`,
+/// `vlan_tci_outer`) are left uncleared and must not be assumed zeroed.
+///
+/// # Safety
+/// Same as [`alloc_raw_fast`], and every mbuf in `mp` must have
+/// `buf_len >= RTE_PKTMBUF_HEADROOM`.
+#[inline(always)]
+pub unsafe fn alloc_fast(
+    mp: *mut rte_mempool,
+    cache: *mut rte_mempool_cache,
+) -> *mut rte_mbuf {
+    let m = alloc_raw_fast(mp, cache);
+    if !m.is_null() {
+        let mbuf = &mut *m;
+        mbuf.set_next(std::ptr::null_mut());
+        mbuf.set_data_off(RTE_PKTMBUF_HEADROOM as u16);
+        mbuf.set_data_len(0);
+        mbuf.set_pkt_len(0);
+        mbuf.set_nb_segs(1);
+        mbuf.set_ol_flags(0);
+        mbuf.set_tx_offload(0);
+    }
+    m
+}
+
+/// Rust-inlined fast-path free for direct, single-segment, unshared (`refcnt == 1`) mbufs.
+///
+/// Pushes `m` directly into the per-lcore mempool cache stored in its 8-byte
+/// private slot, calling into C only when `cache.len >= cache.flushthresh`.
+///
+/// # Safety
+/// `m` must be non-null, direct, single-segment (`nb_segs == 1`, `next == NULL`),
+/// `refcnt == 1`, without external buffer, from a pool initialized with
+/// `switch_pool_init_cache_ptrs`, and called on the cache's owning lcore.
+#[inline(always)]
+pub unsafe fn free_minimal(m: *mut rte_mbuf) {
+    debug_assert!(!m.is_null());
+    debug_assert_eq!((*m).refcnt(), 1);
+    debug_assert_eq!((*m).nb_segs(), 1);
+    debug_assert_eq!((*m).ol_flags & (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL), 0);
+    let cache = *(m.add(1) as *const *mut rte_mempool_cache);
+    debug_assert!(!cache.is_null());
+    let len = (*cache).len;
+    if len < (*cache).flushthresh {
+        (*m).next = std::ptr::null_mut();
+        (*cache).objs.as_mut_ptr().add(len as usize).write(m.cast());
+        (*cache).len = len + 1;
+    } else {
+        cache_flush_and_put_cold(cache, m);
+    }
+}
+
+/// Rust-inlined refcount-aware single-segment free.
+///
+/// Decrements `refcnt` in place if shared (`refcnt > 1`), returns direct mbufs
+/// directly to the per-lcore cache via [`free_minimal`], and falls back to the
+/// cold C path only for indirect or external-buffer mbufs.
+///
+/// # Safety
+/// `m` must be non-null and owned by the caller on the cache's owning lcore,
+/// from a pool initialized with `switch_pool_init_cache_ptrs`.
+#[inline(always)]
+pub unsafe fn free_seg(m: *mut rte_mbuf) {
+    debug_assert!(!m.is_null());
+    let rc = (*m).refcnt();
+    debug_assert!(rc >= 1);
+    if rc > 1 {
+        (*m).set_refcnt(rc - 1);
+        return;
+    }
+    if ((*m).ol_flags & (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL)) == 0 {
+        (*m).set_nb_segs(1);
+        free_minimal(m);
+    } else {
+        free_seg_slow_cold(m);
+    }
+}
+
+/// Free an mbuf chain back to its pools, inlining the single-segment fast path
+/// through [`free_seg`] and falling back to `switch_pktmbuf_free` for chains.
 ///
 /// # Safety
 /// `m` must be null or an mbuf chain the caller owns; it must not be used afterwards.
 /// `switch_pktmbuf_free`'s requirements apply: Switch cache-pointer pools, the cache's
 /// lcore, and no external-buffer segments.
-#[inline]
+#[inline(always)]
 pub unsafe fn rte_pktmbuf_free(m: *mut rte_mbuf) {
-    switch_pktmbuf_free(m)
+    if m.is_null() {
+        return;
+    }
+    if (*m).next.is_null() {
+        free_seg(m);
+    } else {
+        free_chain_cold(m);
+    }
 }
 
 /// Unchecked append; see `switch_pktmbuf_chain` for the return codes and safety contract.
@@ -315,6 +484,12 @@ impl rte_mbuf {
     #[inline(always)]
     pub fn set_ol_flags(&mut self, val: u64) {
         self.ol_flags = val
+    }
+
+    /// Set raw tx_offload field (all L2/L3/L4 offload length bitfields at once).
+    #[inline(always)]
+    pub fn set_tx_offload(&mut self, val: u64) {
+        self.__bindgen_anon_3.tx_offload = val
     }
 
     /// Set l2_len, l3_len and l4_len bitfields.
